@@ -1,0 +1,27 @@
+/* Determinity add-on: a quiet sign that the add-on is installed on this Trinity.
+   Stock Trinity's name, logo and colours are untouched. Pure CSS, same origin, no clicks taken.
+   Remove: uninstall the ui-mark component (or delete the two mounted files) and recreate the frontend. */
+html::before {
+  content: "";
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: #B8664A;          /* Clay */
+  opacity: .85;
+  z-index: 2147483646;
+  pointer-events: none;
+}
+html::after {
+  content: "Determinity";
+  position: fixed;
+  right: 28px;          /* clears a reserved scrollbar gutter */
+  bottom: 8px;
+  font: 500 10px/1 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: #B8664A;
+  opacity: .55;
+  z-index: 2147483646;
+  pointer-events: none;
+}
+@media print { html::before, html::after { display: none; } }

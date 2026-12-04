@@ -20,7 +20,7 @@ SBIN = "/usr/local/sbin"
 SYSTEMD = "/etc/systemd/system"
 ETC = "/etc/determinity"
 
-DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "ops", "stuck-patch", "compose-override"]
+DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "ops", "stuck-patch", "compose-override", "ui-mark"]
 ALL_COMPONENTS = DEFAULT_COMPONENTS
 UNITS = {  # units enabled with --enable
     "gateway": ["determinity-gateway.service"],
@@ -71,6 +71,10 @@ def plan_items(repo, comps, trinity_dir):
     if "compose-override" in comps:
         add("compose/docker-compose.determinity.yml", trinity_dir + "/docker-compose.determinity.yml", 0o644)
         add("compose/trinity", SBIN + "/determinity-trinity", 0o755)
+    if "ui-mark" in comps:
+        add("ui-mark/determinity-mark.css", trinity_dir + "/ui-mark/determinity-mark.css", 0o644)
+        add("ui-mark/determinity-mark.conf", trinity_dir + "/ui-mark/determinity-mark.conf", 0o644)
+        add("ui-mark/docker-compose.determinity-ui-mark.yml", trinity_dir + "/docker-compose.determinity-ui-mark.yml", 0o644)
     return items
 
 
@@ -132,7 +136,7 @@ class Installer:
             print("install: unknown component(s): %s (known: %s)" % (",".join(bad), ",".join(ALL_COMPONENTS)), file=sys.stderr)
             return 2
         tdir = "/" + a.trinity_dir.strip("/") if a.trinity_dir else None
-        need_trinity = {"stuck-patch", "compose-override"} & set(comps)
+        need_trinity = {"stuck-patch", "compose-override", "ui-mark"} & set(comps)
         if need_trinity and not tdir:
             print("install: --trinity-dir is required for %s" % ",".join(sorted(need_trinity)), file=sys.stderr)
             return 2

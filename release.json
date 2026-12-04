@@ -1,5 +1,5 @@
 {
-  "name": "determinity-addon",
+  "name": "determinity",
   "version": "0.1.0",
   "tested_upstream": {
     "repo": "abilityai/trinity",

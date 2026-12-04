@@ -5,4 +5,8 @@
 # docker-compose.determinity.yml (default /srv/trinity).
 TRINITY_DIR=${TRINITY_DIR:-/srv/trinity}
 cd "$TRINITY_DIR" || { echo "trinity: cannot cd to $TRINITY_DIR" >&2; exit 1; }
+# ui-mark component: added only when installed (a missing file is never mounted).
+if [ -f docker-compose.determinity-ui-mark.yml ]; then
+  exec docker compose -p trinity -f docker-compose.hosted.yml -f docker-compose.determinity.yml -f docker-compose.determinity-ui-mark.yml "$@"
+fi
 exec docker compose -p trinity -f docker-compose.hosted.yml -f docker-compose.determinity.yml "$@"

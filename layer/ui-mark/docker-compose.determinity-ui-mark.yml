@@ -1,0 +1,7 @@
+# Determinity add-on, ui-mark component: mounts the mark into the STOCK frontend image (image unchanged).
+# Used by the `trinity` wrapper only when this file exists in TRINITY_DIR.
+services:
+  frontend:
+    volumes:
+      - ./ui-mark/determinity-mark.conf:/etc/nginx/conf.d/determinity-mark.conf:ro
+      - ./ui-mark/determinity-mark.css:/usr/share/nginx/html/determinity-mark.css:ro
