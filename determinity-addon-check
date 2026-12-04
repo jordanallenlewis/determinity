@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""determinity-addon-check: drift check for an installed determinity add-on. Standard library only.
+
+  determinity-addon-check [--root DIR] [--log FILE] [--no-log] [--trinity-dir DIR]
+
+1. Every file in the install record is compared with the sha256 recorded at install time.
+   Files the operator is expected to edit (config seeds) are listed as notes, not drift.
+2. The stuck-threshold patch: the backend log must contain a line that, after the compose prefix
+   "<container> | " is removed, is exactly "stuck-threshold patch: applied" or
+   "stuck-threshold patch: already applied". Substring matching is wrong: the failure lines
+   ("... NOT applied ...") also contain the word "applied".
+Exit 0 clean, 1 drift or alert, 2 usage error.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+RECORD = "/var/lib/determinity-addon/install-record.json"
+OK_LINES = ("stuck-threshold patch: applied", "stuck-threshold patch: already applied")
+PREFIX = re.compile(r"^\S+\s+\|\s?")  # "trinity-backend  | " or "backend-1  | "
+
+
+def patch_state(text):
+    """Return ('ok', line) | ('failed', line) | ('missing', '')."""
+    failed = ""
+    for raw in text.splitlines():
+        line = raw.rstrip("\r")
+        m = PREFIX.match(line)
+        if m:
+            line = line[m.end():]
+        line = line.strip()
+        if line in OK_LINES:
+            return "ok", line
+        if line.startswith("stuck-threshold patch:") and not failed:
+            failed = line
+    return ("failed", failed) if failed else ("missing", "")
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_log(a, trinity_dir):
+    if a.log:
+        with open(a.log, encoding="utf-8", errors="replace") as fh:
+            return fh.read(), None
+    wrapper = a.root + "/usr/local/sbin/determinity-trinity"
+    if not os.path.exists(wrapper):
+        return None, "no wrapper at /usr/local/sbin/determinity-trinity and no --log FILE"
+    env = dict(os.environ)
+    if trinity_dir:
+        env["TRINITY_DIR"] = trinity_dir
+    r = subprocess.run([wrapper, "logs", "--no-color", "backend"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, env=env)
+    if r.returncode != 0:
+        return None, "backend log not readable (rc %d): %s" % (r.returncode, r.stdout.strip()[:200])
+    return r.stdout, None
+
+
+def main(argv):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", default="/")
+    p.add_argument("--log", help="read the backend log from FILE instead of `determinity-trinity logs backend`")
+    p.add_argument("--no-log", action="store_true", help="skip the stuck-threshold log check")
+    p.add_argument("--trinity-dir", help="TRINITY_DIR for the wrapper (log read only)")
+    a = p.parse_args(argv)
+    a.root = a.root.rstrip("/")
+    problems, notes = [], []
+    try:
+        with open(a.root + RECORD, encoding="utf-8") as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print("ALERT: no readable install record at %s (%s)" % (RECORD, exc))
+        return 1
+    n = 0
+    for dst, ent in sorted(rec.get("entries", {}).items()):
+        n += 1
+        real = a.root + dst
+        if not os.path.isfile(real):
+            problems.append("missing: %s" % dst)
+        elif sha(real) != ent["sha256"]:
+            (notes if ent.get("config") else problems).append(
+                ("edited config: %s" if ent.get("config") else "drift: %s (sha256 differs from the install record)") % dst)
+    print("files: %d recorded, %d drifted/missing" % (n, len([x for x in problems if x.split(":")[0] in ("drift", "missing")])))
+    if not a.no_log:
+        text, err = read_log(a, a.trinity_dir)
+        if err:
+            problems.append("stuck-threshold patch: cannot check (%s)" % err)
+        else:
+            state, line = patch_state(text)
+            if state == "ok":
+                print("stuck-threshold patch: PASS (%s)" % line)
+            elif state == "failed":
+                problems.append("stuck-threshold patch: backend reports: %s" % line)
+            else:
+                problems.append("stuck-threshold patch: no status line in the backend log")
+    for x in notes:
+        print("note: " + x)
+    for x in problems:
+        print("ALERT: " + x)
+    print("result: %s" % ("DRIFT" if problems else "clean"))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

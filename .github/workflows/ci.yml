@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # TODO before publishing: pin both actions by full commit sha (tags are mutable).
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Shell syntax
+        run: |
+          bash -n install.sh
+          bash -n ci/run-tests.sh
+          bash -n layer/caddy/determinity-trinity-gate
+          bash -n layer/github-broker/determinity-gh
+          bash -n layer/compose/trinity
+      - name: Tests
+        run: ci/run-tests.sh

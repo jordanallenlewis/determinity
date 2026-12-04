@@ -1,0 +1,4 @@
+{
+  "agent-a": ["weather.read", "service.restart"],
+  "agent-b": ["weather.read"]
+}
