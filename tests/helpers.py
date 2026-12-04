@@ -8,6 +8,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL = os.path.join(REPO, "install.sh")
 CHECK = os.path.join(REPO, "determinity-addon-check")
 TDIR = "/srv/trinity"
+NO_UI_MARK = "gateway,caddy,firewall-file,ops,stuck-patch,compose-override"
 
 
 def run(args, **kw):
