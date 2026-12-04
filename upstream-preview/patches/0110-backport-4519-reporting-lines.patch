@@ -1,0 +1,1027 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jordan Allen Lewis <42820601+jordanallenlewis@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:13:26 +0000
+Subject: [PATCH] fix(grid): reporting lines leave the manager's bottom and
+ enter the report's top (#2066) (#4519)
+
+Fixes #2066
+
+(cherry picked from upstream commit a214d32cec923a8f10d0415f26ce7770d391fa4b)
+---
+ src/frontend/e2e/grid-org-lines-2066.spec.js  | 179 +++++++++
+ src/frontend/src/components/FleetGrid.vue     |  62 ++--
+ src/frontend/src/composables/useOrgOverlay.js |  15 +-
+ src/frontend/src/utils/gridOrg.js             | 264 ++++++++++---
+ src/frontend/tests/unit/gridOrg.spec.js       | 350 ++++++++++++++++++
+ 5 files changed, 799 insertions(+), 71 deletions(-)
+ create mode 100644 src/frontend/e2e/grid-org-lines-2066.spec.js
+
+diff --git a/src/frontend/e2e/grid-org-lines-2066.spec.js b/src/frontend/e2e/grid-org-lines-2066.spec.js
+new file mode 100644
+index 000000000..fde0d8326
+--- /dev/null
++++ b/src/frontend/e2e/grid-org-lines-2066.spec.js
+@@ -0,0 +1,179 @@
++import { test, expect } from '@playwright/test'
++import { clearBrowserGridState, resetServerGridPrefs } from './helpers/grid-prefs.js'
++
++/**
++ * #2066: on the Grid org overlay, a reporting line leaves the manager tile at
++ * BOTTOM-centre and enters the report tile at TOP-centre, whatever the tiles'
++ * relative positions: side by side, report above its manager, two rows apart.
++ *
++ * A fresh stack holds only `trinity-system`, so the fleet is extended in the
++ * browser: GET /api/agents gets synthetic agents appended (same row shape as
++ * the real system agent) and the user's grid layout is set through the
++ * preferences API. Nothing is created on the server and nothing needs cleanup
++ * beyond the grid prefs, which beforeEach resets anyway.
++ *
++ * The check is on the RENDERED geometry: each line's first and last points,
++ * mapped to the screen with the SVG's own CTM, against the tiles' rects.
++ */
++
++const LAYOUT = {
++  'e2e-boss': { c: 1, r: 1 },
++  'e2e-below': { c: 1, r: 2 }, // straight below
++  'e2e-beside': { c: 2, r: 1 }, // same row: used to be a side-to-side arrow
++  'e2e-above': { c: 1, r: 0 }, // above its manager: used to be drawn upward
++  'e2e-far': { c: 3, r: 2 }, // one row down, far right: used to anchor on a side
++  'trinity-system': { c: 5, r: 0 },
++}
++const REPORTS = ['e2e-below', 'e2e-beside', 'e2e-above', 'e2e-far']
++const OUR_LINES = '.gv-wire[data-edge$="→e2e-boss"]'
++
++async function extendFleet(page) {
++  await page.route(
++    (url) => url.pathname === '/api/agents',
++    async (route) => {
++      if (route.request().method() !== 'GET') return route.continue()
++      const response = await route.fetch()
++      const agents = await response.json()
++      const sys = agents.find((a) => a.is_system) || agents[0]
++      const fake = (name, tags) => ({
++        ...sys,
++        name,
++        display_label: null,
++        is_system: false,
++        container_id: null,
++        avatar_url: null,
++        tags,
++      })
++      const extra = [
++        fake('e2e-boss', ['dept-e2e-org']),
++        ...REPORTS.map((n) => fake(n, ['dept-e2e-org', 'reports-to-e2e-boss'])),
++      ]
++      await route.fulfill({ response, json: [...agents, ...extra] })
++    }
++  )
++}
++
++async function gotoGridWithLayout(page) {
++  await page.goto('/')
++  await resetServerGridPrefs(page)
++  const status = await page.evaluate(async (value) => {
++    const res = await fetch('/api/users/me/preferences/grid_layout', {
++      method: 'PUT',
++      headers: {
++        'Content-Type': 'application/json',
++        Authorization: `Bearer ${localStorage.getItem('token')}`,
++      },
++      body: JSON.stringify({ value, base_updated_at: null }),
++    })
++    return res.status
++  }, LAYOUT)
++  expect(status).toBe(200)
++  await page.reload()
++  await page.getByRole('button', { name: 'grid', exact: true }).click()
++  await expect(page.locator('.fleet-canvas')).toBeVisible()
++  // Only this spec's lines: a live stack may already have an org of its own.
++  await expect(page.locator(OUR_LINES)).toHaveCount(REPORTS.length, { timeout: 15000 })
++}
++
++/** Screen-space first/last point of each rendered line, keyed by edge id. */
++async function lineEnds(page) {
++  return page.evaluate(() => {
++    const out = {}
++    for (const g of document.querySelectorAll('.gv-wire')) {
++      const path = g.querySelector('.gv-wire-line')
++      const m = path.getScreenCTM()
++      const at = (len) => {
++        const p = path.getPointAtLength(len)
++        return { x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f }
++      }
++      out[g.dataset.edge] = { start: at(0), end: at(path.getTotalLength()) }
++    }
++    return out
++  })
++}
++
++async function tileRect(page, name) {
++  return page.locator(`.gv-tile[data-agent="${name}"]`).evaluate((el) => {
++    const r = el.getBoundingClientRect()
++    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, cx: (r.left + r.right) / 2 }
++  })
++}
++
++/**
++ * Per line, how far (screen px) its first point is from the manager's
++ * bottom-centre and its last point from the report's top-centre. Lines snap to
++ * a new layout while tiles glide there, so callers poll this until it settles.
++ */
++async function anchorError(page) {
++  const ends = await lineEnds(page)
++  const boss = await tileRect(page, 'e2e-boss')
++  const out = {}
++  for (const report of REPORTS) {
++    const e = ends[`${report}→e2e-boss`]
++    if (!e) {
++      out[report] = Infinity
++      continue
++    }
++    const rep = await tileRect(page, report)
++    out[report] = Math.max(
++      Math.abs(e.start.x - boss.cx),
++      Math.abs(e.start.y - boss.bottom),
++      Math.abs(e.end.x - rep.cx),
++      Math.abs(e.end.y - rep.top)
++    )
++  }
++  return out
++}
++
++// One entry per report: `expectAnchored` alone would pass with no lines drawn.
++const EVERY_LINE_DRAWN = Object.fromEntries(REPORTS.map((r) => [r, expect.any(Number)]))
++// 2px slack: the canvas is zoomed to fit, so world px are not screen px.
++async function expectAnchored(page) {
++  await expect
++    .poll(async () => Object.values(await anchorError(page)).every((d) => d <= 2), {
++      message: 'every line starts at the manager bottom-centre and ends at the report top-centre',
++      timeout: 10000,
++    })
++    .toBe(true)
++}
++
++test.describe('grid org lines are drawn top-down (#2066)', () => {
++  test.beforeEach(async ({ page }) => {
++    await clearBrowserGridState(page)
++    await extendFleet(page)
++  })
++
++  test('@smoke every line leaves the manager bottom-centre and enters the report top-centre', async ({
++    page,
++  }) => {
++    await gotoGridWithLayout(page)
++    await expectAnchored(page)
++    expect(await anchorError(page)).toEqual(EVERY_LINE_DRAWN)
++  })
++
++  test('hovering the part of a line its siblings do not share names that line', async ({ page }) => {
++    await gotoGridWithLayout(page)
++    await expectAnchored(page)
++    for (const report of REPORTS) {
++      const id = `${report}→e2e-boss`
++      // Midpoint of the hit path, in screen px, mapped the way `lineEnds`
++      // maps the drawn line. Polled: the view may still be gliding to fit,
++      // so each try re-measures before it moves the pointer.
++      await expect
++        .poll(async () => {
++          const pt = await page.evaluate((edge) => {
++            const hit = [...document.querySelectorAll('.gv-wire-hit')].find((el) => el.dataset.edge === edge)
++            const p = hit.getPointAtLength(hit.getTotalLength() / 2)
++            const m = hit.getScreenCTM()
++            return { x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f }
++          }, id)
++          await page.mouse.move(pt.x, pt.y)
++          const chip = page.locator('.gv-edgechip')
++          return (await chip.count()) ? chip.textContent() : ''
++        }, { message: id, timeout: 10000 })
++        .toMatch(new RegExp(`^e2e-boss → ${report} `))
++      await page.mouse.move(0, 0)
++      await expect(page.locator('.gv-edgechip')).toHaveCount(0)
++    }
++  })
++})
+diff --git a/src/frontend/src/components/FleetGrid.vue b/src/frontend/src/components/FleetGrid.vue
+index 66c9639d5..0878b378a 100644
+--- a/src/frontend/src/components/FleetGrid.vue
++++ b/src/frontend/src/components/FleetGrid.vue
+@@ -49,17 +49,28 @@
+         :viewBox="`0 0 ${wireLayer.w} ${wireLayer.h}`"
+       >
+         <g :transform="`translate(${-wireLayer.x},${-wireLayer.y})`">
+-          <g v-for="e in wireLayer.edges" :key="e.id" class="gv-wire" :class="edgeClass(e)">
+-            <path
+-              class="gv-wire-hit"
+-              :d="e.d"
+-              @click.stop="removeEdge(e)"
+-              @pointerenter="onEdgeEnter(e)"
+-              @pointerleave="onEdgeLeave(e)"
+-            ></path>
+-            <path class="gv-wire-line" :d="e.d"></path>
+-            <path class="gv-wire-ah" :d="e.ah"></path>
++          <!-- One translucent group per tier (dim → base → hot): a trunk or bus
++               shared by several lines keeps one tone, and a highlighted line
++               paints over its siblings (#2066). -->
++          <g v-for="t in wireTiers" :key="t.cls" class="gv-wire-tier" :class="t.cls">
++            <g v-for="e in t.edges" :key="e.id" class="gv-wire" :data-edge="e.id">
++              <path class="gv-wire-line" :d="e.d"></path>
++              <path class="gv-wire-ah" :d="e.ah"></path>
++            </g>
+           </g>
++          <!-- Hit targets cover only the part of a line no sibling shares
++               (`computeEdges` → `hit`), so a click on a shared trunk or bus
++               can never remove an arbitrary sibling. -->
++          <path
++            v-for="e in wireLayer.edges"
++            :key="'hit:' + e.id"
++            class="gv-wire-hit"
++            :data-edge="e.id"
++            :d="e.hit"
++            @click.stop="removeEdge(e)"
++            @pointerenter="onEdgeEnter(e)"
++            @pointerleave="onEdgeLeave(e)"
++          ></path>
+           <template v-if="connectDraft">
+             <path class="gv-wire-line adding" :d="connectDraft.d"></path>
+             <path class="gv-wire-ah adding" :d="connectDraft.ah"></path>
+@@ -570,6 +581,7 @@ const {
+   deptByAgent,
+   zones,
+   wireLayer,
++  wireTiers,
+   connectDraft,
+   zoneSockets,
+   hoverAgent,
+@@ -582,7 +594,6 @@ const {
+   onTileLeave,
+   onEdgeEnter,
+   onEdgeLeave,
+-  edgeClass,
+   startConnect,
+   removeEdge,
+   trackDropZone,
+@@ -1486,14 +1497,26 @@ onBeforeUnmount(() => {
+   fill: none;
+   stroke: var(--gv-wire);
+   stroke-width: 1.5;
+-  opacity: 0.55;
+-  transition: opacity 0.15s ease;
++  stroke-linejoin: round;
++  stroke-linecap: round;
+ }
+ .gv-wire-ah {
+   fill: var(--gv-wire);
+   stroke: none;
++}
++/* Opacity lives on the tier group, not on each path, so overlapping segments
++   of one tier composite once (gridOrg.paintTiers). */
++.gv-wire-tier {
+   opacity: 0.55;
+-  transition: opacity 0.15s ease;
++}
++.gv-wire-tier.hot {
++  opacity: 0.95;
++}
++.gv-wire-tier.hot .gv-wire-line {
++  stroke-width: 2;
++}
++.gv-wire-tier.dim {
++  opacity: 0.12;
+ }
+ .gv-wire-hit {
+   fill: none;
+@@ -1502,17 +1525,6 @@ onBeforeUnmount(() => {
+   pointer-events: stroke;
+   cursor: pointer;
+ }
+-.gv-wire.hot .gv-wire-line,
+-.gv-wire.hot .gv-wire-ah {
+-  opacity: 0.95;
+-}
+-.gv-wire.hot .gv-wire-line {
+-  stroke-width: 2;
+-}
+-.gv-wire.dim .gv-wire-line,
+-.gv-wire.dim .gv-wire-ah {
+-  opacity: 0.12;
+-}
+ .gv-wire-line.adding {
+   stroke: var(--gv-blue);
+   stroke-dasharray: 5 4;
+diff --git a/src/frontend/src/composables/useOrgOverlay.js b/src/frontend/src/composables/useOrgOverlay.js
+index 95894baab..3384765a7 100644
+--- a/src/frontend/src/composables/useOrgOverlay.js
++++ b/src/frontend/src/composables/useOrgOverlay.js
+@@ -24,6 +24,7 @@ import {
+   newcomerOrigin,
+   orgTagFits,
+   arrowheadPath,
++  paintTiers,
+ } from '@/utils/gridOrg'
+ 
+ /**
+@@ -131,6 +132,10 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+     if (!hoverAgent.value) return ''
+     return e.manager === hoverAgent.value || e.report === hoverAgent.value ? 'hot' : 'dim'
+   }
++  // Paint order + per-tier opacity for the wire layer (see paintTiers).
++  const wireTiers = computed(() =>
++    wireLayer.value ? paintTiers(wireLayer.value.edges, edgeClass) : []
++  )
+ 
+   // --- connect drag (bottom port: manager → drop target becomes the report) ---
+   const connecting = ref(null) // { source, sx, sy, x, y }
+@@ -197,14 +202,17 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+     }
+   }
+ 
++  // The live line follows the same rule as a committed one (#2066): it
++  // leaves the port downward and reaches the cursor from above, even when the
++  // cursor is above the port (the curve loops round; the committed line makes
++  // the same turn with an orthogonal detour up a lane).
+   const connectDraft = computed(() => {
+     const c = connecting.value
+     if (!c) return null
+-    const s = c.y >= c.sy ? 1 : -1
+     const k = Math.min(120, Math.max(30, Math.abs(c.y - c.sy) * 0.4))
+     return {
+-      d: `M ${c.sx} ${c.sy} C ${c.sx} ${c.sy + s * k}, ${c.x} ${c.y - s * k}, ${c.x} ${c.y}`,
+-      ah: arrowheadPath(c.x, c.y, true, s),
++      d: `M ${c.sx} ${c.sy} C ${c.sx} ${c.sy + k}, ${c.x} ${c.y - k}, ${c.x} ${c.y}`,
++      ah: arrowheadPath(c.x, c.y, true, 1),
+     }
+   })
+ 
+@@ -479,6 +487,7 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+     deptByAgent,
+     zones,
+     wireLayer,
++    wireTiers,
+     connectDraft,
+     zoneSockets,
+     // hover / drag state
+diff --git a/src/frontend/src/utils/gridOrg.js b/src/frontend/src/utils/gridOrg.js
+index f3988d750..20adf146d 100644
+--- a/src/frontend/src/utils/gridOrg.js
++++ b/src/frontend/src/utils/gridOrg.js
+@@ -197,17 +197,74 @@ export function zoneAt(zones, x, y) {
+   return best
+ }
+ 
+-function edgePath(ax, ay, bx, by, vertical) {
+-  const k = Math.min(120, Math.max(28, (vertical ? Math.abs(by - ay) : Math.abs(bx - ax)) * 0.4))
+-  if (vertical) {
+-    const s = by > ay ? 1 : -1
+-    return `M ${ax} ${ay} C ${ax} ${ay + s * k}, ${bx} ${by - s * k}, ${bx} ${by}`
++/**
++ * Reporting-line routing (#2066). Lines are an org chart: they leave a
++ * manager at BOTTOM-centre and enter a report at TOP-centre, always, and run
++ * only through the lattice gaps:
++ *
++ *   - BUS_DROP: the horizontal "bus" sits this far below the manager row. It
++ *     is the corridor between a zone frame's bottom chrome and the next row's
++ *     zone header (ZONE_CHROME contract), so a bus never crosses a zone label.
++ *     Every report of one manager shares that bus, so siblings read as one
++ *     tree, not a fan of separate curves.
++ *   - LANE_X: vertical detours run this far right of a column's right edge:
++ *     the corridor between a zone frame's right chrome and the next column's
++ *     half-out avatar (AVATAR_OVERHANG).
++ *   - ELBOW_R: corner radius of every turn.
++ *   - ARRIVAL_SPREAD: a report with several managers gets one arrival point
++ *     per manager, this far apart and centred on top-centre, so each line
++ *     keeps its own final drop (its own hover/click target).
++ */
++const AVATAR_OVERHANG = 26 // AgentTile's .gtile-avatar: 52px, centred on the tile's left edge
++export const BUS_DROP = Math.round((ZONE_CHROME.bottom + GAP_Y - ZONE_CHROME.top) / 2)
++export const LANE_X = Math.round((ZONE_CHROME.right + GAP_X - AVATAR_OVERHANG) / 2)
++export const ELBOW_R = 8
++export const ARRIVAL_SPREAD = 16
++
++/**
++ * SVG path through orthogonal waypoints with rounded corners. Repeated and
++ * collinear waypoints are dropped first; each corner's radius is clamped to
++ * half of its shorter neighbouring segment so short jogs stay well-formed.
++ */
++export function orthogonalPath(points, r = ELBOW_R) {
++  const pts = []
++  for (const p of points) {
++    const last = pts[pts.length - 1]
++    if (last && last.x === p.x && last.y === p.y) continue
++    if (pts.length >= 2) {
++      const prev = pts[pts.length - 2]
++      if ((prev.x === last.x && last.x === p.x) || (prev.y === last.y && last.y === p.y)) {
++        pts[pts.length - 1] = p
++        continue
++      }
++    }
++    pts.push(p)
+   }
+-  const s = bx > ax ? 1 : -1
+-  return `M ${ax} ${ay} C ${ax + s * k} ${ay}, ${bx - s * k} ${by}, ${bx} ${by}`
++  if (pts.length === 0) return ''
++  let d = `M ${pts[0].x} ${pts[0].y}`
++  for (let i = 1; i < pts.length - 1; i++) {
++    const p0 = pts[i - 1]
++    const p1 = pts[i]
++    const p2 = pts[i + 1]
++    const lenIn = Math.abs(p1.x - p0.x) + Math.abs(p1.y - p0.y)
++    const lenOut = Math.abs(p2.x - p1.x) + Math.abs(p2.y - p1.y)
++    const k = Math.min(r, lenIn / 2, lenOut / 2)
++    const ux = Math.sign(p1.x - p0.x)
++    const uy = Math.sign(p1.y - p0.y)
++    const vx = Math.sign(p2.x - p1.x)
++    const vy = Math.sign(p2.y - p1.y)
++    d += ` L ${p1.x - ux * k} ${p1.y - uy * k} Q ${p1.x} ${p1.y} ${p1.x + vx * k} ${p1.y + vy * k}`
++  }
++  const end = pts[pts.length - 1]
++  if (pts.length > 1) d += ` L ${end.x} ${end.y}`
++  return d
+ }
+ 
+-/** Arrowhead polygon at the endpoint, oriented along the arrival axis. */
++/**
++ * Arrowhead polygon at the endpoint, oriented along the arrival axis.
++ * Reporting lines always arrive from above (`vertical`, `s = 1`); the other
++ * orientations are kept for callers drawing non-org arrows.
++ */
+ export function arrowheadPath(bx, by, vertical, s) {
+   if (vertical) {
+     return `M ${bx} ${by} L ${bx - 4} ${by - s * 8} L ${bx + 4} ${by - s * 8} Z`
+@@ -215,55 +272,176 @@ export function arrowheadPath(bx, by, vertical, s) {
+   return `M ${bx} ${by} L ${bx - s * 8} ${by - 4} L ${bx - s * 8} ${by + 4} Z`
+ }
+ 
++/** x of the vertical lane just right of column `c` (inside the gap). */
++function laneRightOf(c) {
++  return cellXY(c, 0)[0] + CELL_W + LANE_X
++}
++
+ /**
+- * Reporting edges as world-space cubic paths, manager → report (arrowhead at
+- * the report — direction IS the payload, so every edge carries `ah`).
+- * Anchors sit on the facing tile edges along the dominant axis. Edges whose
+- * endpoint isn't placed (dangling tag, filtered roster) are skipped.
++ * Waypoints for one reporting line, manager cell `m` → report cell `r`,
++ * arriving at `bx` on the report's top edge. Three shapes:
++ *
++ *   1. Report one row below, or further below with every cell in between in
++ *      its column empty: trunk down to the bus, along the bus, straight drop.
++ *   2. Report further below with a tile in the way: trunk, bus, then down the
++ *      lane beside the report's column to the gap above its row, then in.
++ *   3. Report on the same row or above (the layout is the user's, so this
++ *      happens): trunk, bus, up the lane beside the manager's column to the
++ *      gap above the report's row, then in from above. The line loops, which
++ *      is the honest picture of an upside-down pair; Tidy / Group by dept
++ *      keep it rare.
+  */
++function routePoints(m, r, bx, occupied) {
++  const [mx0, my0] = cellXY(m.c, m.r)
++  const [, ry0] = cellXY(r.c, r.r)
++  const ax = mx0 + CELL_W / 2
++  const ay = my0 + CELL_H
++  const by = ry0
++  const busY = ay + BUS_DROP
++  const approachY = by - GAP_Y + BUS_DROP
++  const start = [{ x: ax, y: ay }, { x: ax, y: busY }]
++
++  if (r.r > m.r) {
++    let blocked = false
++    for (let row = m.r + 1; row < r.r; row++) {
++      if (occupied.has(`${r.c},${row}`)) {
++        blocked = true
++        break
++      }
++    }
++    if (!blocked) return [...start, { x: bx, y: busY }, { x: bx, y: by }]
++    // Lane on the side of the report's column that faces the manager.
++    const lane = m.c <= r.c ? laneRightOf(r.c - 1) : laneRightOf(r.c)
++    return [...start, { x: lane, y: busY }, { x: lane, y: approachY }, { x: bx, y: approachY }, { x: bx, y: by }]
++  }
++
++  // Same row or above: detour up the lane on the report's side of the manager.
++  const lane = r.c < m.c ? laneRightOf(m.c - 1) : laneRightOf(m.c)
++  return [...start, { x: lane, y: busY }, { x: lane, y: approachY }, { x: bx, y: approachY }, { x: bx, y: by }]
++}
++
++/**
++ * Reporting edges as world-space orthogonal paths, manager → report
++ * (arrowhead at the report: direction IS the payload, so every edge carries
++ * `ah`). Every edge leaves the manager's bottom-centre and enters the
++ * report's top-centre (#2066); see `routePoints` for the three shapes.
++ *
++ * `d` is the full line. `hit` is the hover/click target: the line's tail
++ * back to the last point where it runs along any other line (`ownTail`). An
++ * only report gets its whole line; siblings that share a trunk, a bus or a
++ * lane get everything after it. A hover or a click-to-remove therefore always
++ * names one line, never an arbitrary sibling. `mid` sits on the final drop,
++ * for the hover chip.
++ *
++ * Known limit: two managers on the same row whose reports sit in the gap
++ * between them draw their buses at the same height, so those buses can
++ * overlap for part of their run. Each line stays readable by its own trunk
++ * and drop, and `hit` excludes the overlap.
++ *
++ * Obstacles are the placed agents and widget tiles only: a layout key left
++ * behind by a deleted agent never forces a detour.
++ * Edges whose endpoint isn't placed (dangling tag, filtered roster) are skipped.
++ */
++const segKey = (a, b) => (a.x === b.x ? `v${a.x}` : `h${a.y}`)
++
++/**
++ * The part of `pts` (a polyline ending at its report) that no other line
++ * runs along: walk back from the end and stop at the first collinear overlap.
++ * `lines` maps segKey → [{ lo, hi, id }] for every edge's segments.
++ */
++function ownTail(pts, id, lines) {
++  const out = [pts[pts.length - 1]]
++  for (let i = pts.length - 1; i > 0; i--) {
++    const q = pts[i]
++    const p = pts[i - 1]
++    if (p.x === q.x && p.y === q.y) continue
++    const along = p.x === q.x ? 'y' : 'x'
++    const dir = Math.sign(p[along] - q[along])
++    const segLo = Math.min(p[along], q[along])
++    const segHi = Math.max(p[along], q[along])
++    let stop = null
++    for (const o of lines.get(segKey(p, q)) || []) {
++      if (o.id === id) continue
++      const lo = Math.max(o.lo, segLo)
++      const hi = Math.min(o.hi, segHi)
++      if (hi - lo < 1) continue // disjoint, or touching at a corner
++      const near = dir > 0 ? lo : hi
++      if (stop === null || (dir > 0 ? near < stop : near > stop)) stop = near
++    }
++    if (stop !== null) {
++      if (stop !== q[along]) out.unshift(along === 'y' ? { x: q.x, y: stop } : { x: stop, y: q.y })
++      return out
++    }
++    out.unshift(p)
++  }
++  return out
++}
++
+ export function computeEdges(layout, agents) {
+-  const placed = new Set(Object.keys(layout))
++  const placed = new Set(agents.filter((a) => layout[a.name]).map((a) => a.name))
++  const occupied = new Set(
++    [...[...placed].map((n) => layout[n]), ...Object.values(nonAgentEntries(layout, agents))]
++      .map((p) => `${p.c},${p.r}`)
++  )
+   const edges = []
++  const routes = []
++  const lines = new Map()
+   for (const a of agents) {
+-    for (const manager of managersOf(a)) {
+-      if (manager === a.name) continue
+-      if (!placed.has(a.name) || !placed.has(manager)) continue
+-      const mp = layout[manager]
++    if (!placed.has(a.name)) continue
++    const managers = managersOf(a).filter((m) => m !== a.name && placed.has(m))
++    managers.forEach((manager, i) => {
+       const rp = layout[a.name]
+-      const [mx0, my0] = cellXY(mp.c, mp.r)
+       const [rx0, ry0] = cellXY(rp.c, rp.r)
+-      const mx = mx0 + CELL_W / 2
+-      const my = my0 + CELL_H / 2
+-      const rx = rx0 + CELL_W / 2
+-      const ry = ry0 + CELL_H / 2
+-      const vertical = Math.abs(ry - my) >= Math.abs(rx - mx)
+-      let ax, ay, bx, by, s
+-      if (vertical) {
+-        s = ry > my ? 1 : -1
+-        ax = mx
+-        ay = my + (s * CELL_H) / 2
+-        bx = rx
+-        by = ry - (s * CELL_H) / 2
+-      } else {
+-        s = rx > mx ? 1 : -1
+-        ax = mx + (s * CELL_W) / 2
+-        ay = my
+-        bx = rx - (s * CELL_W) / 2
+-        by = ry
++      const bx = rx0 + CELL_W / 2 + (i - (managers.length - 1) / 2) * ARRIVAL_SPREAD
++      const by = ry0
++      const pts = routePoints(layout[manager], rp, bx, occupied)
++      const id = `${a.name}→${manager}`
++      for (let k = 1; k < pts.length; k++) {
++        const [p, q] = [pts[k - 1], pts[k]]
++        if (p.x === q.x && p.y === q.y) continue
++        const along = p.x === q.x ? 'y' : 'x'
++        const key = segKey(p, q)
++        if (!lines.has(key)) lines.set(key, [])
++        lines.get(key).push({ lo: Math.min(p[along], q[along]), hi: Math.max(p[along], q[along]), id })
+       }
+-      edges.push({
+-        id: `${a.name}→${manager}`,
++      // The final drop: from the last turn into the report's top edge.
++      const turn = pts[pts.length - 2]
++      const edge = {
++        id,
+         manager,
+         report: a.name,
+-        d: edgePath(ax, ay, bx, by, vertical),
+-        ah: arrowheadPath(bx, by, vertical, s),
+-        mid: { x: (ax + bx) / 2, y: (ay + by) / 2 },
+-      })
+-    }
++        d: orthogonalPath(pts),
++        hit: '',
++        ah: arrowheadPath(bx, by, true, 1),
++        mid: { x: bx, y: (turn.y + by) / 2 },
++      }
++      edges.push(edge)
++      routes.push([edge, pts])
++    })
+   }
++  for (const [edge, pts] of routes) edge.hit = orthogonalPath(ownTail(pts, edge.id, lines))
+   return edges
+ }
+ 
++/**
++ * Edges bucketed for painting: dimmed first, then normal, then highlighted,
++ * so a highlighted line is never painted over by a sibling that shares its
++ * trunk or bus. Each tier is drawn as ONE translucent group, which keeps a
++ * segment shared by several edges the same tone as an unshared one (per-path
++ * opacity would stack and darken every shared trunk).
++ * `classOf(edge)` returns 'hot', 'dim' or '' (the overlay's edgeClass).
++ */
++export function paintTiers(edges, classOf) {
++  const tiers = { dim: [], base: [], hot: [] }
++  for (const e of edges) {
++    const cls = classOf(e)
++    tiers[cls === 'hot' || cls === 'dim' ? cls : 'base'].push(e)
++  }
++  return ['dim', 'base', 'hot']
++    .filter((cls) => tiers[cls].length > 0)
++    .map((cls) => ({ cls, edges: tiers[cls] }))
++}
++
+ function blockCols(n) {
+   return n <= 2 ? n : n <= 6 ? 2 : 3
+ }
+diff --git a/src/frontend/tests/unit/gridOrg.spec.js b/src/frontend/tests/unit/gridOrg.spec.js
+index d5fa2153a..96cb0c011 100644
+--- a/src/frontend/tests/unit/gridOrg.spec.js
++++ b/src/frontend/tests/unit/gridOrg.spec.js
+@@ -19,7 +19,14 @@ import {
+   arrangeByDept,
+   tidyByDept,
+   newcomerOrigin,
++  orthogonalPath,
++  paintTiers,
++  BUS_DROP,
++  LANE_X,
++  ELBOW_R,
++  ARRIVAL_SPREAD,
+ } from '@/utils/gridOrg'
++import { CELL_W, CELL_H, cellXY } from '@/utils/gridLayout'
+ 
+ const agent = (name, tags = [], status = 'stopped') => ({ name, tags, status })
+ 
+@@ -253,3 +260,346 @@ describe('namespace constants', () => {
+     expect(REPORTS_PREFIX).toBe('reports-to-')
+   })
+ })
++
++/**
++ * #2066: on the Grid org overlay, every reporting line leaves the manager
++ * tile at bottom-centre and enters the report tile at top-centre, whatever
++ * the tiles' relative lattice positions, and is routed so it reads as an org
++ * chart (orthogonal, through the gaps, siblings on one bus).
++ */
++
++const bottomCentre = (p) => {
++  const [x, y] = cellXY(p.c, p.r)
++  return { x: x + CELL_W / 2, y: y + CELL_H }
++}
++const topCentre = (p) => {
++  const [x, y] = cellXY(p.c, p.r)
++  return { x: x + CELL_W / 2, y }
++}
++
++/** Parse our own path dialect (M / L / Q, absolute) into a point list. */
++function pathPoints(d) {
++  const nums = d.match(/[MLQ]|-?\d+(?:\.\d+)?/g)
++  const pts = []
++  let i = 0
++  while (i < nums.length) {
++    const cmd = nums[i++]
++    const n = cmd === 'Q' ? 4 : 2
++    const vals = nums.slice(i, i + n).map(Number)
++    i += n
++    for (let k = 0; k < vals.length; k += 2) pts.push({ x: vals[k], y: vals[k + 1], cmd })
++  }
++  return pts
++}
++
++/** Consecutive point pairs. Q control points sit ON the corner, so the
++ *  control polygon is the exact orthogonal polyline the curve rounds. */
++function segments(d) {
++  const pts = pathPoints(d)
++  const segs = []
++  for (let i = 1; i < pts.length; i++) segs.push([pts[i - 1], pts[i]])
++  return segs
++}
++
++/** True when an axis-aligned segment enters a rect's open interior. */
++function segmentEntersRect([a, b], r) {
++  const x0 = Math.min(a.x, b.x)
++  const x1 = Math.max(a.x, b.x)
++  const y0 = Math.min(a.y, b.y)
++  const y1 = Math.max(a.y, b.y)
++  return Math.max(x0, r.x0) < Math.min(x1, r.x1) || (x0 === x1 && x0 > r.x0 && x0 < r.x1)
++    ? Math.max(y0, r.y0) < Math.min(y1, r.y1) || (y0 === y1 && y0 > r.y0 && y0 < r.y1)
++    : false
++}
++
++function tileRect(p) {
++  const [x, y] = cellXY(p.c, p.r)
++  return { x0: x, y0: y, x1: x + CELL_W, y1: y + CELL_H }
++}
++/** The half-out avatar on a tile's left edge (AgentTile .gtile-avatar). */
++function avatarRect(p) {
++  const [x, y] = cellXY(p.c, p.r)
++  return { x0: x - 26, y0: y + 12, x1: x, y1: y + 64 }
++}
++
++function endsOf(e) {
++  const pts = pathPoints(e.d)
++  return { start: pts[0], end: pts[pts.length - 1] }
++}
++
++describe('#2066 reporting lines leave the manager bottom and enter the report top', () => {
++  // Every relative position the lattice allows, manager at (0,0).
++  const cases = [
++    ['directly below', { c: 0, r: 1 }],
++    ['below-right (lateral offset)', { c: 1, r: 1 }],
++    ['below-left (lateral offset)', { c: -2, r: 1 }],
++    ['same row, right (was a side-to-side arrow)', { c: 1, r: 0 }],
++    ['same row, left (was a side-to-side arrow)', { c: -1, r: 0 }],
++    ['far right, one row down (was a side anchor)', { c: 4, r: 1 }],
++    ['directly above (was flipped: manager top to report bottom)', { c: 0, r: -1 }],
++    ['above-right', { c: 2, r: -1 }],
++    ['above-left, far', { c: -3, r: -2 }],
++    ['two rows down', { c: 0, r: 2 }],
++  ]
++
++  it.each(cases)('%s', (_label, repPos) => {
++    const layout = { boss: { c: 0, r: 0 }, rep: repPos }
++    const [e] = computeEdges(layout, [agent('boss'), agent('rep', ['reports-to-boss'])])
++    const { start, end } = endsOf(e)
++    expect(start).toMatchObject(bottomCentre(layout.boss))
++    expect(end).toMatchObject(topCentre(layout.rep))
++    // The arrowhead points DOWN into the report's top edge.
++    const ah = pathPoints(e.ah)
++    expect(ah[0]).toMatchObject(topCentre(layout.rep))
++    expect(ah[1].y).toBe(ah[0].y - 8)
++    expect(ah[2].y).toBe(ah[0].y - 8)
++    // First move is down out of the manager, last move is down into the report.
++    const segs = segments(e.d)
++    expect(segs[0][1].x).toBe(start.x)
++    expect(segs[0][1].y).toBeGreaterThan(start.y)
++    const last = segs[segs.length - 1]
++    expect(last[0].x).toBe(end.x)
++    expect(last[0].y).toBeLessThan(end.y)
++  })
++
++  it('no segment is diagonal: the line is orthogonal with rounded corners', () => {
++    const layout = { boss: { c: 0, r: 0 }, a: { c: 2, r: 1 }, b: { c: -1, r: -1 } }
++    const edges = computeEdges(layout, [
++      agent('boss'),
++      agent('a', ['reports-to-boss']),
++      agent('b', ['reports-to-boss']),
++    ])
++    for (const e of edges) {
++      for (const cmd of e.d.match(/[A-Z]/g)) expect(['M', 'L', 'Q']).toContain(cmd)
++      for (const [p, q] of segments(e.d)) expect(p.x === q.x || p.y === q.y).toBe(true)
++    }
++  })
++
++  it('reports of one manager share one bus just below the manager', () => {
++    const layout = {
++      boss: { c: 1, r: 0 },
++      a: { c: 0, r: 1 },
++      b: { c: 1, r: 1 },
++      c: { c: 3, r: 1 },
++    }
++    const edges = computeEdges(layout, [
++      agent('boss'),
++      agent('a', ['reports-to-boss']),
++      agent('b', ['reports-to-boss']),
++      agent('c', ['reports-to-boss']),
++    ])
++    const busY = bottomCentre(layout.boss).y + BUS_DROP
++    for (const e of edges) {
++      const ys = pathPoints(e.d).map((p) => p.y)
++      if (e.report !== 'b') expect(ys).toContain(busY) // b sits straight below: no bus needed
++    }
++  })
++
++  it('the bus sits in the corridor between a zone frame and the next row\'s zone header', () => {
++    // Bottom chrome of the manager's zone ends at +bottom; the next row's
++    // zone frame starts at GAP_Y - top. The bus must be strictly between.
++    expect(BUS_DROP).toBeGreaterThan(ZONE_CHROME.bottom)
++    expect(BUS_DROP).toBeLessThan(GAP_Y - ZONE_CHROME.top)
++    // Lanes: clear of the zone's right chrome and the next column's avatar.
++    expect(LANE_X).toBeGreaterThan(ZONE_CHROME.right)
++    expect(LANE_X).toBeLessThan(GAP_X - 26)
++  })
++
++  it('a tile in the way of a straight drop sends the line down the lane instead', () => {
++    const layout = { boss: { c: 0, r: 0 }, mid: { c: 1, r: 1 }, rep: { c: 1, r: 2 } }
++    const [e] = computeEdges(layout, [
++      agent('boss'),
++      agent('mid'),
++      agent('rep', ['reports-to-boss']),
++    ])
++    for (const s of segments(e.d)) expect(segmentEntersRect(s, tileRect(layout.mid))).toBe(false)
++    // Without the obstacle the same pair is a straight drop through the empty cell.
++    const [clear] = computeEdges(
++      { boss: layout.boss, rep: layout.rep },
++      [agent('boss'), agent('rep', ['reports-to-boss'])]
++    )
++    expect(pathPoints(clear.d).length).toBeLessThan(pathPoints(e.d).length)
++  })
++
++  it('a report with two managers gets two distinct arrival points', () => {
++    const layout = { m1: { c: 0, r: 0 }, m2: { c: 2, r: 0 }, rep: { c: 1, r: 1 } }
++    const edges = computeEdges(layout, [
++      agent('m1'),
++      agent('m2'),
++      agent('rep', ['reports-to-m1', 'reports-to-m2']),
++    ])
++    expect(edges).toHaveLength(2)
++    const xs = edges.map((e) => endsOf(e).end.x).sort((a, b) => a - b)
++    const centre = topCentre(layout.rep).x
++    expect(xs).toEqual([centre - ARRIVAL_SPREAD / 2, centre + ARRIVAL_SPREAD / 2])
++    expect(edges[0].hit).not.toBe(edges[1].hit)
++  })
++
++  it('a widget tile is an obstacle too; a key left by a deleted agent is not', () => {
++    const base = { boss: { c: 0, r: 0 }, rep: { c: 1, r: 2 } }
++    const agents = [agent('boss'), agent('rep', ['reports-to-boss'])]
++    const [clear] = computeEdges(base, agents)
++    const [ghost] = computeEdges({ ...base, 'deleted-agent': { c: 1, r: 1 } }, agents)
++    expect(ghost.d).toBe(clear.d)
++    const [widget] = computeEdges({ ...base, 'widget:clock': { c: 1, r: 1 } }, agents)
++    expect(pathPoints(widget.d).length).toBeGreaterThan(pathPoints(clear.d).length)
++  })
++
++  it('an only report is hoverable along its whole line', () => {
++    const layout = { boss: { c: 0, r: 0 }, rep: { c: 2, r: 1 } }
++    const [e] = computeEdges(layout, [agent('boss'), agent('rep', ['reports-to-boss'])])
++    expect(e.hit).toBe(e.d)
++  })
++
++  it('with siblings, the hit target starts after the last segment another line runs along', () => {
++    const layout = { boss: { c: 0, r: 0 }, mid: { c: 1, r: 1 }, rep: { c: 1, r: 2 }, sib: { c: 0, r: 1 } }
++    const edges = computeEdges(layout, [
++      agent('boss'),
++      agent('mid'),
++      agent('rep', ['reports-to-boss']),
++      agent('sib', ['reports-to-boss']),
++    ])
++    const e = edges.find((x) => x.report === 'rep')
++    const busY = bottomCentre(layout.boss).y + BUS_DROP
++    const hit = pathPoints(e.hit)
++    // The trunk runs along `sib`'s straight drop, so the hit starts below it,
++    // at the bus, and keeps the lane, the approach and the final drop.
++    expect(hit[0].y).toBe(busY)
++    expect(hit.every((pt) => pt.y >= busY)).toBe(true)
++    expect(hit.length).toBeGreaterThan(4)
++  })
++
++  it('no two hit targets run along each other, so a hover always names one line', () => {
++    // Two reports detouring up the same lane (beside and above the manager)
++    // plus straight drops: the lane is shared, so neither hit may include it.
++    const layout = {
++      boss: { c: 1, r: 1 }, beside: { c: 2, r: 1 }, above: { c: 2, r: 0 },
++      below: { c: 1, r: 2 }, far: { c: 3, r: 2 },
++    }
++    const edges = computeEdges(layout, [
++      agent('boss'),
++      ...['beside', 'above', 'below', 'far'].map((n) => agent(n, ['reports-to-boss'])),
++    ])
++    const runs = edges.flatMap((e) => segments(e.hit).map(([a, b]) => ({ e: e.id, a, b })))
++      .filter(({ a, b }) => a.x === b.x || a.y === b.y)
++    for (const r of runs) {
++      for (const o of runs) {
++        if (o.e === r.e) continue
++        const sameLine = (r.a.x === r.b.x && o.a.x === o.b.x && r.a.x === o.a.x) ||
++          (r.a.y === r.b.y && o.a.y === o.b.y && r.a.y === o.a.y)
++        if (!sameLine) continue
++        const k = r.a.x === r.b.x ? 'y' : 'x'
++        const lo = Math.max(Math.min(r.a[k], r.b[k]), Math.min(o.a[k], o.b[k]))
++        const hi = Math.min(Math.max(r.a[k], r.b[k]), Math.max(o.a[k], o.b[k]))
++        expect(hi - lo, `${r.e} overlaps ${o.e}`).toBeLessThan(1)
++      }
++    }
++    for (const e of edges) expect(segments(e.hit).length).toBeGreaterThan(0)
++  })
++
++  it('siblings share the trunk, so each hit target starts at the bus and ends at its report', () => {
++    const layout = { boss: { c: 1, r: 0 }, a: { c: 0, r: 1 }, b: { c: 2, r: 1 } }
++    const edges = computeEdges(layout, [
++      agent('boss'),
++      agent('a', ['reports-to-boss']),
++      agent('b', ['reports-to-boss']),
++    ])
++    const junction = { x: bottomCentre(layout.boss).x, y: bottomCentre(layout.boss).y + BUS_DROP }
++    for (const e of edges) {
++      const pts = pathPoints(e.hit)
++      expect(pts[0]).toMatchObject(junction) // the trunk above it is shared
++      const q = pts[pts.length - 1]
++      expect(q).toMatchObject(topCentre(layout[e.report]))
++      expect(e.mid.x).toBe(q.x)
++      expect(e.mid.y).toBeGreaterThan(junction.y)
++      expect(e.mid.y).toBeLessThan(q.y)
++    }
++    expect(edges[0].hit).not.toBe(edges[1].hit)
++  })
++
++  // Property check over random fleets: whatever the user's layout, no line
++  // runs through a tile or an avatar, and the #2066 anchors always hold.
++  it('random layouts: no line crosses a tile or avatar; anchors always bottom → top', () => {
++    let seed = 2066
++    const rand = () => {
++      seed = (seed * 1103515245 + 12345) & 0x7fffffff
++      return seed / 0x7fffffff
++    }
++    const violations = []
++    let edgeCount = 0
++    for (let trial = 0; trial < 300; trial++) {
++      const n = 3 + Math.floor(rand() * 14)
++      const layout = {}
++      const used = new Set()
++      const agents = []
++      for (let i = 0; i < n; i++) {
++        let c, r
++        do {
++          c = Math.floor(rand() * 7) - 3
++          r = Math.floor(rand() * 5) - 2
++        } while (used.has(`${c},${r}`))
++        used.add(`${c},${r}`)
++        layout[`a${i}`] = { c, r }
++      }
++      for (let i = 0; i < n; i++) {
++        const tags = []
++        if (i > 0 && rand() < 0.8) tags.push(`reports-to-a${Math.floor(rand() * i)}`)
++        if (i > 1 && rand() < 0.1) tags.push(`reports-to-a${Math.floor(rand() * i)}`)
++        agents.push(agent(`a${i}`, [...new Set(tags)]))
++      }
++      const edges = computeEdges(layout, agents)
++      edgeCount += edges.length
++      for (const e of edges) {
++        const where = `trial ${trial} ${e.id}`
++        const { start, end } = endsOf(e)
++        const from = bottomCentre(layout[e.manager])
++        const to = topCentre(layout[e.report])
++        if (start.x !== from.x || start.y !== from.y) violations.push(`${where}: start off bottom-centre`)
++        if (end.y !== to.y || Math.abs(end.x - to.x) > CELL_W / 4) violations.push(`${where}: end off top-centre`)
++        for (const s of segments(e.d)) {
++          if (s[0].x !== s[1].x && s[0].y !== s[1].y) violations.push(`${where}: diagonal segment`)
++          for (const p of Object.values(layout)) {
++            if (segmentEntersRect(s, tileRect(p))) violations.push(`${where}: through tile ${p.c},${p.r}`)
++            if (segmentEntersRect(s, avatarRect(p))) violations.push(`${where}: through avatar ${p.c},${p.r}`)
++          }
++        }
++      }
++    }
++    expect(edgeCount).toBeGreaterThan(1000) // the property ran over a real sample
++    expect(violations).toEqual([])
++  })
++})
++
++describe('orthogonalPath', () => {
++  it('drops repeated and collinear waypoints', () => {
++    const d = orthogonalPath([
++      { x: 0, y: 0 },
++      { x: 0, y: 0 },
++      { x: 0, y: 10 },
++      { x: 0, y: 20 },
++    ])
++    expect(d).toBe('M 0 0 L 0 20')
++  })
++
++  it('clamps the corner radius to half the shorter neighbouring segment', () => {
++    const d = orthogonalPath([
++      { x: 0, y: 0 },
++      { x: 0, y: 6 },
++      { x: 100, y: 6 },
++    ])
++    // 6px leg → radius 3, not ELBOW_R.
++    expect(ELBOW_R).toBeGreaterThan(3)
++    expect(d).toBe('M 0 0 L 0 3 Q 0 6 3 6 L 100 6')
++  })
++})
++
++describe('paintTiers', () => {
++  it('paints dimmed, then normal, then highlighted lines; empty tiers dropped', () => {
++    const edges = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }]
++    const cls = { a: 'hot', b: '', c: 'dim', d: '' }
++    const tiers = paintTiers(edges, (e) => cls[e.id])
++    expect(tiers.map((t) => t.cls)).toEqual(['dim', 'base', 'hot'])
++    expect(tiers.map((t) => t.edges.map((e) => e.id))).toEqual([['c'], ['b', 'd'], ['a']])
++    expect(paintTiers(edges, () => '').map((t) => t.cls)).toEqual(['base'])
++  })
++})

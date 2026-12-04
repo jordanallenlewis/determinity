@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jordan Allen Lewis <42820601+jordanallenlewis@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:20:18 +0000
+Subject: [PATCH] feat(grid): opt-in "Arrow to manager" for reporting lines
+
+Reporting lines on the Grid read manager to report, with the arrowhead on the
+report. Some people read an org line the other way, as "reports to": the arrow
+should end on the manager.
+
+A new toggle in the org toolbar, "Arrow to manager", shown while Lines is on,
+keeps every route and moves the arrowhead to the manager's bottom edge,
+pointing up. The hover chip, the removal toast, the legend title and the
+connect draft follow it. It is saved with the other org toggles in the user's
+grid_org preference, and only while it is on.
+
+The default does not change: with the toggle off, the lines are exactly what
+they were, and a stored preference that never turned it on reads and saves as
+before. A unit test pins the default output of computeEdges.
+---
+ .../feature-flows/dashboard-grid-view.md      |   7 +
+ src/frontend/src/components/FleetGrid.vue     |  16 +-
+ src/frontend/src/composables/useOrgOverlay.js |  19 +-
+ src/frontend/src/stores/fleetGrid.js          |  15 +-
+ src/frontend/src/utils/gridOrg.js             |  11 +-
+ .../tests/unit/gridArrowToManager.spec.js     | 246 ++++++++++++++++++
+ 6 files changed, 303 insertions(+), 11 deletions(-)
+ create mode 100644 src/frontend/tests/unit/gridArrowToManager.spec.js
+
+diff --git a/docs/memory/feature-flows/dashboard-grid-view.md b/docs/memory/feature-flows/dashboard-grid-view.md
+index d7a29480d..af56bda85 100644
+--- a/docs/memory/feature-flows/dashboard-grid-view.md
++++ b/docs/memory/feature-flows/dashboard-grid-view.md
+@@ -713,6 +713,13 @@ abort the whole rename). Hard purge: `agent_cleanup.py:cascade_delete` calls
+ `delete_reports_to_refs` (dangling refs must not re-attach to a reused name).
+ Soft delete keeps refs; `computeEdges` skips unplaced endpoints.
+ 
++**Arrow direction (opt-in).** Lines read manager → report, arrowhead on the
++report's top edge (#2066). The org toolbar's "Arrow to manager" toggle
++(`grid_org.arrowToManager`, saved only while on) keeps every route and moves
++the arrowhead to the manager's bottom edge, pointing up; the hover chip, the
++removal toast, the legend title and the connect draft follow it. Off draws
++exactly as before (pinned in `tests/unit/gridArrowToManager.spec.js`).
++
+ **Guardrails.** Zones derived (hull model) — never constrain the lattice;
+ bootstrap fallback (first plain tag = dept while zero `dept-*` exist
+ fleet-wide) renders READ-ONLY zones; `zoneAt` resolves overlap by smallest
+diff --git a/src/frontend/src/components/FleetGrid.vue b/src/frontend/src/components/FleetGrid.vue
+index 20ff971e1..a33983497 100644
+--- a/src/frontend/src/components/FleetGrid.vue
++++ b/src/frontend/src/components/FleetGrid.vue
+@@ -85,7 +85,7 @@
+         v-if="hoverEdge && !connecting"
+         class="gv-edgechip"
+         :style="{ left: hoverEdge.mid.x + 'px', top: hoverEdge.mid.y + 'px' }"
+-      >{{ hoverEdge.manager }} → {{ hoverEdge.report }} · click line to remove</div>
++      >{{ edgeLabel(hoverEdge) }} · click line to remove</div>
+       <div
+         v-if="connecting && connectTarget"
+         class="gv-connectpill"
+@@ -259,6 +259,15 @@
+     <div class="gv-orgctl">
+       <button type="button" :class="{ on: showZones }" title="Show department zones (dept-* tags; plain tags as fallback)" @click="toggleZones">Zones</button>
+       <button type="button" :class="{ on: showLines }" title="Show reporting lines (reports-to-* tags)" @click="toggleLines">Lines</button>
++      <button
++        v-if="showLines"
++        type="button"
++        class="gv-arrowdir"
++        :class="{ on: arrowToManager }"
++        :aria-pressed="arrowToManager ? 'true' : 'false'"
++        title="Arrow points to the manager (report → manager)"
++        @click="toggleArrowToManager"
++      >Arrow to manager</button>
+       <button
+         type="button"
+         class="act"
+@@ -328,7 +337,7 @@
+       <span><i class="ls"></i>Scheduled</span>
+       <span><i class="lm"></i>Manual · MCP</span>
+       <span><i class="le"></i>External</span>
+-      <span v-if="showLines" class="lrep" title="Reporting line (manager → report)">
++      <span v-if="showLines" class="lrep" :title="arrowToManager ? 'Reporting line (report → manager)' : 'Reporting line (manager → report)'">
+         <svg viewBox="0 0 22 8" width="22" height="8" aria-hidden="true"><path d="M0 4 H14" stroke="currentColor" stroke-width="1.5" fill="none"></path><path d="M13 0.8 L21 4 L13 7.2 Z" fill="currentColor"></path></svg>
+         Reporting
+       </span>
+@@ -597,6 +606,9 @@ const {
+   showLines,
+   toggleZones,
+   toggleLines,
++  arrowToManager,
++  toggleArrowToManager,
++  edgeLabel,
+   deptByAgent,
+   zones,
+   wireLayer,
+diff --git a/src/frontend/src/composables/useOrgOverlay.js b/src/frontend/src/composables/useOrgOverlay.js
+index 49fff99b2..333b44c38 100644
+--- a/src/frontend/src/composables/useOrgOverlay.js
++++ b/src/frontend/src/composables/useOrgOverlay.js
+@@ -53,6 +53,16 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+   function toggleLines() {
+     gridStore.setOrgPref('lines', !showLines.value)
+   }
++  // Opt-in: the arrowhead sits on the manager (report → manager). Off, lines
++  // read manager → report with the arrowhead on the report (#2066).
++  const arrowToManager = computed(() => gridStore.orgPrefs.arrowToManager === true)
++  function toggleArrowToManager() {
++    gridStore.setOrgPref('arrowToManager', !arrowToManager.value)
++  }
++  /** A line named in the direction its arrow points. */
++  function edgeLabel(e) {
++    return arrowToManager.value ? `${e.report} → ${e.manager}` : `${e.manager} → ${e.report}`
++  }
+ 
+   // --- derived org state ---
+   const meta = computed(() => orgMeta(agents.value))
+@@ -66,7 +76,7 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+   // draw outside the box) — pointermove never re-runs computeEdges.
+   const wireLayer = computed(() => {
+     if (!showLines.value) return null
+-    const edges = computeEdges(layout.value, agents.value)
++    const edges = computeEdges(layout.value, agents.value, { arrowToManager: arrowToManager.value })
+     if (edges.length === 0 && !connecting.value) return null
+     const b = layoutBBox(layout.value)
+     const M = 200
+@@ -261,7 +271,7 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+     const k = Math.min(120, Math.max(30, Math.abs(c.y - c.sy) * 0.4))
+     return {
+       d: `M ${c.sx} ${c.sy} C ${c.sx} ${c.sy + k}, ${c.x} ${c.y - k}, ${c.x} ${c.y}`,
+-      ah: arrowheadPath(c.x, c.y, true, 1),
++      ah: arrowToManager.value ? arrowheadPath(c.sx, c.sy, true, -1) : arrowheadPath(c.x, c.y, true, 1),
+     }
+   })
+ 
+@@ -269,7 +279,7 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+     try {
+       const { previous } = await networkStore.removeReportsTo(e.report, e.manager)
+       hoverEdge.value = null
+-      _toast(`Removed reporting line ${e.manager} → ${e.report}`, {
++      _toast(`Removed reporting line ${edgeLabel(e)}`, {
+         undo: () => networkStore.setAgentTags(e.report, previous),
+       })
+     } catch (err) {
+@@ -533,6 +543,9 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+     showLines,
+     toggleZones,
+     toggleLines,
++    arrowToManager,
++    toggleArrowToManager,
++    edgeLabel,
+     // derived
+     meta,
+     deptByAgent,
+diff --git a/src/frontend/src/stores/fleetGrid.js b/src/frontend/src/stores/fleetGrid.js
+index c63de5640..da2737c2f 100644
+--- a/src/frontend/src/stores/fleetGrid.js
++++ b/src/frontend/src/stores/fleetGrid.js
+@@ -204,16 +204,23 @@ export const useFleetGridStore = defineStore('fleetGrid', () => {
+   }
+ 
+   // --- org overlay toggles (#305) — owned here since ent#413 ---
++  // `arrowToManager` is opt-in: the key is kept only while it is on, so a
++  // record that never turned it on reads and saves exactly as before.
++  function _orgPrefsOf(v) {
++    const out = { zones: v.zones !== false, lines: v.lines !== false }
++    if (v.arrowToManager === true) out.arrowToManager = true
++    return out
++  }
+   const orgPrefs = ref({ zones: true, lines: true })
+   {
+     const found = _readLocal(ORG_KEY)
+     if (found) {
+-      orgPrefs.value = { zones: found.value.zones !== false, lines: found.value.lines !== false }
++      orgPrefs.value = _orgPrefsOf(found.value)
+     }
+   }
+ 
+   function setOrgPref(name, on) {
+-    orgPrefs.value = { ...orgPrefs.value, [name]: !!on }
++    orgPrefs.value = _orgPrefsOf({ ...orgPrefs.value, [name]: !!on })
+     _writeScoped(ORG_KEY, orgPrefs.value)
+     _editedSinceLoad.add(PREF_KEYS.org)
+     prefs.save(PREF_KEYS.org, orgPrefs.value, { origin: 'gesture' })
+@@ -277,12 +284,12 @@ export const useFleetGridStore = defineStore('fleetGrid', () => {
+ 
+     const o = recs[PREF_KEYS.org]
+     if (o && !_editedSinceLoad.has(PREF_KEYS.org)) {
+-      orgPrefs.value = { zones: o.value.zones !== false, lines: o.value.lines !== false }
++      orgPrefs.value = _orgPrefsOf(o.value)
+       _writeScoped(ORG_KEY, orgPrefs.value)
+     } else if (!o && !prefs.hasPending(PREF_KEYS.org)) {
+       const found = _readLocal(ORG_KEY)
+       if (found) {
+-        orgPrefs.value = { zones: found.value.zones !== false, lines: found.value.lines !== false }
++        orgPrefs.value = _orgPrefsOf(found.value)
+         _writeScoped(ORG_KEY, orgPrefs.value)
+         prefs.save(PREF_KEYS.org, orgPrefs.value, { origin: 'reconcile' })
+         importedLegacy = importedLegacy || found.legacy
+diff --git a/src/frontend/src/utils/gridOrg.js b/src/frontend/src/utils/gridOrg.js
+index 20adf146d..b9c36e1dd 100644
+--- a/src/frontend/src/utils/gridOrg.js
++++ b/src/frontend/src/utils/gridOrg.js
+@@ -377,7 +377,12 @@ function ownTail(pts, id, lines) {
+   return out
+ }
+ 
+-export function computeEdges(layout, agents) {
++/**
++ * `arrowToManager` (an opt-in grid setting) moves the arrowhead from the
++ * report's top edge to the manager's bottom edge, pointing up into the
++ * manager. The route is the same either way; off draws exactly as before.
++ */
++export function computeEdges(layout, agents, { arrowToManager = false } = {}) {
+   const placed = new Set(agents.filter((a) => layout[a.name]).map((a) => a.name))
+   const occupied = new Set(
+     [...[...placed].map((n) => layout[n]), ...Object.values(nonAgentEntries(layout, agents))]
+@@ -412,7 +417,9 @@ export function computeEdges(layout, agents) {
+         report: a.name,
+         d: orthogonalPath(pts),
+         hit: '',
+-        ah: arrowheadPath(bx, by, true, 1),
++        ah: arrowToManager
++          ? arrowheadPath(pts[0].x, pts[0].y, true, -1)
++          : arrowheadPath(bx, by, true, 1),
+         mid: { x: bx, y: (turn.y + by) / 2 },
+       }
+       edges.push(edge)
+diff --git a/src/frontend/tests/unit/gridArrowToManager.spec.js b/src/frontend/tests/unit/gridArrowToManager.spec.js
+new file mode 100644
+index 000000000..217a81586
+--- /dev/null
++++ b/src/frontend/tests/unit/gridArrowToManager.spec.js
+@@ -0,0 +1,246 @@
++// @vitest-environment jsdom
++/**
++ * The opt-in grid setting "Arrow to manager": reporting lines keep their
++ * route, and the arrowhead moves from the report's top edge to the manager's
++ * bottom edge. With the setting off (the default) nothing changes: the edges
++ * are exactly what the reporting-line router drew before the setting existed,
++ * and a stored record that never turned it on reads and saves as before.
++ */
++import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
++import { setActivePinia, createPinia } from 'pinia'
++import { ref, reactive, nextTick } from 'vue'
++
++const auth = reactive({ authHeader: { Authorization: 'Bearer jwt' }, user: { role: 'user' }, principalId: 'alice' })
++vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
++vi.mock('@/stores/executions', () => ({
++  useExecutionsStore: () => ({ fetchAgentAnalytics: vi.fn(), analyticsCache: {} }),
++}))
++vi.mock('@/stores/subscriptions', () => ({
++  useSubscriptionsStore: () => ({ fetchPressureData: vi.fn() }),
++}))
++const net = { addReportsTo: vi.fn(), removeReportsTo: vi.fn(), setAgentTags: vi.fn() }
++vi.mock('@/stores/network', () => ({ useNetworkStore: () => net }))
++vi.mock('axios', () => {
++  const inst = {
++    get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn(),
++    interceptors: { request: { use: vi.fn() }, response: { use: vi.fn() } },
++    defaults: { headers: { common: {} } },
++  }
++  return { default: Object.assign(inst, { create: () => inst }) }
++})
++
++import axios from 'axios'
++import { useFleetGridStore } from '@/stores/fleetGrid'
++import { useOrgOverlay } from '@/composables/useOrgOverlay'
++import { computeEdges, arrowheadPath } from '@/utils/gridOrg'
++import { cellXY, CELL_W, CELL_H } from '@/utils/gridLayout'
++
++const agent = (name, tags = []) => ({ name, tags, status: 'stopped' })
++// A bus drop, a lane detour around an occupied cell, and one report with two
++// managers (spread arrivals).
++const LAYOUT = {
++  boss: { c: 1, r: 0 }, a: { c: 0, r: 1 }, b: { c: 2, r: 1 },
++  d: { c: 0, r: 2 }, c: { c: 0, r: 3 }, x: { c: 3, r: 2 },
++}
++const AGENTS = [
++  agent('boss'),
++  agent('a', ['reports-to-boss']),
++  agent('b', ['reports-to-boss']),
++  agent('d'),
++  agent('c', ['reports-to-a']),
++  agent('x', ['reports-to-boss', 'reports-to-b']),
++]
++
++// What the reporting-line router (#2066) draws for LAYOUT, recorded before the
++// setting existed. The default must keep drawing exactly this.
++const DRAWN_BEFORE = [
++  {
++    id: 'a→boss',
++    manager: 'boss',
++    report: 'a',
++    d: 'M 616 216 L 616 222.5 Q 616 229 609.5 229 L 200 229 Q 192 229 192 237 L 192 266',
++    hit: 'M 616 229 L 200 229 Q 192 229 192 237 L 192 266',
++    ah: 'M 192 266 L 188 258 L 196 258 Z',
++    mid: { x: 192, y: 247.5 },
++  },
++  {
++    id: 'b→boss',
++    manager: 'boss',
++    report: 'b',
++    d: 'M 616 216 L 616 222.5 Q 616 229 622.5 229 L 1032 229 Q 1040 229 1040 237 L 1040 266',
++    hit: 'M 1040 229 L 1040 266',
++    ah: 'M 1040 266 L 1036 258 L 1044 258 Z',
++    mid: { x: 1040, y: 247.5 },
++  },
++  {
++    id: 'c→a',
++    manager: 'a',
++    report: 'c',
++    d: 'M 192 482 L 192 488.5 Q 192 495 185.5 495 L -20 495 Q -28 495 -28 503 L -28 753 Q -28 761 -20 761 L 184 761 Q 192 761 192 769 L 192 798',
++    hit: 'M 192 482 L 192 488.5 Q 192 495 185.5 495 L -20 495 Q -28 495 -28 503 L -28 753 Q -28 761 -20 761 L 184 761 Q 192 761 192 769 L 192 798',
++    ah: 'M 192 798 L 188 790 L 196 790 Z',
++    mid: { x: 192, y: 779.5 },
++  },
++  {
++    id: 'x→boss',
++    manager: 'boss',
++    report: 'x',
++    d: 'M 616 216 L 616 222.5 Q 616 229 622.5 229 L 1448 229 Q 1456 229 1456 237 L 1456 532',
++    hit: 'M 1040 229 L 1448 229 Q 1456 229 1456 237 L 1456 532',
++    ah: 'M 1456 532 L 1452 524 L 1460 524 Z',
++    mid: { x: 1456, y: 380.5 },
++  },
++  {
++    id: 'x→b',
++    manager: 'b',
++    report: 'x',
++    d: 'M 1040 482 L 1040 488.5 Q 1040 495 1046.5 495 L 1464 495 Q 1472 495 1472 503 L 1472 532',
++    hit: 'M 1040 482 L 1040 488.5 Q 1040 495 1046.5 495 L 1464 495 Q 1472 495 1472 503 L 1472 532',
++    ah: 'M 1472 532 L 1468 524 L 1476 524 Z',
++    mid: { x: 1472, y: 513.5 },
++  },
++]
++
++describe('reporting line arrow direction: the default is unchanged', () => {
++  it('with no option, computeEdges draws exactly what it drew before the setting', () => {
++    expect(computeEdges(LAYOUT, AGENTS)).toEqual(DRAWN_BEFORE)
++  })
++
++  it('with the setting off, computeEdges draws exactly the same', () => {
++    expect(computeEdges(LAYOUT, AGENTS, { arrowToManager: false })).toEqual(DRAWN_BEFORE)
++  })
++})
++
++describe('reporting line arrow direction: arrow to manager', () => {
++  const on = () => computeEdges(LAYOUT, AGENTS, { arrowToManager: true })
++
++  it('keeps every route, hit target and chip point; only the arrowhead moves', () => {
++    const strip = ({ ah, ...rest }) => rest
++    expect(on().map(strip)).toEqual(DRAWN_BEFORE.map(strip))
++  })
++
++  it("puts the arrowhead on the manager's bottom edge, pointing up into the manager", () => {
++    for (const e of on()) {
++      const m = LAYOUT[e.manager]
++      const [mx, my] = cellXY(m.c, m.r)
++      expect(e.ah).toBe(arrowheadPath(mx + CELL_W / 2, my + CELL_H, true, -1))
++      expect(e.d.startsWith(`M ${mx + CELL_W / 2} ${my + CELL_H} `)).toBe(true)
++    }
++  })
++})
++
++const ptr = (type, o = {}) =>
++  Object.assign(new Event(type, { bubbles: true }), {
++    pointerId: 1, pointerType: 'mouse', buttons: 1, button: 0, clientX: 0, clientY: 0, ...o,
++  })
++
++function setup() {
++  const store = useFleetGridStore()
++  const agents = ref(AGENTS)
++  store.syncLayout(AGENTS.map((a) => a.name))
++  Object.entries(LAYOUT).forEach(([n, p]) => store.moveTile(n, p.c, p.r))
++  const o = useOrgOverlay({
++    agents,
++    layout: { get value() { return store.layout } },
++    canvasEl: ref(document.createElement('div')),
++    vz: ref(1), vtx: ref(0), vty: ref(0),
++    draggingName: ref(null),
++    fitView: null,
++  })
++  return { store, o }
++}
++
++const putValues = () =>
++  axios.put.mock.calls.filter(([url]) => url.endsWith('/grid_org')).map(([, body]) => body.value)
++
++beforeEach(() => {
++  setActivePinia(createPinia())
++  localStorage.clear()
++  vi.useFakeTimers()
++  axios.get.mockReset()
++  axios.get.mockResolvedValue({ data: { preferences: {} }, headers: {} })
++  axios.put.mockReset()
++  axios.put.mockResolvedValue({ data: { updated_at: 't' } })
++  net.removeReportsTo.mockReset()
++  net.removeReportsTo.mockResolvedValue({ previous: ['reports-to-boss'] })
++  vi.stubGlobal('requestAnimationFrame', (f) => setTimeout(f, 0))
++  vi.stubGlobal('cancelAnimationFrame', (h) => clearTimeout(h))
++})
++afterEach(() => {
++  vi.useRealTimers()
++  vi.unstubAllGlobals()
++})
++
++describe('the setting is the user\'s grid pref', () => {
++  it('is off by default and a stored record without it reads unchanged', async () => {
++    axios.get.mockResolvedValue({
++      data: { preferences: { grid_org: { value: { zones: false, lines: true }, updated_at: 't1' } } },
++      headers: {},
++    })
++    const store = useFleetGridStore()
++    await store.loadPreferences()
++    await vi.runAllTimersAsync()
++    expect(store.orgPrefs).toEqual({ zones: false, lines: true })
++  })
++
++  it('turning it on saves it beside the other org toggles; off drops the key again', async () => {
++    const store = useFleetGridStore()
++    await store.loadPreferences()
++    await vi.runAllTimersAsync()
++    store.setOrgPref('arrowToManager', true)
++    await vi.runAllTimersAsync()
++    expect(store.orgPrefs).toEqual({ zones: true, lines: true, arrowToManager: true })
++    store.setOrgPref('arrowToManager', false)
++    await vi.runAllTimersAsync()
++    expect(store.orgPrefs).toEqual({ zones: true, lines: true })
++    const saved = putValues()
++    expect(saved[0]).toEqual({ zones: true, lines: true, arrowToManager: true })
++    expect(saved[saved.length - 1]).toEqual({ zones: true, lines: true })
++  })
++
++  it('a stored record with it on loads it', async () => {
++    axios.get.mockResolvedValue({
++      data: { preferences: { grid_org: { value: { zones: true, lines: true, arrowToManager: true }, updated_at: 't1' } } },
++      headers: {},
++    })
++    const store = useFleetGridStore()
++    await store.loadPreferences()
++    await vi.runAllTimersAsync()
++    expect(store.orgPrefs.arrowToManager).toBe(true)
++  })
++})
++
++describe('the overlay follows the setting', () => {
++  it('names a line manager → report when off, report → manager when on', async () => {
++    const { o } = setup()
++    const e = { manager: 'boss', report: 'a' }
++    expect(o.edgeLabel(e)).toBe('boss → a')
++    o.toggleArrowToManager()
++    await nextTick()
++    expect(o.arrowToManager.value).toBe(true)
++    expect(o.edgeLabel(e)).toBe('a → boss')
++  })
++
++  it('the drawn lines and the connect draft move their arrowhead with it', async () => {
++    const { o } = setup()
++    const offEdges = o.wireLayer.value.edges
++    expect(offEdges).toEqual(DRAWN_BEFORE)
++    o.startConnect('boss', ptr('pointerdown'))
++    const offDraft = o.connectDraft.value
++    expect(offDraft.ah).toBe(arrowheadPath(o.connecting.value.x, o.connecting.value.y, true, 1))
++    o.toggleArrowToManager()
++    await nextTick()
++    const c = o.connecting.value
++    expect(o.connectDraft.value.ah).toBe(arrowheadPath(c.sx, c.sy, true, -1))
++    expect(o.connectDraft.value.d).toBe(offDraft.d)
++    expect(o.wireLayer.value.edges).toEqual(computeEdges(LAYOUT, AGENTS, { arrowToManager: true }))
++    window.dispatchEvent(ptr('pointercancel'))
++  })
++
++  it('the removal toast names the line the way its arrow points', async () => {
++    const { o } = setup()
++    o.toggleArrowToManager()
++    await o.removeEdge({ manager: 'boss', report: 'a' })
++    expect(o.orgToast.value.message).toBe('Removed reporting line a → boss')
++  })
++})

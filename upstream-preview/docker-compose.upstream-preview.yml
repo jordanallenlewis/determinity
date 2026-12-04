@@ -1,0 +1,40 @@
+# Run the upstream-preview images (built by ./build.sh) instead of Trinity's published ones.
+#
+# Use it last, after upstream's file and the add-on override:
+#
+#   docker compose -p trinity -f docker-compose.hosted.yml \
+#     -f docker-compose.determinity.yml -f docker-compose.upstream-preview.yml <args>
+#
+# Each image line reads one variable from Trinity's .env. Unset, it falls back to
+# upstream's own line from docker-compose.hosted.yml. If a host file listed before this
+# one pins its own image lines (by digest or tag), unset would replace them with
+# upstream's line: on such a host set all four variables, to the pinned values for
+# rollback, and compare `docker compose ... config | grep image:` with and without
+# this file before the first `up -d`. If the host already uses other variable names
+# for these images, use those names here instead.
+#   preview:  TRINITY_BACKEND_IMAGE=local/trinity-backend:v1.0.5-preview.N   (build.sh prints all four)
+#   rollback: TRINITY_BACKEND_IMAGE=ghcr.io/abilityai/trinity-backend@sha256:<stock digest>
+#             (or remove the four variables), then `up -d backend frontend scheduler mcp-server`.
+#
+# The preview images carry the stuck-threshold fix in the code, so the add-on's start-time
+# patch hook is switched off here. Run determinity-addon-check with --no-log while these
+# images are in use.
+#
+# Needs Docker Compose 2.24 or newer (for the `!reset` tag).
+
+services:
+  backend:
+    image: ${TRINITY_BACKEND_IMAGE:-ghcr.io/abilityai/trinity-backend:${TRINITY_IMAGE_TAG:-latest}}
+    # Local images are never pulled.
+    pull_policy: missing
+    # Back to the image's own entrypoint: no start-time stuck-threshold patch.
+    entrypoint: !reset null
+  frontend:
+    image: ${TRINITY_FRONTEND_IMAGE:-ghcr.io/abilityai/trinity-frontend:${TRINITY_IMAGE_TAG:-latest}}
+    pull_policy: missing
+  scheduler:
+    image: ${TRINITY_SCHEDULER_IMAGE:-ghcr.io/abilityai/trinity-scheduler:${TRINITY_IMAGE_TAG:-latest}}
+    pull_policy: missing
+  mcp-server:
+    image: ${TRINITY_MCP_SERVER_IMAGE:-ghcr.io/abilityai/trinity-mcp-server:${TRINITY_IMAGE_TAG:-latest}}
+    pull_policy: missing

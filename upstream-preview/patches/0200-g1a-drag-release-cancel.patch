@@ -1,0 +1,1163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jordan Allen Lewis <42820601+jordanallenlewis@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:17:16 +0000
+Subject: [PATCH] fix(grid): a drag ends cleanly when the browser takes the
+ release away
+
+On the Grid, a drag could stay half-open when the release never reached the
+page: a reporting-line connect or a department block move kept following the
+pointer after a native menu or a release outside the window, a cancelled touch
+or Escape dropped a dragged tile where the pointer was instead of back home,
+the canvas kept panning after the window lost focus, a right-button press on a
+zone header or a tile port started a drag, and a second finger could steer a
+block move or a connect draft.
+
+Every grid gesture now ends on the ways a browser takes a release away. A
+connect or block move is cancelled on pointercancel, window blur, Escape, or a
+mouse move that reports no button held, and only the pointer that started it
+can steer or end it. A tile drag goes back where it started on pointercancel,
+lost pointer capture, window blur, Escape, or a mouse move with no button
+held. The canvas pan ends on window blur and lost pointer capture. Only the
+primary button starts a block move or a connect.
+---
+ src/frontend/e2e/grid-drag-release.spec.js    | 480 ++++++++++++++++++
+ src/frontend/src/components/FleetGrid.vue     |  36 +-
+ src/frontend/src/composables/useOrgOverlay.js | 105 +++-
+ .../unit/fleetGridDragRelease.mount.spec.js   | 177 +++++++
+ .../unit/orgOverlayGestureRelease.spec.js     | 190 +++++++
+ 5 files changed, 959 insertions(+), 29 deletions(-)
+ create mode 100644 src/frontend/e2e/grid-drag-release.spec.js
+ create mode 100644 src/frontend/tests/unit/fleetGridDragRelease.mount.spec.js
+ create mode 100644 src/frontend/tests/unit/orgOverlayGestureRelease.spec.js
+
+diff --git a/src/frontend/e2e/grid-drag-release.spec.js b/src/frontend/e2e/grid-drag-release.spec.js
+new file mode 100644
+index 000000000..5593c8323
+--- /dev/null
++++ b/src/frontend/e2e/grid-drag-release.spec.js
+@@ -0,0 +1,480 @@
++import { test, expect } from '@playwright/test'
++import { clearBrowserGridState, resetServerGridPrefs } from './helpers/grid-prefs.js'
++
++/**
++ * Grid drag gestures must always end cleanly (#ISSUE_DRAG_A).
++ *
++ * Every gesture (tile move, canvas pan, department block move, reporting-line
++ * connect) has to finish or roll back on EVERY way a pointer can leave it:
++ * pointercancel (a touch the browser takes over), lost pointer capture, the
++ * window losing focus, a mouse move with no button held, and Escape. A gesture
++ * left half-open leaves a stuck draft line, a dragging block or a tile that
++ * follows the pointer with no button held.
++ *
++ * Runs against a live stack — `trinity-system` always exists, so no fixtures.
++ */
++
++test.use({ hasTouch: true })
++
++async function gotoGrid(page) {
++  await page.goto('/')
++  await resetServerGridPrefs(page)
++  await page.getByRole('button', { name: 'grid', exact: true }).click()
++  await expect(page.locator('.fleet-canvas')).toBeVisible()
++  await expect(page.locator('.gv-tile').first()).toBeVisible({ timeout: 15000 })
++}
++
++const center = async (loc) => {
++  const b = await loc.boundingBox()
++  return [b.x + b.width / 2, b.y + b.height / 2]
++}
++
++// Real touch input through the browser's own input pipeline.
++async function touchPad(page) {
++  const cdp = await page.context().newCDPSession(page)
++  const send = (type, points) =>
++    cdp.send('Input.dispatchTouchEvent', {
++      type,
++      touchPoints: points.map(([x, y, id = 0]) => ({ x, y, id })),
++    })
++  return {
++    start: (x, y, id) => send('touchStart', [[x, y, id]]),
++    move: (x, y, id) => send('touchMove', [[x, y, id]]),
++    raw: send,
++    cancel: () => send('touchCancel', []),
++    end: () => send('touchEnd', []),
++  }
++}
++
++async function setTags(page, agent, tags) {
++  const status = await page.evaluate(
++    async ([name, tagList]) => {
++      const res = await fetch(`/api/agents/${name}/tags`, {
++        method: 'PUT',
++        headers: {
++          'Content-Type': 'application/json',
++          Authorization: `Bearer ${localStorage.getItem('token')}`,
++        },
++        body: JSON.stringify({ tags: tagList }),
++      })
++      return res.status
++    },
++    [agent, tags]
++  )
++  expect(status).toBe(200)
++}
++
++async function getTags(page, agent) {
++  return page.evaluate(async (name) => {
++    const res = await fetch(`/api/agents/${name}/tags`, {
++      headers: { Authorization: `Bearer ${localStorage.getItem('token')}` },
++    })
++    if (!res.ok) return []
++    return (await res.json()).tags || []
++  }, agent)
++}
++
++const tileTransform = (page, name) =>
++  page.locator(`.gv-tile[data-agent="${name}"]`).evaluate((el) => el.style.transform)
++
++// Position of every tile, by agent name.
++const allTransforms = (page) =>
++  page.evaluate(() =>
++    Object.fromEntries(
++      [...document.querySelectorAll('.gv-tile')].map((t) => [t.dataset.agent, t.style.transform])
++    )
++  )
++
++// The block under the pointer is whichever zone header is on top there: a
++// department whose tiles sit inside another department's frame can lose
++// the press to it. Read what actually moves, not a tile we assume moves.
++async function pressedBlock(page, before) {
++  await expect(page.locator('.gv-tile.blockdrag').first()).toBeVisible()
++  const names = await page
++    .locator('.gv-tile.blockdrag')
++    .evaluateAll((els) => els.map((el) => el.dataset.agent))
++  return { names, home: Object.fromEntries(names.map((n) => [n, before[n]])) }
++}
++const blockAt = async (page, names) => {
++  const now = await allTransforms(page)
++  return Object.fromEntries(names.map((n) => [n, now[n]]))
++}
++
++const world = (page) =>
++  page.locator('.gv-world').evaluate((el) => {
++    const m = (el.style.transform || '').match(
++      /translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([-\d.]+)\)/
++    )
++    return m ? { x: +m[1], y: +m[2], z: +m[3] } : null
++  })
++
++// Well away from tiles, legend and controls.
++async function emptyPoint(page) {
++  const box = await page.locator('.fleet-canvas').boundingBox()
++  return [box.x + box.width - 60, box.y + box.height - 90]
++}
++
++const loseFocus = (page) => page.evaluate(() => window.dispatchEvent(new Event('blur')))
++
++test.describe('grid drag gestures end cleanly (#ISSUE_DRAG_A)', () => {
++  test.beforeEach(async ({ page }) => {
++    await clearBrowserGridState(page)
++  })
++
++  test.describe('connect drag from a tile port', () => {
++    async function beginConnect(page) {
++      await gotoGrid(page)
++      const handle = page.locator('.gv-handle').first()
++      await expect(handle).toBeAttached()
++      const [x, y] = await center(handle)
++      return { x, y }
++    }
++    const draft = (page) => page.locator('.gv-wire-line.adding')
++
++    test('@smoke window blur mid-drag removes the draft line', async ({ page }) => {
++      const { x, y } = await beginConnect(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x + 50, y + 80, { steps: 4 })
++      await expect(draft(page)).toHaveCount(1)
++      await loseFocus(page)
++      await expect(draft(page)).toHaveCount(0)
++      await page.mouse.up()
++    })
++
++    test('@smoke Escape mid-drag removes the draft line', async ({ page }) => {
++      const { x, y } = await beginConnect(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x + 50, y + 80, { steps: 4 })
++      await expect(draft(page)).toHaveCount(1)
++      await page.keyboard.press('Escape')
++      await expect(draft(page)).toHaveCount(0)
++      await page.mouse.up()
++    })
++
++    test('@smoke a cancelled touch removes the draft line', async ({ page }) => {
++      const { x, y } = await beginConnect(page)
++      const touch = await touchPad(page)
++      await touch.start(x, y)
++      for (let i = 1; i <= 4; i++) await touch.move(x + 10 * i, y + 20 * i)
++      await expect(draft(page)).toHaveCount(1)
++      await touch.cancel()
++      await expect(draft(page)).toHaveCount(0)
++    })
++  })
++
++  test.describe('department block move (zone header)', () => {
++    let priorTags = null
++
++    test.afterEach(async ({ page }) => {
++      if (priorTags !== null) await setTags(page, 'trinity-system', priorTags)
++      priorTags = null
++    })
++
++    async function beginBlockMove(page, { touch = false, tall = false } = {}) {
++      // A tall viewport leaves empty rows below the fleet to drop into.
++      if (tall) await page.setViewportSize({ width: 1280, height: 2400 })
++      await gotoGrid(page)
++      priorTags = await getTags(page, 'trinity-system')
++      await setTags(page, 'trinity-system', ['dept-e2e-drag'])
++      const head = page.locator('.gv-zone', { hasText: 'e2e-drag' }).locator('.gv-zonehead')
++      await expect(head).toBeVisible({ timeout: 15000 })
++      // Zoom in around the header: at the fitted zoom it is a few pixels tall
++      // and a finger lands on the tile beside it instead.
++      const [hx, hy] = await center(head)
++      await page.mouse.move(hx, hy)
++      await page.mouse.wheel(0, -500)
++      await page.waitForTimeout(200)
++      const [x, y] = await center(head)
++      const before = await allTransforms(page)
++      if (touch) {
++        const pad = await touchPad(page)
++        await pad.start(x, y)
++        for (let i = 1; i <= 5; i++) await pad.move(x + 20 * i, y)
++        return { pad, ...(await pressedBlock(page, before)) }
++      }
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x + 100, y, { steps: 5 })
++      return { x, y, ...(await pressedBlock(page, before)) }
++    }
++    const dragging = (page) => page.locator('.gv-zone.blockdragging')
++
++    test('@smoke window blur mid-drag puts the block back', async ({ page }) => {
++      const { names, home } = await beginBlockMove(page)
++      await expect(dragging(page)).toHaveCount(1)
++      await loseFocus(page)
++      await expect(dragging(page)).toHaveCount(0)
++      await page.mouse.up()
++      expect(await blockAt(page, names)).toEqual(home)
++    })
++
++    test('@smoke Escape mid-drag puts the block back', async ({ page }) => {
++      const { names, home } = await beginBlockMove(page)
++      await expect(dragging(page)).toHaveCount(1)
++      await page.keyboard.press('Escape')
++      await expect(dragging(page)).toHaveCount(0)
++      await page.mouse.up()
++      expect(await blockAt(page, names)).toEqual(home)
++    })
++
++    test('releasing the pointer still commits the block move', async ({ page }) => {
++      const { names, home, x, y } = await beginBlockMove(page, { tall: true })
++      await page.mouse.move(x, y + 1500, { steps: 10 })
++      await page.mouse.up()
++      await expect
++        .poll(() => blockAt(page, names), { timeout: 5000 })
++        .not.toEqual(home)
++    })
++
++    test('@smoke a cancelled touch puts the block back', async ({ page }) => {
++      const { pad, names, home } = await beginBlockMove(page, { touch: true })
++      await expect(dragging(page)).toHaveCount(1)
++      await pad.cancel()
++      await expect(dragging(page)).toHaveCount(0)
++      expect(await blockAt(page, names)).toEqual(home)
++    })
++  })
++
++  test.describe('secondary mouse button', () => {
++    let priorTags = null
++
++    test.afterEach(async ({ page }) => {
++      if (priorTags !== null) await setTags(page, 'trinity-system', priorTags)
++      priorTags = null
++    })
++
++    test('@smoke a right-button press on a zone header does not start a block move', async ({
++      page,
++    }) => {
++      await gotoGrid(page)
++      priorTags = await getTags(page, 'trinity-system')
++      await setTags(page, 'trinity-system', ['dept-e2e-drag'])
++      const head = page.locator('.gv-zone', { hasText: 'e2e-drag' }).locator('.gv-zonehead')
++      await expect(head).toBeVisible({ timeout: 15000 })
++      const [hx, hy] = await center(head)
++      await page.mouse.move(hx, hy)
++      await page.mouse.wheel(0, -500)
++      await page.waitForTimeout(200)
++      const [x, y] = await center(head)
++      await page.mouse.move(x, y)
++      await page.mouse.down({ button: 'right' })
++      await page.mouse.move(x + 100, y, { steps: 5 })
++      await expect(page.locator('.gv-zone.blockdragging')).toHaveCount(0)
++      await page.mouse.up({ button: 'right' })
++    })
++
++    test('@smoke a right-button press on a tile port does not start a connect', async ({
++      page,
++    }) => {
++      await gotoGrid(page)
++      const handle = page.locator('.gv-handle').first()
++      await expect(handle).toBeAttached()
++      const [x, y] = await center(handle)
++      await page.mouse.move(x, y)
++      await page.mouse.down({ button: 'right' })
++      await page.mouse.move(x + 50, y + 80, { steps: 4 })
++      await expect(page.locator('.gv-wire-line.adding')).toHaveCount(0)
++      await page.mouse.up({ button: 'right' })
++    })
++  })
++
++  test.describe('a second finger does not steer a drag', () => {
++    let priorTags = null
++
++    test.afterEach(async ({ page }) => {
++      if (priorTags !== null) await setTags(page, 'trinity-system', priorTags)
++      priorTags = null
++    })
++
++    test('@smoke a second finger moving does not move the department block', async ({ page }) => {
++      await gotoGrid(page)
++      priorTags = await getTags(page, 'trinity-system')
++      await setTags(page, 'trinity-system', ['dept-e2e-drag'])
++      const head = page.locator('.gv-zone', { hasText: 'e2e-drag' }).locator('.gv-zonehead')
++      await expect(head).toBeVisible({ timeout: 15000 })
++      const [hx, hy] = await center(head)
++      await page.mouse.move(hx, hy)
++      await page.mouse.wheel(0, -500)
++      await page.waitForTimeout(200)
++      const [x, y] = await center(head)
++      const before = await allTransforms(page)
++      const pad = await touchPad(page)
++      await pad.start(x, y, 1)
++      await pad.move(x + 40, y, 1)
++      await page.waitForTimeout(150)
++      // Whichever block the first finger picked up (see pressedBlock above).
++      const names = await page
++        .locator('.gv-tile.blockdrag')
++        .evaluateAll((els) => els.map((el) => el.dataset.agent))
++      expect(names.length).toBeGreaterThan(0)
++      const first = await blockAt(page, names)
++      expect(first).not.toEqual(Object.fromEntries(names.map((n) => [n, before[n]])))
++      await pad.raw('touchStart', [[x + 40, y, 1], [x + 400, y + 300, 2]])
++      await pad.raw('touchMove', [[x + 40, y, 1], [x + 520, y + 360, 2]])
++      await page.waitForTimeout(150)
++      expect(await blockAt(page, names)).toEqual(first)
++      await pad.cancel()
++    })
++
++    test('@smoke a second finger moving does not steer the connect draft', async ({ page }) => {
++      await gotoGrid(page)
++      const handle = page.locator('.gv-handle').first()
++      await expect(handle).toBeAttached()
++      const [x, y] = await center(handle)
++      const pad = await touchPad(page)
++      await pad.start(x, y, 1)
++      await pad.move(x + 10, y + 40, 1)
++      const draftPath = () => page.locator('.gv-wire-line.adding').getAttribute('d')
++      await expect(page.locator('.gv-wire-line.adding')).toHaveCount(1)
++      await page.waitForTimeout(150)
++      const first = await draftPath()
++      await pad.raw('touchStart', [[x + 10, y + 40, 1], [x + 300, y + 200, 2]])
++      await pad.raw('touchMove', [[x + 10, y + 40, 1], [x + 360, y + 260, 2]])
++      await page.waitForTimeout(150)
++      expect(await draftPath()).toBe(first)
++      await pad.cancel()
++    })
++  })
++
++  test.describe('tile move', () => {
++    const NAME = 'trinity-system'
++
++    async function beginTileDrag(page, { touch = false } = {}) {
++      await gotoGrid(page)
++      const tile = page.locator(`.gv-tile[data-agent="${NAME}"]`)
++      await expect(tile).toBeVisible()
++      const [x, y] = await center(tile)
++      const home = await tileTransform(page, NAME)
++      if (touch) {
++        const pad = await touchPad(page)
++        await pad.start(x, y)
++        for (let i = 1; i <= 5; i++) await pad.move(x + 60 * i, y + 40 * i)
++        return { pad, home }
++      }
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x + 300, y + 200, { steps: 6 })
++      return { home }
++    }
++    const dragging = (page) => page.locator('.gv-tile.dragging')
++
++    test('@smoke a cancelled touch drops the tile back where it started', async ({ page }) => {
++      const { pad, home } = await beginTileDrag(page, { touch: true })
++      await expect(dragging(page)).toHaveCount(1)
++      await pad.cancel()
++      await expect(dragging(page)).toHaveCount(0)
++      await page.waitForTimeout(500)
++      expect(await tileTransform(page, NAME)).toBe(home)
++    })
++
++    test('@smoke window blur mid-drag drops the tile back where it started', async ({ page }) => {
++      const { home } = await beginTileDrag(page)
++      await expect(dragging(page)).toHaveCount(1)
++      await loseFocus(page)
++      await expect(dragging(page)).toHaveCount(0)
++      await page.mouse.up()
++      await page.waitForTimeout(500)
++      expect(await tileTransform(page, NAME)).toBe(home)
++    })
++
++    test('@smoke Escape mid-drag drops the tile back where it started', async ({ page }) => {
++      const { home } = await beginTileDrag(page)
++      await expect(dragging(page)).toHaveCount(1)
++      await page.keyboard.press('Escape')
++      await expect(dragging(page)).toHaveCount(0)
++      await page.mouse.up()
++      await page.waitForTimeout(500)
++      expect(await tileTransform(page, NAME)).toBe(home)
++    })
++
++    test('@smoke losing pointer capture mid-drag drops the tile back where it started', async ({
++      page,
++    }) => {
++      const { home } = await beginTileDrag(page)
++      await expect(dragging(page)).toHaveCount(1)
++      await page.evaluate(() => {
++        const tile = document.querySelector('.gv-tile.dragging')
++        for (let id = 0; id < 40; id++) {
++          if (tile.hasPointerCapture(id)) tile.releasePointerCapture(id)
++        }
++      })
++      await expect(dragging(page)).toHaveCount(0)
++      await page.mouse.up()
++      await page.waitForTimeout(500)
++      expect(await tileTransform(page, NAME)).toBe(home)
++      // The canvas pans again: nothing is left holding the gesture.
++      const [x, y] = await emptyPoint(page)
++      const before = await world(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x - 70, y - 30, { steps: 5 })
++      await page.mouse.up()
++      expect((await world(page)).x - before.x).toBeCloseTo(-70, 0)
++    })
++
++    test('@smoke a mouse move with no button held drops the tile back where it started', async ({
++      page,
++    }) => {
++      const { home } = await beginTileDrag(page)
++      await expect(dragging(page)).toHaveCount(1)
++      await page.evaluate(() => {
++        document.querySelector('.gv-grid').dispatchEvent(
++          new PointerEvent('pointermove', {
++            pointerId: 1, pointerType: 'mouse', buttons: 0, bubbles: true, clientX: 10, clientY: 10,
++          })
++        )
++      })
++      await expect(dragging(page)).toHaveCount(0)
++      await page.mouse.up()
++      await page.waitForTimeout(500)
++      expect(await tileTransform(page, NAME)).toBe(home)
++    })
++
++    test('releasing the pointer still moves the tile', async ({ page }) => {
++      const { home } = await beginTileDrag(page)
++      await page.mouse.up()
++      await expect
++        .poll(() => tileTransform(page, NAME), { timeout: 5000 })
++        .not.toBe(home)
++    })
++  })
++
++  test.describe('canvas pan', () => {
++    async function beginPan(page) {
++      await gotoGrid(page)
++      const [x, y] = await emptyPoint(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x - 40, y, { steps: 4 })
++      await expect(page.locator('.fleet-canvas.panning')).toHaveCount(1)
++      return { x, y }
++    }
++
++    test('@smoke window blur mid-pan ends the pan', async ({ page }) => {
++      const { x, y } = await beginPan(page)
++      await loseFocus(page)
++      await expect(page.locator('.fleet-canvas.panning')).toHaveCount(0)
++      // The release happened while the window was away: later moves must not pan.
++      const before = await world(page)
++      await page.mouse.move(x - 140, y - 60, { steps: 4 })
++      expect(await world(page)).toEqual(before)
++      await page.mouse.up()
++    })
++
++    test('@smoke losing pointer capture mid-pan ends the pan', async ({ page }) => {
++      await beginPan(page)
++      await page.evaluate(() => {
++        const canvas = document.querySelector('.fleet-canvas')
++        // Whichever pointer holds the capture lets go, as it does when the
++        // captured element is re-rendered or the browser takes the pointer.
++        for (let id = 0; id < 40; id++) {
++          if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id)
++        }
++      })
++      await expect(page.locator('.fleet-canvas.panning')).toHaveCount(0)
++      await page.mouse.up()
++    })
++  })
++})
+diff --git a/src/frontend/src/components/FleetGrid.vue b/src/frontend/src/components/FleetGrid.vue
+index 0878b378a..5a3bf8136 100644
+--- a/src/frontend/src/components/FleetGrid.vue
++++ b/src/frontend/src/components/FleetGrid.vue
+@@ -9,6 +9,7 @@
+     @dragstart="onCanvasDragStart"
+     @pointerup="endPan"
+     @pointercancel="endPan"
++    @lostpointercapture="endPan"
+   >
+     <div class="gv-world" :style="worldStyle">
+       <!-- PROTOTYPE org overlay — derived department zones (hull model):
+@@ -99,7 +100,8 @@
+         @pointerdown="onTilePointerDown"
+         @pointermove="onTilePointerMove"
+         @pointerup="onTilePointerUp"
+-        @pointercancel="onTilePointerUp"
++        @pointercancel="onTilePointerCancel"
++        @lostpointercapture="onTilePointerCancel"
+         @keydown="onTileKeydown"
+       >
+         <!-- Free-cell shading across the viewport while dragging -->
+@@ -729,6 +731,12 @@ function onTilePointerDown(e) {
+ 
+ function onTilePointerMove(e) {
+   if (!draggingName.value || e.pointerId !== dragPointerId) return
++  // A mouse move with no button held means the release was never seen: end the
++  // drag the way a cancel does (the tile goes home, nothing is written).
++  if (e.pointerType === 'mouse' && e.buttons === 0) {
++    abandonTileDrag()
++    return
++  }
+   // Zoom-aware: screen deltas ÷ zoom so the tile follows the cursor 1:1.
+   curX = originX + (e.clientX - startPX) / vz.value
+   curY = originY + (e.clientY - startPY) / vz.value
+@@ -791,6 +799,27 @@ function onTilePointerUp(e) {
+   }
+ }
+ 
++// The pointer was taken away (a cancelled touch), the window lost focus, or
++// Escape was pressed: the tile goes back where it started. Nothing is moved,
++// no department is assigned, and no highlight is left behind.
++function abandonTileDrag() {
++  if (!draggingName.value) return
++  cancelDrag()
++  cancelOrgDrags()
++}
++
++// The window lost focus mid-gesture: a pointer release that happens while it
++// is away is never seen, so every canvas gesture ends here.
++function onWindowBlur() {
++  abandonTileDrag()
++  endPan()
++}
++
++function onTilePointerCancel(e) {
++  if (e.pointerId !== dragPointerId) return
++  abandonTileDrag()
++}
++
+ function onTileTransitionEnd(name, e) {
+   if (e.propertyName !== 'transform' || snappingName.value !== name) return
+   snappingName.value = null
+@@ -937,7 +966,8 @@ function tidyUp() {
+ // Esc backs out of the open popover / org mode, innermost first.
+ function onOrgKeydown(e) {
+   if (e.key !== 'Escape') return
+-  if (tilesMenuOpen.value) tilesMenuOpen.value = false
++  if (draggingName.value) abandonTileDrag()
++  else if (tilesMenuOpen.value) tilesMenuOpen.value = false
+   else if (newDeptOpen.value) closeNewDept()
+   else if (assignMode.value) endAssignMode()
+ }
+@@ -977,6 +1007,7 @@ onMounted(() => {
+   // Wheel needs passive:false to preventDefault page scroll.
+   canvasEl.value.addEventListener('wheel', onWheel, { passive: false })
+   window.addEventListener('keydown', onOrgKeydown)
++  window.addEventListener('blur', onWindowBlur)
+   // A debounced layout write must survive the tab going away (ent#413). Its
+   // own listener, not the store's visibility poll hook, which `stopPolling`
+   // tears down.
+@@ -1002,6 +1033,7 @@ onBeforeUnmount(() => {
+   clearTimeout(snapFallbackTimer)
+   if (rafId) cancelAnimationFrame(rafId)
+   window.removeEventListener('keydown', onOrgKeydown)
++  window.removeEventListener('blur', onWindowBlur)
+   destroyOrg()
+ })
+ </script>
+diff --git a/src/frontend/src/composables/useOrgOverlay.js b/src/frontend/src/composables/useOrgOverlay.js
+index 3384765a7..49fff99b2 100644
+--- a/src/frontend/src/composables/useOrgOverlay.js
++++ b/src/frontend/src/composables/useOrgOverlay.js
+@@ -137,21 +137,74 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+     wireLayer.value ? paintTiers(wireLayer.value.edges, edgeClass) : []
+   )
+ 
++  // --- gesture lifecycle: every window-level drag ends on pointerup OR rolls
++  // back on pointercancel, the window losing focus, or Escape. ---
++  // Only the pointer that started the gesture steers, ends or cancels it: a
++  // second finger on the canvas must not move a block or end a draft.
++  function _bindGesture({ pointerId, move, up, cancel }) {
++    const mine = (fn) => (e) => {
++      if (e.pointerId === pointerId) fn(e)
++    }
++    // A mouse move that reports no button held means the release happened where
++    // the page never saw it (a native menu, outside the window): the gesture
++    // is over, and it is cancelled, never committed.
++    const onMove = mine((e) => {
++      if (e.pointerType === 'mouse' && e.buttons === 0) cancel()
++      else move(e)
++    })
++    const onUp = mine(up)
++    const onPointerCancel = mine(cancel)
++    const onBlur = () => cancel()
++    const onKey = (ev) => {
++      if (ev.key === 'Escape') cancel()
++    }
++    window.addEventListener('pointermove', onMove)
++    window.addEventListener('pointerup', onUp)
++    window.addEventListener('pointercancel', onPointerCancel)
++    window.addEventListener('blur', onBlur)
++    window.addEventListener('keydown', onKey)
++    return () => {
++      window.removeEventListener('pointermove', onMove)
++      window.removeEventListener('pointerup', onUp)
++      window.removeEventListener('pointercancel', onPointerCancel)
++      window.removeEventListener('blur', onBlur)
++      window.removeEventListener('keydown', onKey)
++    }
++  }
++
+   // --- connect drag (bottom port: manager → drop target becomes the report) ---
+   const connecting = ref(null) // { source, sx, sy, x, y }
+   const connectTarget = ref(null)
+   let _connectRaf = 0
+   let _connectEv = null
++  let _connectUnbind = null
++
++  function _endConnectGesture() {
++    if (_connectUnbind) _connectUnbind()
++    _connectUnbind = null
++    if (_connectRaf) {
++      cancelAnimationFrame(_connectRaf)
++      _connectRaf = 0
++    }
++  }
++
++  /** Abandon the in-flight connect: no tag write, no draft line left behind. */
++  function cancelConnect() {
++    _endConnectGesture()
++    connecting.value = null
++    connectTarget.value = null
++  }
+ 
+   function startConnect(name, e) {
++    if (e.button > 0) return // only the primary button / a touch starts a drag
+     const p = layout.value[name]
+     if (!p || !canvasEl.value) return
+     const [x, y] = cellXY(p.c, p.r)
+     const [wx, wy] = _worldPoint(e)
+     connecting.value = { source: name, sx: x + CELL_W / 2, sy: y + CELL_H, x: wx, y: wy }
+     hoverAgent.value = null
+-    window.addEventListener('pointermove', onConnectMove)
+-    window.addEventListener('pointerup', onConnectUp, { once: true })
++    _endConnectGesture()
++    _connectUnbind = _bindGesture({ pointerId: e.pointerId, move: onConnectMove, up: onConnectUp, cancel: cancelConnect })
+   }
+ 
+   function onConnectMove(e) {
+@@ -172,11 +225,7 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+   }
+ 
+   async function onConnectUp() {
+-    window.removeEventListener('pointermove', onConnectMove)
+-    if (_connectRaf) {
+-      cancelAnimationFrame(_connectRaf)
+-      _connectRaf = 0
+-    }
++    _endConnectGesture()
+     const c = connecting.value
+     const target = connectTarget.value
+     connecting.value = null
+@@ -280,6 +329,22 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+   let zdStartY = 0
+   let _zoneRaf = 0
+   let _zoneEv = null
++  let _zoneUnbind = null
++
++  function _endZoneGesture() {
++    if (_zoneUnbind) _zoneUnbind()
++    _zoneUnbind = null
++    if (_zoneRaf) {
++      cancelAnimationFrame(_zoneRaf)
++      _zoneRaf = 0
++    }
++  }
++
++  /** Abandon the block move: the tiles go back, nothing is written. */
++  function cancelZoneDrag() {
++    _endZoneGesture()
++    zoneDrag.value = null
++  }
+ 
+   function zoneStyle(z) {
+     const style = {
+@@ -297,6 +362,7 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+   }
+ 
+   function startZoneDrag(z, e) {
++    if (e.button > 0) return // only the primary button / a touch starts a drag
+     if (draggingName.value || connecting.value || zoneDrag.value) return
+     const members = agents.value
+       .filter((a) => deptOf(a, meta.value) === z.dept && layout.value[a.name])
+@@ -315,8 +381,8 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+       valid: true,
+     }
+     hoverAgent.value = null
+-    window.addEventListener('pointermove', onZoneDragMove)
+-    window.addEventListener('pointerup', onZoneDragUp, { once: true })
++    _endZoneGesture()
++    _zoneUnbind = _bindGesture({ pointerId: e.pointerId, move: onZoneDragMove, up: onZoneDragUp, cancel: cancelZoneDrag })
+   }
+ 
+   function _zoneTargetsValid(zd, dc, dr) {
+@@ -354,11 +420,7 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+   }
+ 
+   function onZoneDragUp() {
+-    window.removeEventListener('pointermove', onZoneDragMove)
+-    if (_zoneRaf) {
+-      cancelAnimationFrame(_zoneRaf)
+-      _zoneRaf = 0
+-    }
++    _endZoneGesture()
+     const zd = zoneDrag.value
+     zoneDrag.value = null
+     if (!zd || (zd.dc === 0 && zd.dr === 0)) return
+@@ -455,25 +517,14 @@ export function useOrgOverlay({ agents, layout, canvasEl, vz, vtx, vty, dragging
+ 
+   /** Roster changed mid-gesture: drop every in-flight org drag. */
+   function cancelOrgDrags() {
+-    if (connecting.value) {
+-      window.removeEventListener('pointermove', onConnectMove)
+-      connecting.value = null
+-      connectTarget.value = null
+-    }
+-    if (zoneDrag.value) {
+-      window.removeEventListener('pointermove', onZoneDragMove)
+-      zoneDrag.value = null
+-    }
++    if (connecting.value || _connectUnbind) cancelConnect()
++    if (zoneDrag.value || _zoneUnbind) cancelZoneDrag()
+     dropZone.value = null
+   }
+ 
+   function destroy() {
+     cancelOrgDrags()
+-    window.removeEventListener('pointerup', onConnectUp)
+-    window.removeEventListener('pointerup', onZoneDragUp)
+     clearTimeout(_toastTimer)
+-    if (_connectRaf) cancelAnimationFrame(_connectRaf)
+-    if (_zoneRaf) cancelAnimationFrame(_zoneRaf)
+   }
+ 
+   return {
+diff --git a/src/frontend/tests/unit/fleetGridDragRelease.mount.spec.js b/src/frontend/tests/unit/fleetGridDragRelease.mount.spec.js
+new file mode 100644
+index 000000000..b7b7a8e2b
+--- /dev/null
++++ b/src/frontend/tests/unit/fleetGridDragRelease.mount.spec.js
+@@ -0,0 +1,177 @@
++// @vitest-environment jsdom
++/**
++ * Grid drags on the mounted FleetGrid end cleanly when the browser takes the
++ * release away (#ISSUE_DRAG_A): a tile drag goes back where it started on
++ * pointercancel, lost pointer capture, the window losing focus, Escape, or a
++ * mouse move with no button held; the canvas pan ends on the window losing
++ * focus and on lost pointer capture. A real release still moves the tile.
++ */
++import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
++import { mount, flushPromises } from '@vue/test-utils'
++import { setActivePinia, createPinia } from 'pinia'
++import { nextTick } from 'vue'
++
++vi.hoisted(() => {
++  const store = new Map()
++  Object.defineProperty(globalThis, 'localStorage', {
++    configurable: true,
++    value: {
++      getItem: (k) => (store.has(k) ? store.get(k) : null),
++      setItem: (k, v) => store.set(k, String(v)),
++      removeItem: (k) => store.delete(k),
++      clear: () => store.clear(),
++    },
++  })
++  window.matchMedia = window.matchMedia || ((q) => ({
++    matches: false, media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {},
++  }))
++})
++const { axiosMock } = vi.hoisted(() => ({
++  axiosMock: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn(), patch: vi.fn() },
++}))
++vi.mock('axios', () => ({
++  default: Object.assign(axiosMock, {
++    create: () => ({ ...axiosMock, interceptors: { request: { use() {} }, response: { use() {} } }, defaults: { headers: { common: {} } } }),
++    interceptors: { request: { use() {} }, response: { use() {} } },
++    defaults: { headers: { common: {} } },
++  }),
++}))
++vi.mock('@/stores/auth', () => ({
++  useAuthStore: () => ({ authHeader: { Authorization: 'Bearer t' }, user: { role: 'admin' }, principalId: 'ada', isAuthenticated: true }),
++}))
++
++globalThis.ResizeObserver = class {
++  observe() {}
++  unobserve() {}
++  disconnect() {}
++}
++HTMLElement.prototype.setPointerCapture = HTMLElement.prototype.setPointerCapture || function () {}
++HTMLElement.prototype.releasePointerCapture = HTMLElement.prototype.releasePointerCapture || function () {}
++Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get() { return this.classList?.contains('fleet-canvas') ? 1440 : 0 } })
++Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get() { return this.classList?.contains('fleet-canvas') ? 800 : 0 } })
++
++import FleetGrid from '@/components/FleetGrid.vue'
++import { useNetworkStore } from '@/stores/network'
++import { useFleetGridStore } from '@/stores/fleetGrid'
++
++const AGENTS = [
++  { name: 'boss', status: 'stopped', tags: [] },
++  { name: 'rep', status: 'stopped', tags: ['reports-to-boss'] },
++]
++
++let wrapper
++let net
++beforeEach(() => {
++  setActivePinia(createPinia())
++  localStorage.clear()
++  axiosMock.get.mockReset()
++  axiosMock.put.mockReset()
++  axiosMock.get.mockImplementation(() => Promise.resolve({ data: {}, headers: {} }))
++  axiosMock.put.mockImplementation(() => Promise.resolve({ data: { updated_at: 's1' } }))
++  net = useNetworkStore()
++  net.removeReportsTo = vi.fn().mockResolvedValue({ previous: ['reports-to-boss'] })
++})
++afterEach(() => {
++  wrapper?.unmount()
++  wrapper = null
++})
++
++async function mountGrid() {
++  wrapper = mount(FleetGrid, { props: { agents: AGENTS, orgAgents: AGENTS }, attachTo: document.body })
++  await flushPromises()
++  await nextTick()
++  return wrapper
++}
++
++const canvasOf = (w) => w.find('.fleet-canvas').element
++function view(w) {
++  const m = (w.find('.gv-world').element.style.transform || '').match(
++    /translate\(([-\d.e]+)px, ?([-\d.e]+)px\) scale\(([-\d.e]+)\)/
++  )
++  return { x: +m[1], y: +m[2], z: +m[3] }
++}
++function ptr(el, type, o = {}) {
++  const e = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: o.clientX ?? 0, clientY: o.clientY ?? 0, button: o.button ?? 0, buttons: o.buttons ?? 1 })
++  Object.defineProperty(e, 'pointerId', { value: o.pointerId ?? 1 })
++  Object.defineProperty(e, 'pointerType', { value: o.pointerType ?? 'mouse' })
++  el.dispatchEvent(e)
++}
++
++const tileOf = (w, name) => w.find(`.gv-tile[data-agent="${name}"]`).element
++const dragging = (w) => w.findAll('.gv-tile.dragging').length
++const panning = (w) => w.findAll('.fleet-canvas.panning').length
++
++async function beginTileDrag(w) {
++  const tile = tileOf(w, 'boss')
++  ptr(tile, 'pointerdown', { clientX: 200, clientY: 120 })
++  ptr(tile, 'pointermove', { clientX: 900, clientY: 700 })
++  await nextTick()
++  expect(dragging(w)).toBe(1)
++  return tile
++}
++
++describe('tile move ends cleanly (#ISSUE_DRAG_A)', () => {
++  const endings = {
++    'a cancelled touch': (w, tile) => ptr(tile, 'pointercancel'),
++    'losing pointer capture': (w, tile) => ptr(tile, 'lostpointercapture'),
++    'the window losing focus': () => window.dispatchEvent(new Event('blur')),
++    'Escape': () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })),
++    'a mouse move with no button held': (w, tile) => ptr(tile, 'pointermove', { clientX: 950, clientY: 720, buttons: 0 }),
++  }
++  for (const [how, end] of Object.entries(endings)) {
++    it(`${how} mid-drag drops the tile back where it started`, async () => {
++      const w = await mountGrid()
++      const store = useFleetGridStore()
++      const home = { ...store.layout.boss }
++      const tile = await beginTileDrag(w)
++      end(w, tile)
++      await nextTick()
++      expect(dragging(w)).toBe(0)
++      ptr(tile, 'pointerup', { clientX: 950, clientY: 720 })
++      await flushPromises()
++      expect(store.layout.boss).toEqual(home)
++    })
++  }
++
++  it('releasing the pointer still moves the tile', async () => {
++    const w = await mountGrid()
++    const store = useFleetGridStore()
++    const home = { ...store.layout.boss }
++    const tile = await beginTileDrag(w)
++    ptr(tile, 'pointerup', { clientX: 900, clientY: 700 })
++    await flushPromises()
++    expect(dragging(w)).toBe(0)
++    expect(store.layout.boss).not.toEqual(home)
++  })
++})
++
++describe('canvas pan ends cleanly (#ISSUE_DRAG_A)', () => {
++  async function beginPan(w) {
++    const c = canvasOf(w)
++    ptr(c, 'pointerdown', { clientX: 1300, clientY: 700 })
++    ptr(c, 'pointermove', { clientX: 1260, clientY: 700 })
++    await nextTick()
++    expect(panning(w)).toBe(1)
++    return c
++  }
++
++  it('the window losing focus mid-pan ends the pan', async () => {
++    const w = await mountGrid()
++    const c = await beginPan(w)
++    window.dispatchEvent(new Event('blur'))
++    await nextTick()
++    expect(panning(w)).toBe(0)
++    const before = view(w)
++    ptr(c, 'pointermove', { clientX: 1100, clientY: 600 })
++    await nextTick()
++    expect(view(w)).toEqual(before)
++  })
++
++  it('losing pointer capture mid-pan ends the pan', async () => {
++    const w = await mountGrid()
++    const c = await beginPan(w)
++    ptr(c, 'lostpointercapture')
++    await nextTick()
++    expect(panning(w)).toBe(0)
++  })
++})
+diff --git a/src/frontend/tests/unit/orgOverlayGestureRelease.spec.js b/src/frontend/tests/unit/orgOverlayGestureRelease.spec.js
+new file mode 100644
+index 000000000..9d0b49a9a
+--- /dev/null
++++ b/src/frontend/tests/unit/orgOverlayGestureRelease.spec.js
+@@ -0,0 +1,190 @@
++// @vitest-environment jsdom
++/**
++ * A drag on the org overlay (a connect draft from a tile port, a department
++ * block move) whose release the page never sees is cancelled, never committed:
++ * a mouse move that reports no button held ends it (#ISSUE_DRAG_A).
++ */
++import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
++import { setActivePinia, createPinia } from 'pinia'
++import { ref, reactive } from 'vue'
++
++const auth = reactive({ authHeader: { Authorization: 'Bearer jwt' }, user: { role: 'user' }, principalId: 'alice' })
++vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
++vi.mock('@/stores/executions', () => ({
++  useExecutionsStore: () => ({ fetchAgentAnalytics: vi.fn(), analyticsCache: {} }),
++}))
++vi.mock('@/stores/subscriptions', () => ({
++  useSubscriptionsStore: () => ({ fetchPressureData: vi.fn() }),
++}))
++const net = { addReportsTo: vi.fn(), setAgentTags: vi.fn() }
++vi.mock('@/stores/network', () => ({ useNetworkStore: () => net }))
++vi.mock('axios', () => {
++  const inst = {
++    get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn(),
++    interceptors: { request: { use: vi.fn() }, response: { use: vi.fn() } },
++    defaults: { headers: { common: {} } },
++  }
++  return { default: Object.assign(inst, { create: () => inst }) }
++})
++
++import axios from 'axios'
++import { useFleetGridStore } from '@/stores/fleetGrid'
++import { useOrgOverlay } from '@/composables/useOrgOverlay'
++import { CELL_W, GAP_X } from '@/utils/gridLayout'
++
++const mk = (name, ...extra) => ({ name, tags: ['dept-eng', ...extra], status: 'stopped' })
++const FLEET = [mk('boss'), mk('a', 'reports-to-boss'), mk('b', 'reports-to-boss'), mk('c', 'reports-to-a')]
++
++const ptr = (type, o = {}) =>
++  Object.assign(new Event(type, { bubbles: true }), {
++    pointerId: 1, pointerType: 'mouse', buttons: 1, button: 0, clientX: 0, clientY: 0, ...o,
++  })
++const flush = () => vi.advanceTimersByTime(5)
++
++function setup() {
++  const store = useFleetGridStore()
++  const agents = ref(FLEET)
++  store.syncLayout(FLEET.map((a) => a.name))
++  const o = useOrgOverlay({
++    agents,
++    layout: { get value() { return store.layout } },
++    canvasEl: ref(document.createElement('div')),
++    vz: ref(1), vtx: ref(0), vty: ref(0),
++    draggingName: ref(null),
++    fitView: null,
++  })
++  return { store, o }
++}
++
++/** Make document.elementFromPoint answer with a tile of this name (or nothing). */
++function hover(name) {
++  document.elementFromPoint = () => {
++    if (!name) return null
++    const el = document.createElement('div')
++    el.className = 'gv-tile'
++    el.dataset.agent = name
++    return el
++  }
++}
++
++beforeEach(() => {
++  setActivePinia(createPinia())
++  localStorage.clear()
++  vi.useFakeTimers()
++  axios.get.mockReset()
++  axios.get.mockResolvedValue({ data: { preferences: {} }, headers: {} })
++  axios.put.mockReset()
++  axios.put.mockResolvedValue({ data: { updated_at: 't' } })
++  net.addReportsTo.mockReset()
++  net.addReportsTo.mockResolvedValue({ previous: [], next: ['reports-to-boss'] })
++  vi.stubGlobal('requestAnimationFrame', (f) => setTimeout(f, 0))
++  vi.stubGlobal('cancelAnimationFrame', (h) => clearTimeout(h))
++})
++afterEach(() => {
++  vi.useRealTimers()
++  vi.unstubAllGlobals()
++})
++
++describe('a release the page never sees ends the drag (#ISSUE_DRAG_A)', () => {
++  it('a mouse move with no button held cancels the connect draft; the next release writes nothing', async () => {
++    const { o } = setup()
++    hover('c')
++    o.startConnect('boss', ptr('pointerdown'))
++    window.dispatchEvent(ptr('pointermove', { clientX: 5, clientY: 5 }))
++    flush()
++    expect(o.connectTarget.value).toBe('c')
++    window.dispatchEvent(ptr('pointermove', { buttons: 0, clientX: 9, clientY: 9 }))
++    flush()
++    expect(o.connecting.value).toBe(null)
++    window.dispatchEvent(ptr('pointerup'))
++    await vi.runAllTimersAsync()
++    expect(net.addReportsTo).not.toHaveBeenCalled()
++  })
++
++  it('a mouse move with no button held cancels a department block move; the next release moves nothing', () => {
++    const { store, o } = setup()
++    const before = JSON.parse(JSON.stringify(store.layout))
++    o.startZoneDrag({ dept: 'eng' }, ptr('pointerdown'))
++    window.dispatchEvent(ptr('pointermove', { clientX: CELL_W + GAP_X }))
++    flush()
++    expect(o.zoneDrag.value.dc).toBe(1)
++    window.dispatchEvent(ptr('pointermove', { buttons: 0, clientX: CELL_W + GAP_X }))
++    flush()
++    expect(o.zoneDrag.value).toBe(null)
++    window.dispatchEvent(ptr('pointerup'))
++    expect(JSON.parse(JSON.stringify(store.layout))).toEqual(before)
++  })
++
++  it('a touch move reports no buttons and still steers', () => {
++    const { o } = setup()
++    o.startZoneDrag({ dept: 'eng' }, ptr('pointerdown', { pointerType: 'touch' }))
++    window.dispatchEvent(ptr('pointermove', { pointerType: 'touch', buttons: 0, clientX: CELL_W + GAP_X }))
++    flush()
++    expect(o.zoneDrag.value.dc).toBe(1)
++    window.dispatchEvent(ptr('pointercancel'))
++  })
++
++  it('a mouse move with the button held still steers the connect draft', () => {
++    const { o } = setup()
++    hover('c')
++    o.startConnect('boss', ptr('pointerdown'))
++    window.dispatchEvent(ptr('pointermove', { clientX: 5, clientY: 5 }))
++    flush()
++    expect(o.connecting.value).not.toBe(null)
++    expect(o.connectTarget.value).toBe('c')
++    window.dispatchEvent(ptr('pointercancel'))
++  })
++})
++
++describe('every other way a release is taken away ends the drag (#ISSUE_DRAG_A)', () => {
++  it('a pointercancel ends the connect draft and writes nothing', async () => {
++    const { o } = setup()
++    hover('c')
++    o.startConnect('boss', ptr('pointerdown'))
++    window.dispatchEvent(ptr('pointermove', { clientX: 5, clientY: 5 }))
++    flush()
++    window.dispatchEvent(ptr('pointercancel'))
++    expect(o.connecting.value).toBe(null)
++    window.dispatchEvent(ptr('pointerup'))
++    await vi.runAllTimersAsync()
++    expect(net.addReportsTo).not.toHaveBeenCalled()
++  })
++
++  it('the window losing focus puts a department block move back', () => {
++    const { store, o } = setup()
++    const before = JSON.parse(JSON.stringify(store.layout))
++    o.startZoneDrag({ dept: 'eng' }, ptr('pointerdown'))
++    window.dispatchEvent(ptr('pointermove', { clientX: CELL_W + GAP_X }))
++    flush()
++    window.dispatchEvent(new Event('blur'))
++    expect(o.zoneDrag.value).toBe(null)
++    window.dispatchEvent(ptr('pointerup'))
++    expect(JSON.parse(JSON.stringify(store.layout))).toEqual(before)
++  })
++
++  it('Escape ends the connect draft', () => {
++    const { o } = setup()
++    o.startConnect('boss', ptr('pointerdown'))
++    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
++    expect(o.connecting.value).toBe(null)
++  })
++
++  it('a second pointer neither steers nor ends a department block move', () => {
++    const { o } = setup()
++    o.startZoneDrag({ dept: 'eng' }, ptr('pointerdown', { pointerType: 'touch' }))
++    window.dispatchEvent(ptr('pointermove', { pointerId: 2, pointerType: 'touch', clientX: 3 * (CELL_W + GAP_X) }))
++    flush()
++    expect(o.zoneDrag.value.dc).toBe(0)
++    window.dispatchEvent(ptr('pointerup', { pointerId: 2, pointerType: 'touch' }))
++    expect(o.zoneDrag.value).not.toBe(null)
++    window.dispatchEvent(ptr('pointercancel'))
++  })
++
++  it('a right-button press starts neither a connect nor a block move', () => {
++    const { o } = setup()
++    o.startConnect('boss', ptr('pointerdown', { button: 2, buttons: 2 }))
++    expect(o.connecting.value).toBe(null)
++    o.startZoneDrag({ dept: 'eng' }, ptr('pointerdown', { button: 2, buttons: 2 }))
++    expect(o.zoneDrag.value).toBe(null)
++  })
++})

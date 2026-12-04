@@ -1,0 +1,672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jordan Allen Lewis <42820601+jordanallenlewis@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:17:42 +0000
+Subject: [PATCH] fix(grid): pan and zoom follow the pointer and the wheel as
+ they should
+
+On the Grid, a wheel zoom in the middle of a pan threw the view back to where
+the pan started on the next mouse move. One wheel notch in Firefox (which
+reports lines, not pixels) barely zoomed, and a trackpad pinch (ctrl + small
+wheel deltas) zoomed far too slowly. A drag that started on a reporting line
+did nothing, so a pan that happened to begin on a line was dead.
+
+The pan now applies each move as a delta from the previous pointer position,
+so a zoom mid-pan is kept. The wheel delta is normalised to pixels (line and
+page modes), a pinch gets its own gain, and one event's zoom step is capped. A
+press on a reporting line becomes a pan once the pointer travels 4 px; a press
+that does not move is still the line's click that removes it, a press that
+panned does not remove it, and a press released where the canvas never sees
+it does not leave the next bare move panning.
+---
+ src/frontend/e2e/grid-pan-zoom.spec.js        | 197 +++++++++++++++++
+ src/frontend/e2e/helpers/org-stand-ins.js     |  64 ++++++
+ src/frontend/src/components/FleetGrid.vue     |  88 ++++++--
+ .../tests/unit/fleetGridPanZoom.mount.spec.js | 198 ++++++++++++++++++
+ 4 files changed, 534 insertions(+), 13 deletions(-)
+ create mode 100644 src/frontend/e2e/grid-pan-zoom.spec.js
+ create mode 100644 src/frontend/e2e/helpers/org-stand-ins.js
+ create mode 100644 src/frontend/tests/unit/fleetGridPanZoom.mount.spec.js
+
+diff --git a/src/frontend/e2e/grid-pan-zoom.spec.js b/src/frontend/e2e/grid-pan-zoom.spec.js
+new file mode 100644
+index 000000000..745dadfd5
+--- /dev/null
++++ b/src/frontend/e2e/grid-pan-zoom.spec.js
+@@ -0,0 +1,197 @@
++import { test, expect } from '@playwright/test'
++import { clearBrowserGridState, resetServerGridPrefs } from './helpers/grid-prefs.js'
++import { gotoGridWithStandIns } from './helpers/org-stand-ins.js'
++
++/**
++ * Grid pan and zoom (#ISSUE_DRAG_B): a wheel zoom in the middle of a pan keeps
++ * the view where it is, a line-mode wheel notch and a trackpad pinch zoom at a
++ * usable rate, and a drag that starts on a reporting line pans the canvas
++ * (a press that does not move is still the line's click).
++ *
++ * Runs against a live stack — `trinity-system` always exists; the reporting
++ * line specs bring their own stand-in agents.
++ */
++
++async function gotoGrid(page) {
++  await page.goto('/')
++  await resetServerGridPrefs(page)
++  await page.getByRole('button', { name: 'grid', exact: true }).click()
++  await expect(page.locator('.fleet-canvas')).toBeVisible()
++  await expect(page.locator('.gv-tile').first()).toBeVisible({ timeout: 15000 })
++}
++
++const world = (page) =>
++  page.locator('.gv-world').evaluate((el) => {
++    const m = (el.style.transform || '').match(
++      /translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([-\d.]+)\)/
++    )
++    return m ? { x: +m[1], y: +m[2], z: +m[3] } : null
++  })
++
++// Well away from tiles, legend and controls.
++async function emptyPoint(page) {
++  const box = await page.locator('.fleet-canvas').boundingBox()
++  return [box.x + box.width - 60, box.y + box.height - 90]
++}
++
++test.describe('grid pan and zoom (#ISSUE_DRAG_B)', () => {
++  test.beforeEach(async ({ page }) => {
++    await clearBrowserGridState(page)
++  })
++
++  test.describe('canvas pan', () => {
++    test('@smoke zooming with the wheel mid-pan does not snap the view back', async ({
++      page,
++    }) => {
++      await gotoGrid(page)
++      const [x, y] = await emptyPoint(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x - 30, y, { steps: 3 })
++      await page.mouse.wheel(0, -400)
++      const zoomed = await world(page)
++      await page.mouse.move(x - 32, y)
++      const after = await world(page)
++      // The next 2 px of pan moves the view 2 px; it does not snap back to the
++      // translation the pan started from.
++      expect(after.z).toBeCloseTo(zoomed.z, 5)
++      expect(Math.abs(after.x - zoomed.x)).toBeLessThan(4)
++      expect(Math.abs(after.y - zoomed.y)).toBeLessThan(4)
++      await page.mouse.up()
++    })
++  })
++
++  test.describe('wheel and pinch zoom', () => {
++    async function zoomAfter(page, wheelInit, ctrl = false) {
++      const [x, y] = await emptyPoint(page)
++      await page.mouse.move(x, y)
++      const before = (await world(page)).z
++      await page.evaluate(
++        ([px, py, init, ctrlKey]) => {
++          const canvas = document.querySelector('.fleet-canvas')
++          canvas.dispatchEvent(
++            new WheelEvent('wheel', {
++              ...init,
++              ctrlKey,
++              clientX: px,
++              clientY: py,
++              bubbles: true,
++              cancelable: true,
++            })
++          )
++        },
++        [x, y, wheelInit, ctrl]
++      )
++      return (await world(page)).z / before
++    }
++
++    test('@smoke one notch of a line-mode wheel zooms like a pixel-mode notch', async ({ page }) => {
++      await gotoGrid(page)
++      // Firefox reports a wheel notch as 3 lines, not 100 pixels.
++      const ratio = await zoomAfter(page, { deltaY: -3, deltaMode: 1 })
++      expect(ratio).toBeGreaterThan(1.1)
++    })
++
++    test('@smoke a trackpad pinch (ctrl + small wheel deltas) zooms at a usable rate', async ({
++      page,
++    }) => {
++      await gotoGrid(page)
++      // Ten events of 4 px: the size of a deliberate pinch.
++      let total = 1
++      for (let i = 0; i < 10; i++) total *= await zoomAfter(page, { deltaY: -4 }, true)
++      expect(total).toBeGreaterThan(1.5)
++    })
++
++    test('a pixel-mode wheel notch keeps its rate', async ({ page }) => {
++      await gotoGrid(page)
++      const ratio = await zoomAfter(page, { deltaY: -100 })
++      expect(ratio).toBeGreaterThan(1.1)
++      expect(ratio).toBeLessThan(1.3)
++    })
++  })
++
++  test.describe('press on a reporting line', () => {
++    const LINE_BOSS = 'e2e-line-boss'
++    const LINE_REP = 'e2e-line-rep'
++    const openWithLine = (page) =>
++      gotoGridWithStandIns(page, {
++        names: [LINE_BOSS, LINE_REP],
++        tags: { [LINE_REP]: [`reports-to-${LINE_BOSS}`] },
++      })
++    // The line's own hit target (it covers the part no sibling line shares).
++    const ownHit = (page) => page.locator(`.gv-wire-hit[data-edge="${LINE_REP}→${LINE_BOSS}"]`)
++    const wireMid = (page) =>
++      ownHit(page).evaluate((path) => {
++        const q = path.getPointAtLength(path.getTotalLength() / 2)
++        const m = path.getScreenCTM()
++        return [m.a * q.x + m.c * q.y + m.e, m.b * q.x + m.d * q.y + m.f]
++      })
++
++    test('@smoke dragging from a line pans the canvas and keeps the line', async ({ page }) => {
++      await openWithLine(page)
++      const edges = await page.locator('.gv-wire').count()
++      const [x, y] = await wireMid(page)
++      const before = await world(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      await page.mouse.move(x + 80, y + 60, { steps: 8 })
++      await page.mouse.up()
++      const after = await world(page)
++      expect(after.x - before.x).toBeCloseTo(80, 0)
++      expect(after.y - before.y).toBeCloseTo(60, 0)
++      await expect(page.locator('.gv-wire')).toHaveCount(edges)
++    })
++
++    test('a press on a line released outside the canvas does not pan on the next move', async ({
++      page,
++    }) => {
++      await openWithLine(page)
++      const [x, y] = await wireMid(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      // The release lands on the page header, where the canvas never sees it.
++      await page.evaluate(() => {
++        document.body.dispatchEvent(
++          new PointerEvent('pointerup', { pointerId: 1, pointerType: 'mouse', bubbles: true })
++        )
++      })
++      const before = await world(page)
++      await page.mouse.move(x + 60, y + 90, { steps: 6 })
++      await page.mouse.move(x + 120, y + 140, { steps: 6 })
++      expect(await world(page)).toEqual(before)
++      await expect(page.locator('.fleet-canvas.panning')).toHaveCount(0)
++      await page.mouse.up()
++    })
++
++    test('a bare mouse move with no button held ends a pending line press', async ({ page }) => {
++      await openWithLine(page)
++      const [x, y] = await wireMid(page)
++      await page.mouse.move(x, y)
++      await page.mouse.down()
++      // The release never reaches the page: send a move that reports no buttons.
++      await page.evaluate(
++        ([px, py]) => {
++          document.querySelector('.fleet-canvas').dispatchEvent(
++            new PointerEvent('pointermove', {
++              pointerId: 1, pointerType: 'mouse', buttons: 0, bubbles: true, clientX: px, clientY: py,
++            })
++          )
++        },
++        [x + 1, y + 1]
++      )
++      const before = await world(page)
++      await page.evaluate(
++        ([px, py]) => {
++          document.querySelector('.fleet-canvas').dispatchEvent(
++            new PointerEvent('pointermove', {
++              pointerId: 1, pointerType: 'mouse', buttons: 0, bubbles: true, clientX: px, clientY: py,
++            })
++          )
++        },
++        [x + 90, y + 90]
++      )
++      expect(await world(page)).toEqual(before)
++    })
++  })
++
++})
+diff --git a/src/frontend/e2e/helpers/org-stand-ins.js b/src/frontend/e2e/helpers/org-stand-ins.js
+new file mode 100644
+index 000000000..efe4fb323
+--- /dev/null
++++ b/src/frontend/e2e/helpers/org-stand-ins.js
+@@ -0,0 +1,64 @@
++import { expect } from '@playwright/test'
++import { resetServerGridPrefs } from './grid-prefs.js'
++
++/**
++ * Open the Dashboard Grid with extra stand-in agents.
++ *
++ * A live stack only guarantees `trinity-system`, and a reporting line needs
++ * two tiles. So the roster response is extended in the browser with stand-in
++ * agents and their tag writes are answered locally: a spec drives the real
++ * gestures and reads the real tag PUT the app sends, while nothing is written
++ * to the live fleet (nothing to clean up; the grid prefs are reset like every
++ * other grid spec).
++ *
++ *   names  stand-in agent names (must not exist on the stack)
++ *   tags   optional starting tags, e.g. { rep: ['reports-to-boss'] }, so a
++ *          wire exists without a drag
++ *
++ * Returns { writes, tags }: every tag PUT the app sent, and the live tag map.
++ */
++export async function gotoGridWithStandIns(page, { names, tags: seed = {} }) {
++  const writes = []
++  const tags = Object.fromEntries(names.map((n) => [n, seed[n] ? [...seed[n]] : []]))
++  const isStandInTags = (url) => {
++    const m = new URL(url).pathname.match(/^\/api\/agents\/([^/]+)\/tags$/)
++    return m && names.includes(decodeURIComponent(m[1]))
++  }
++
++  await page.route(/\/api\/agents(\?.*)?$/, async (route) => {
++    if (route.request().method() !== 'GET') return route.continue()
++    const res = await route.fetch()
++    const roster = await res.json()
++    const base = roster.find((a) => a.name === 'trinity-system') || roster[0]
++    const standIn = (name) => ({
++      ...base,
++      name,
++      label: null,
++      is_system: false,
++      status: 'stopped',
++      tags: tags[name],
++    })
++    await route.fulfill({
++      response: res,
++      json: [...roster.filter((a) => !names.includes(a.name)), ...names.map(standIn)],
++    })
++  })
++  await page.route(isStandInTags, async (route) => {
++    const req = route.request()
++    if (req.method() !== 'PUT') return route.continue()
++    const name = decodeURIComponent(new URL(req.url()).pathname.split('/')[3])
++    const body = req.postDataJSON()
++    writes.push({ name, tags: body.tags })
++    tags[name] = body.tags
++    await route.fulfill({ json: { tags: body.tags } })
++  })
++
++  await page.goto('/')
++  await resetServerGridPrefs(page)
++  await page.getByRole('button', { name: 'grid', exact: true }).click()
++  await expect(page.locator('.fleet-canvas')).toBeVisible()
++  for (const n of names) {
++    await expect(page.locator(`.gv-tile[data-agent="${n}"]`)).toBeVisible({ timeout: 15000 })
++  }
++  return { writes, tags }
++}
+diff --git a/src/frontend/src/components/FleetGrid.vue b/src/frontend/src/components/FleetGrid.vue
+index 5a3bf8136..20ff971e1 100644
+--- a/src/frontend/src/components/FleetGrid.vue
++++ b/src/frontend/src/components/FleetGrid.vue
+@@ -68,7 +68,7 @@
+             class="gv-wire-hit"
+             :data-edge="e.id"
+             :d="e.hit"
+-            @click.stop="removeEdge(e)"
++            @click.stop="onWireClick(e)"
+             @pointerenter="onEdgeEnter(e)"
+             @pointerleave="onEdgeLeave(e)"
+           ></path>
+@@ -421,10 +421,27 @@ function zoomStep(factor) {
+   zoomAt(canvasW.value / 2, canvasH.value / 2, vz.value * factor)
+ }
+ 
++// One wheel notch is about 100 px in Chrome but 3 lines in Firefox, and a
++// trackpad pinch arrives as ctrl + wheel with deltas of a few px. Normalise to
++// pixels, give a pinch a gain of its own, and cap one event's step so a mouse
++// wheel held with ctrl cannot jump the zoom across its whole range.
++const WHEEL_PX_PER_LINE = 33
++const WHEEL_PX_PER_PAGE = 400
++const WHEEL_ZOOM_RATE = 0.0018
++const PINCH_GAIN = 6
++const WHEEL_STEP_CAP = 0.5
++
+ function onWheel(e) {
+   e.preventDefault()
+   const rect = canvasEl.value.getBoundingClientRect()
+-  const factor = Math.exp(-e.deltaY * 0.0018)
++  const px =
++    e.deltaMode === 1
++      ? e.deltaY * WHEEL_PX_PER_LINE
++      : e.deltaMode === 2
++        ? e.deltaY * WHEEL_PX_PER_PAGE
++        : e.deltaY
++  const step = -px * WHEEL_ZOOM_RATE * (e.ctrlKey ? PINCH_GAIN : 1)
++  const factor = Math.exp(Math.max(-WHEEL_STEP_CAP, Math.min(WHEEL_STEP_CAP, step)))
+   zoomAt(e.clientX - rect.left, e.clientY - rect.top, vz.value * factor)
+ }
+ 
+@@ -883,10 +900,11 @@ const cellMarks = computed(() => {
+ // --- canvas pan ---
+ const isPanning = ref(false)
+ let panPointerId = null
+-let panSX = 0
+-let panSY = 0
+-let panTX = 0
+-let panTY = 0
++// Last pointer position: the pan applies each move as a delta from the previous
++// one, so a wheel zoom in the middle of a pan (which moves the translation) is
++// not undone by the next move.
++let panLastX = 0
++let panLastY = 0
+ 
+ function onCanvasPointerDown(e) {
+   // The Tiles control is chrome, not canvas. Without this bail the pointerdown
+@@ -904,7 +922,6 @@ function onCanvasPointerDown(e) {
+     e.target.closest('.gv-zoomctl') ||
+     e.target.closest('.gv-legend') ||
+     e.target.closest('.gv-orgctl') ||
+-    e.target.closest('.gv-wire-hit') ||
+     e.target.closest('.gv-newdept') ||
+     e.target.closest('.gv-assignbanner') ||
+     e.target.closest('.gv-emptyzones') ||
+@@ -913,20 +930,43 @@ function onCanvasPointerDown(e) {
+   if (e.button > 0) return
+   // A second touch during a tile drag must not start a pan (multi-touch).
+   if (isPanning.value || draggingName.value) return
++  wirePanned = false
++  // A press on a reporting line is a click (remove) until it travels: pointer
++  // capture now would retarget the click away from the line, so the pan starts
++  // only once the pointer has moved.
++  if (e.target.closest('.gv-wire-hit')) {
++    wirePress = { id: e.pointerId, x: e.clientX, y: e.clientY }
++    return
++  }
+   // A press on the canvas is a pan, never the start of a browser drag. If any
+   // canvas text is selected (a zone stat, the legend, a label after a
+   // double-click) the browser would otherwise start a native drag of that
+   // selection on the next press-and-move: a no-drop cursor, a pointercancel,
+   // and the pan dies. Drop the selection first, and refuse native drags below.
++  beginPan(e)
++}
++
++function beginPan(e) {
+   const sel = window.getSelection?.()
+   if (sel && !sel.isCollapsed) sel.removeAllRanges()
+   isPanning.value = true
+   panPointerId = e.pointerId
+   canvasEl.value.setPointerCapture(e.pointerId)
+-  panSX = e.clientX
+-  panSY = e.clientY
+-  panTX = vtx.value
+-  panTY = vty.value
++  panLastX = e.clientX
++  panLastY = e.clientY
++}
++
++// The line's own click removes it; a press that turned into a pan must not.
++let wirePress = null
++let wirePanned = false
++const WIRE_PAN_SLOP = 4
++
++function onWireClick(edge) {
++  if (wirePanned) {
++    wirePanned = false
++    return
++  }
++  removeEdge(edge)
+ }
+ 
+ // Nothing on the canvas is meant to be dragged by the browser: tiles and
+@@ -939,13 +979,31 @@ function onCanvasDragStart(e) {
+   e.preventDefault()
+ }
+ 
++// A press on a line that is released where the canvas never sees it (outside
++// the canvas or the window, a native menu) must not leave the next bare move
++// panning: any release anywhere ends the press.
++function onWindowPointerEnd(e) {
++  if (wirePress && e.pointerId === wirePress.id) wirePress = null
++}
++
+ function onCanvasPointerMove(e) {
++  if (wirePress && e.pointerType === 'mouse' && e.buttons === 0) wirePress = null
++  if (wirePress && e.pointerId === wirePress.id && !isPanning.value) {
++    if (Math.hypot(e.clientX - wirePress.x, e.clientY - wirePress.y) < WIRE_PAN_SLOP) return
++    const origin = { pointerId: e.pointerId, clientX: wirePress.x, clientY: wirePress.y }
++    wirePress = null
++    wirePanned = true
++    beginPan(origin)
++  }
+   if (!isPanning.value || e.pointerId !== panPointerId) return
+-  vtx.value = panTX + (e.clientX - panSX)
+-  vty.value = panTY + (e.clientY - panSY)
++  vtx.value += e.clientX - panLastX
++  vty.value += e.clientY - panLastY
++  panLastX = e.clientX
++  panLastY = e.clientY
+ }
+ 
+ function endPan(e) {
++  if (!e || e.pointerId === wirePress?.id) wirePress = null
+   if (e && e.pointerId !== panPointerId) return
+   isPanning.value = false
+   panPointerId = null
+@@ -1008,6 +1066,8 @@ onMounted(() => {
+   canvasEl.value.addEventListener('wheel', onWheel, { passive: false })
+   window.addEventListener('keydown', onOrgKeydown)
+   window.addEventListener('blur', onWindowBlur)
++  window.addEventListener('pointerup', onWindowPointerEnd, true)
++  window.addEventListener('pointercancel', onWindowPointerEnd, true)
+   // A debounced layout write must survive the tab going away (ent#413). Its
+   // own listener, not the store's visibility poll hook, which `stopPolling`
+   // tears down.
+@@ -1034,6 +1094,8 @@ onBeforeUnmount(() => {
+   if (rafId) cancelAnimationFrame(rafId)
+   window.removeEventListener('keydown', onOrgKeydown)
+   window.removeEventListener('blur', onWindowBlur)
++  window.removeEventListener('pointerup', onWindowPointerEnd, true)
++  window.removeEventListener('pointercancel', onWindowPointerEnd, true)
+   destroyOrg()
+ })
+ </script>
+diff --git a/src/frontend/tests/unit/fleetGridPanZoom.mount.spec.js b/src/frontend/tests/unit/fleetGridPanZoom.mount.spec.js
+new file mode 100644
+index 000000000..379be5071
+--- /dev/null
++++ b/src/frontend/tests/unit/fleetGridPanZoom.mount.spec.js
+@@ -0,0 +1,198 @@
++// @vitest-environment jsdom
++/**
++ * Grid pan and zoom on the mounted FleetGrid (#ISSUE_DRAG_B): a wheel zoom in
++ * the middle of a pan is kept by the next move, a line-mode wheel notch and a
++ * trackpad pinch zoom at a usable rate, and a drag that starts on a reporting
++ * line pans the canvas instead of doing nothing (a press that does not move is
++ * still the line's click). The view is read from the world transform.
++ */
++import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
++import { mount, flushPromises } from '@vue/test-utils'
++import { setActivePinia, createPinia } from 'pinia'
++import { nextTick } from 'vue'
++
++vi.hoisted(() => {
++  const store = new Map()
++  Object.defineProperty(globalThis, 'localStorage', {
++    configurable: true,
++    value: {
++      getItem: (k) => (store.has(k) ? store.get(k) : null),
++      setItem: (k, v) => store.set(k, String(v)),
++      removeItem: (k) => store.delete(k),
++      clear: () => store.clear(),
++    },
++  })
++  window.matchMedia = window.matchMedia || ((q) => ({
++    matches: false, media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {},
++  }))
++})
++const { axiosMock } = vi.hoisted(() => ({
++  axiosMock: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn(), patch: vi.fn() },
++}))
++vi.mock('axios', () => ({
++  default: Object.assign(axiosMock, {
++    create: () => ({ ...axiosMock, interceptors: { request: { use() {} }, response: { use() {} } }, defaults: { headers: { common: {} } } }),
++    interceptors: { request: { use() {} }, response: { use() {} } },
++    defaults: { headers: { common: {} } },
++  }),
++}))
++vi.mock('@/stores/auth', () => ({
++  useAuthStore: () => ({ authHeader: { Authorization: 'Bearer t' }, user: { role: 'admin' }, principalId: 'ada', isAuthenticated: true }),
++}))
++
++globalThis.ResizeObserver = class {
++  observe() {}
++  unobserve() {}
++  disconnect() {}
++}
++HTMLElement.prototype.setPointerCapture = HTMLElement.prototype.setPointerCapture || function () {}
++HTMLElement.prototype.releasePointerCapture = HTMLElement.prototype.releasePointerCapture || function () {}
++Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get() { return this.classList?.contains('fleet-canvas') ? 1440 : 0 } })
++Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get() { return this.classList?.contains('fleet-canvas') ? 800 : 0 } })
++
++import FleetGrid from '@/components/FleetGrid.vue'
++import { useNetworkStore } from '@/stores/network'
++
++const AGENTS = [
++  { name: 'boss', status: 'stopped', tags: [] },
++  { name: 'rep', status: 'stopped', tags: ['reports-to-boss'] },
++]
++
++let wrapper
++let net
++beforeEach(() => {
++  setActivePinia(createPinia())
++  localStorage.clear()
++  axiosMock.get.mockReset()
++  axiosMock.put.mockReset()
++  axiosMock.get.mockImplementation(() => Promise.resolve({ data: {}, headers: {} }))
++  axiosMock.put.mockImplementation(() => Promise.resolve({ data: { updated_at: 's1' } }))
++  net = useNetworkStore()
++  net.removeReportsTo = vi.fn().mockResolvedValue({ previous: ['reports-to-boss'] })
++})
++afterEach(() => {
++  wrapper?.unmount()
++  wrapper = null
++})
++
++async function mountGrid() {
++  wrapper = mount(FleetGrid, { props: { agents: AGENTS, orgAgents: AGENTS }, attachTo: document.body })
++  await flushPromises()
++  await nextTick()
++  return wrapper
++}
++
++const canvasOf = (w) => w.find('.fleet-canvas').element
++function view(w) {
++  const m = (w.find('.gv-world').element.style.transform || '').match(
++    /translate\(([-\d.e]+)px, ?([-\d.e]+)px\) scale\(([-\d.e]+)\)/
++  )
++  return { x: +m[1], y: +m[2], z: +m[3] }
++}
++function ptr(el, type, o = {}) {
++  const e = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: o.clientX ?? 0, clientY: o.clientY ?? 0, button: o.button ?? 0, buttons: o.buttons ?? 1 })
++  Object.defineProperty(e, 'pointerId', { value: o.pointerId ?? 1 })
++  Object.defineProperty(e, 'pointerType', { value: o.pointerType ?? 'mouse' })
++  el.dispatchEvent(e)
++}
++function wheel(el, o) {
++  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: 700, clientY: 400, ...o }))
++}
++
++describe('wheel and pinch zoom (#ISSUE_DRAG_B)', () => {
++  it('one notch of a line-mode wheel zooms like a pixel-mode notch', async () => {
++    const w = await mountGrid()
++    const z0 = view(w).z
++    wheel(canvasOf(w), { deltaY: -3, deltaMode: 1 })
++    await nextTick()
++    const lineRatio = view(w).z / z0
++    const z1 = view(w).z
++    wheel(canvasOf(w), { deltaY: -100, deltaMode: 0 })
++    await nextTick()
++    const pixelRatio = view(w).z / z1
++    expect(lineRatio).toBeGreaterThan(1.1)
++    expect(Math.abs(lineRatio - pixelRatio)).toBeLessThan(0.05)
++  })
++
++  it('a trackpad pinch (ctrl + small wheel deltas) zooms at a usable rate', async () => {
++    const w = await mountGrid()
++    const z0 = view(w).z
++    wheel(canvasOf(w), { deltaY: -2, ctrlKey: true })
++    await nextTick()
++    expect(view(w).z / z0).toBeGreaterThan(1.015)
++  })
++})
++
++describe('canvas pan (#ISSUE_DRAG_B)', () => {
++  it('a wheel zoom in the middle of a pan is kept by the next move', async () => {
++    const w = await mountGrid()
++    const c = canvasOf(w)
++    ptr(c, 'pointerdown', { clientX: 1300, clientY: 700 })
++    ptr(c, 'pointermove', { clientX: 1270, clientY: 700 })
++    await nextTick()
++    wheel(c, { deltaY: -400 })
++    await nextTick()
++    const zoomed = view(w)
++    ptr(c, 'pointermove', { clientX: 1268, clientY: 700 })
++    await nextTick()
++    const after = view(w)
++    expect(after.z).toBeCloseTo(zoomed.z, 5)
++    expect(after.x - zoomed.x).toBeCloseTo(-2, 5)
++    expect(after.y).toBeCloseTo(zoomed.y, 5)
++    ptr(c, 'pointerup', { clientX: 1268, clientY: 700 })
++  })
++})
++
++describe('press on a reporting line (#ISSUE_DRAG_B)', () => {
++  const hitOf = (w) => w.find('.gv-wire-hit[data-edge="rep→boss"]').element
++
++  it('dragging from a line pans the canvas, and its click does not remove the line', async () => {
++    const w = await mountGrid()
++    const hit = hitOf(w)
++    const before = view(w)
++    ptr(hit, 'pointerdown', { clientX: 500, clientY: 300 })
++    ptr(canvasOf(w), 'pointermove', { clientX: 540, clientY: 330 })
++    ptr(canvasOf(w), 'pointermove', { clientX: 580, clientY: 360 })
++    await nextTick()
++    const after = view(w)
++    expect(after.x - before.x).toBeCloseTo(80, 5)
++    expect(after.y - before.y).toBeCloseTo(60, 5)
++    ptr(canvasOf(w), 'pointerup', { clientX: 580, clientY: 360 })
++    hit.dispatchEvent(new MouseEvent('click', { bubbles: true }))
++    await flushPromises()
++    expect(net.removeReportsTo).not.toHaveBeenCalled()
++  })
++
++  it('a press that does not move is still the click that removes the line', async () => {
++    const w = await mountGrid()
++    const hit = hitOf(w)
++    ptr(hit, 'pointerdown', { clientX: 500, clientY: 300 })
++    ptr(canvasOf(w), 'pointermove', { clientX: 501, clientY: 301 })
++    ptr(hit, 'pointerup', { clientX: 501, clientY: 301 })
++    hit.dispatchEvent(new MouseEvent('click', { bubbles: true }))
++    await flushPromises()
++    expect(net.removeReportsTo).toHaveBeenCalledWith('rep', 'boss')
++  })
++
++  it('a press released where the canvas never sees it does not pan on the next move', async () => {
++    const w = await mountGrid()
++    const hit = hitOf(w)
++    ptr(hit, 'pointerdown', { clientX: 500, clientY: 300 })
++    ptr(document.body, 'pointerup', { clientX: 500, clientY: 300 })
++    const before = view(w)
++    ptr(canvasOf(w), 'pointermove', { clientX: 590, clientY: 390 })
++    await nextTick()
++    expect(view(w)).toEqual(before)
++  })
++
++  it('a bare mouse move with no button held ends a pending line press', async () => {
++    const w = await mountGrid()
++    const hit = hitOf(w)
++    ptr(hit, 'pointerdown', { clientX: 500, clientY: 300 })
++    ptr(canvasOf(w), 'pointermove', { clientX: 501, clientY: 301, buttons: 0 })
++    const before = view(w)
++    ptr(canvasOf(w), 'pointermove', { clientX: 590, clientY: 390, buttons: 1 })
++    await nextTick()
++    expect(view(w)).toEqual(before)
++  })
++})

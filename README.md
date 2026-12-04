@@ -15,3 +15,9 @@ sudo ./install.sh --trinity-dir /srv/trinity
 Check it later with `determinity-addon-check`. Remove it with `sudo ./install.sh --uninstall`.
 
 Docs: <docs-link>. Issues: <issues-link>. License: Apache-2.0.
+
+## upstream-preview (optional)
+
+`upstream-preview/` builds stock Trinity v1.0.5 plus a short list of patches, one per upstream contribution
+(drafts, sent, or merged upstream but not yet released), as local images. Nothing is branded. A patch is
+deleted once upstream releases it. See `upstream-preview/README.md`.
