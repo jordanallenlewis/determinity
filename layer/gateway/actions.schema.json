@@ -77,7 +77,7 @@
         },
         "approvals_required": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 3
         },
         "once_per": {
@@ -117,9 +117,6 @@
         },
         "credential": {
           "type": "object",
-          "required": [
-            "ref"
-          ],
           "additionalProperties": false,
           "properties": {
             "ref": {
@@ -132,8 +129,40 @@
             "prefix": {
               "type": "string",
               "maxLength": 32
+            },
+            "by_param": {
+              "type": "object",
+              "required": [
+                "param",
+                "refs"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "param": {
+                  "type": "string",
+                  "pattern": "^[a-z_][a-z0-9_]*$"
+                },
+                "refs": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/name"
+                  }
+                }
+              }
             }
-          }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "ref"
+              ]
+            },
+            {
+              "required": [
+                "by_param"
+              ]
+            }
+          ]
         },
         "argv": {
           "type": "array",
@@ -214,36 +243,33 @@
           }
         },
         "precheck": {
-          "type": "object",
-          "required": [
-            "action",
-            "predicates"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "action": {
-              "$ref": "#/$defs/name"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/precheck"
             },
-            "params": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "predicates": {
+            {
               "type": "array",
               "minItems": 1,
               "items": {
-                "type": "object"
+                "$ref": "#/$defs/precheck"
               }
             }
-          }
+          ]
         },
         "params": {
           "type": "object",
           "patternProperties": {
             "^[a-z_][a-z0-9_]*$": {
               "$ref": "#/$defs/param"
+            }
+          },
+          "additionalProperties": false
+        },
+        "validate": {
+          "type": "object",
+          "properties": {
+            "kubectl": {
+              "$ref": "#/$defs/kubectl_policy"
             }
           },
           "additionalProperties": false
@@ -324,6 +350,121 @@
             }
           },
           "additionalProperties": false
+        },
+        "redact": {
+          "type": "boolean"
+        }
+      }
+    },
+    "precheck": {
+      "type": "object",
+      "required": [
+        "action",
+        "predicates"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/name"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "predicates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "kubectl_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "_comment": true,
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "context",
+              "namespace"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "context": {
+                "type": "string",
+                "minLength": 1
+              },
+              "namespace": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "verbs": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "get",
+              "describe",
+              "logs",
+              "top",
+              "events",
+              "explain",
+              "api-resources",
+              "version",
+              "auth"
+            ]
+          }
+        },
+        "deny_resources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "data_resources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_tail": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_since": {
+          "type": "string",
+          "pattern": "^([0-9]+(h|m|s))+$"
+        },
+        "refuse_formats": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "projection_deny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command_param": {
+          "type": "string"
+        },
+        "context_param": {
+          "type": "string"
+        },
+        "namespace_param": {
+          "type": "string"
         }
       }
     }

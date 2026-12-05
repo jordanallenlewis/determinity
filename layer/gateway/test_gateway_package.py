@@ -29,7 +29,7 @@ class Image(unittest.TestCase):
         self.assertIn("KUBECTL_SHA256 is required", d)
         for src in re.findall(r"(layer/gateway/[\w.]+|lib/audit\.py)", d):
             self.assertTrue(os.path.exists(os.path.join(REPO, src)), src)
-        for mod in ("gw_exec.py", "gw_filters.py", "gw_predicates.py", "gw_schema.py", "gw_sql.py", "actions.schema.json", "acl.schema.json"):
+        for mod in ("gw_exec.py", "gw_filters.py", "gw_kubectl.py", "gw_predicates.py", "gw_schema.py", "gw_sql.py", "actions.schema.json", "acl.schema.json"):
             self.assertIn("layer/gateway/" + mod, d)
 
     def test_compose(self):

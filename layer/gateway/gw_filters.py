@@ -46,6 +46,28 @@ VALUE_RULES = [
 ]
 
 
+_CRED_WORD = r"(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIALS?|(?<![A-Za-z])PAT(?![A-Za-z]))"
+CRED_NAME_RE = re.compile(r"(?i)^[A-Za-z0-9_.-]*" + _CRED_WORD + r"[A-Za-z0-9_.-]*$")
+_KEEP_VALUE = re.compile(r"^(?:true|false|null|-?\d+(?:\.\d+)?|\[redacted\])$", re.I)
+
+
+def _mask_named(m):
+    val = m.group(2)
+    bare = val.strip("\"'")
+    if _KEEP_VALUE.match(bare) or bare == "":
+        return m.group(0)
+    return m.group(1) + (val[0] + MASK + val[0] if val[:1] in ("'", '"') else MASK)
+
+
+# Name/value pairs whose NAME is credential-shaped (environment variables in Kubernetes JSON, YAML and describe
+# output), and KEY: value pairs where the credential word sits inside a longer key (DB_PASSWORD: x).
+NAMED_RULES = [
+    (re.compile(r"(?i)(\"name\"\s*:\s*\"[^\"\n]*" + _CRED_WORD + r"[^\"\n]*\"\s*,\s*\"value\"\s*:\s*)(\"[^\"\n]*\")"), _mask_named),
+    (re.compile(r"(?im)(-\s+name:\s*[\"']?[A-Za-z0-9_.-]*" + _CRED_WORD + r"[A-Za-z0-9_.-]*[\"']?\s*\n\s+value:\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\n]+)"), _mask_named),
+    (re.compile(r"(?i)(\b[A-Za-z0-9_.-]*" + _CRED_WORD + r"[A-Za-z0-9_.-]*[\"']?[ \t]*[:=][ \t]*)(\[redacted\]|\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}\]]+)"), _mask_named),
+]
+
+
 class FilterError(Exception):
     pass
 
@@ -78,12 +100,16 @@ def redact_text(text, literals=()):
             text = text.replace(lit, MASK)
     for rx, fn in VALUE_RULES:
         text = rx.sub(fn, text)
+    for rx, fn in NAMED_RULES:
+        text = rx.sub(fn, text)
     return text
 
 
 def redact_json(obj, literals=()):
     if isinstance(obj, dict):
-        return {k: (MASK if secret_key(k) and v not in (None, "", [], {}) else redact_json(v, literals)) for k, v in obj.items()}
+        named = isinstance(obj.get("name"), str) and CRED_NAME_RE.match(obj["name"])  # {"name": "DB_PASSWORD", "value": ...}
+        return {k: (MASK if (secret_key(k) or (named and k == "value")) and v not in (None, "", [], {}) else redact_json(v, literals))
+                for k, v in obj.items()}
     if isinstance(obj, list):
         return [redact_json(v, literals) for v in obj]
     if isinstance(obj, str):

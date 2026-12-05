@@ -16,6 +16,10 @@ audit file). Each verb becomes one gateway action; each rule maps to a field bel
 | forced context / namespace / host | fixed elements of `argv` (exec) or the fixed `url` (http) |
 | verb allowlist | a param with `pattern` (`get|describe|logs`), or one action per verb |
 | refused flags in every spelling | list param `refuse_long`, `refuse_long_prefixes`, `refuse_short`, `value_short`, `allow_long` |
+| a kubectl read-only guard (verbs, targets, secrets, projections, log caps) | action-level `"validate": {"kubectl": {...}}` (rules KR1-KR9) |
+| one token per project / account | `credential.by_param` |
+| an owner switch for a low-impact write that needs no approval | `approvals_required: 0` with `once_per`, `precheck`, `max_per_hour`, `enabled` |
+| redact a body before posting it | param `"redact": true` |
 | refused objects (secrets, "all") and value-projecting output templates | list param `deny_patterns` |
 | log / output caps | `caps` (`--tail` max + default), `max_output`, `response.max_bytes` |
 | output redaction / result scrubbing | `response.redact` (default on), `drop_fields`, `keep_fields` |
@@ -55,10 +59,9 @@ Either delete the wrapper and call `gw` from the skills, or keep the wrapper's i
 
 ```sh
 #!/bin/sh
-# bin/kube <verb> [args...]  ->  gateway action k8s.read
-verb=$1; shift
-args=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@")
-exec gw k8s.read --param verb="$verb" --json-param args="$args"
+# bin/kube <verb> [args...]  ->  gateway action k8s.read (context and namespace chosen by the wrapper, checked by KR1)
+cmd=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@")
+exec gw k8s.read --param context=example-context --param namespace=example-app --json-param cmd="$cmd"
 ```
 
 Exit codes carry over: 0 ok, 1 upstream error, 2 refused (report it), 3 unreachable (report UNKNOWN, never green).
