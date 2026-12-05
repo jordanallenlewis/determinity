@@ -69,6 +69,18 @@ class Filters(unittest.TestCase):
             F.filter_body(b"\xff\xfe\x00", "application/octet-stream", {})
         self.assertEqual(F.filter_body(b"\xff", "image/png", {"allow_binary": True})[0], b"\xff")
 
+    def test_credential_named_pairs(self):
+        for s in ("DB_PASSWORD: hunter2value", "  - name: APP_PAT\n    value: abcdef123", '{"name": "X_SECRET_KEY", "value": "v4lue"}',
+                  "GITLAB_TOKEN_X=glabcdef", "Environment:\n  AWS_SECRET_ACCESS_KEY:  zzzz9999"):
+            out = F.redact_text(s)
+            self.assertIn(F.MASK, out, s)
+            for leak in ("hunter2value", "abcdef123", "v4lue", "glabcdef", "zzzz9999"):
+                self.assertNotIn(leak, out)
+        for s in ("num_tokens: 5", "PATH: /usr/bin", "token=[redacted]", "max_secret_age: 30", "pods Running"):
+            self.assertEqual(F.redact_text(s), s)
+        out = F.filter_json({"env": [{"name": "API_TOKEN", "value": "v"}, {"name": "PLAIN", "value": "p"}]}, {})
+        self.assertEqual(out["env"], [{"name": "API_TOKEN", "value": F.MASK}, {"name": "PLAIN", "value": "p"}])
+
     def test_redaction_can_be_turned_off_per_action(self):
         out, _ = F.filter_body(b'{"token": "abc"}', "application/json", {"redact": False})
         self.assertEqual(json.loads(out), {"token": "abc"})

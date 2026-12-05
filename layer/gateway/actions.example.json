@@ -4,77 +4,46 @@
     "kind": "read",
     "type": "exec",
     "data_class": "internal",
-    "describe": "Read Kubernetes objects in namespace example-app",
+    "describe": "Read Kubernetes objects in the example-app namespaces (kubectl read-only policy, rules KR1-KR9)",
     "argv": [
       "/usr/local/bin/kubectl",
       "--kubeconfig={cred:kubeconfig}",
-      "--context=example-context",
-      "--namespace=example-app",
+      "--context={context}",
+      "--namespace={namespace}",
       "--request-timeout=30s",
-      "{verb}",
-      "{args}"
+      "{cmd}"
     ],
     "params": {
-      "verb": {
-        "pattern": "get|describe|logs|top|events"
+      "context": {
+        "pattern": "example-context"
       },
-      "args": {
+      "namespace": {
+        "pattern": "example-app|example-app-dev"
+      },
+      "cmd": {
         "type": "list",
-        "optional": true,
-        "max_items": 16,
-        "item_pattern": "[A-Za-z0-9=:,./_{}\\[\\]-]{1,128}",
-        "refuse_long": [
-          "--namespace",
-          "--context",
-          "--kubeconfig",
-          "--server",
-          "--token",
-          "--as",
-          "--user",
-          "--username",
-          "--password",
-          "--cluster",
-          "--all-namespaces",
-          "--raw",
-          "--filename",
-          "--kustomize",
-          "--recursive",
-          "--v",
-          "--vmodule",
-          "--request-timeout",
-          "--certificate-authority",
-          "--client-certificate",
-          "--client-key",
-          "--insecure-skip-tls-verify",
-          "--tls-server-name",
-          "--follow",
-          "--watch",
-          "--watch-only",
-          "--since-time",
-          "--cache-dir",
-          "--profile",
-          "--profile-output"
-        ],
-        "refuse_long_prefixes": [
-          "--as-",
-          "--log"
-        ],
-        "refuse_short": "nAsvkfw",
-        "value_short": "olcL",
-        "deny_patterns": [
-          "(?i)(^|,)secrets?(\\.[a-z0-9.]*)?($|,|/)",
-          "(?i)^(all|\\*)$",
-          "(?i)(jsonpath|go-template|template|custom-columns).*\\b(env|data|args|annotations|command)\\b"
-        ]
+        "max_items": 40,
+        "item_pattern": "[^\\u0000-\\u0008\\u000a-\\u001f\\u007f]{1,1024}",
+        "value_short": "olcL"
       }
     },
-    "caps": {
-      "--tail": {
-        "max": 2000,
-        "default": 2000,
-        "when": {
-          "verb": "logs"
-        }
+    "validate": {
+      "kubectl": {
+        "targets": [
+          {
+            "context": "example-context",
+            "namespace": "example-app"
+          },
+          {
+            "context": "example-context",
+            "namespace": "example-app-dev"
+          }
+        ],
+        "max_tail": 2000,
+        "max_since": "24h",
+        "refuse_formats": [
+          "yaml"
+        ]
       }
     },
     "env": {
@@ -82,7 +51,7 @@
       "KUBECACHEDIR": "/tmp/kube-cache"
     },
     "timeout": 45,
-    "max_output": 1048576,
+    "max_output": 8388608,
     "response": {
       "redact": true,
       "drop_fields": [
@@ -94,7 +63,8 @@
         "spec.containers.env",
         "items.spec.template.spec.containers.env",
         "spec.template.spec.containers.env"
-      ]
+      ],
+      "max_bytes": 4194304
     }
   },
   "k8s.job.get": {

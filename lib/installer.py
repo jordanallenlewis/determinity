@@ -57,7 +57,7 @@ def plan_items(repo, comps, trinity_dir):
     items.append(Item(os.path.join(repo, "bin", "determinity-panic"), SBIN + "/determinity-panic", 0o755))
     if "gateway" in comps:
         add("gateway/gateway.py", SBIN + "/determinity-gateway", 0o755)
-        for mod in ("gw_exec.py", "gw_filters.py", "gw_predicates.py", "gw_schema.py", "gw_sql.py",
+        for mod in ("gw_exec.py", "gw_filters.py", "gw_kubectl.py", "gw_predicates.py", "gw_schema.py", "gw_sql.py",
                     "actions.schema.json", "acl.schema.json"):  # the gateway finds them under LIBDIR/gateway
             add("gateway/" + mod, LIBDIR + "/gateway/" + mod, 0o644)
         add("gateway/bin/gw", LIBDIR + "/gateway/gw", 0o755)  # the agent client, to copy into agent images

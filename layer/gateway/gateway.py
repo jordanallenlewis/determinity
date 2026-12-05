@@ -80,6 +80,7 @@ if MODDIR not in sys.path:
     sys.path.insert(0, MODDIR)  # python3 -I does not add the script's directory
 import gw_exec  # noqa: E402
 import gw_filters  # noqa: E402
+import gw_kubectl  # noqa: E402
 import gw_predicates  # noqa: E402
 import gw_schema  # noqa: E402
 import gw_sql  # noqa: E402
@@ -124,6 +125,19 @@ def _sql_validator(value, policy):
 
 
 BUILTIN_VALIDATORS = {"sql": _sql_validator}
+
+
+def _kubectl_validator(params, policy):
+    try:
+        return gw_kubectl.check_params(params, policy)
+    except gw_kubectl.KubectlPolicyError as exc:
+        raise ValueError(str(exc))
+
+
+# Action-level validators ("validate" next to "params"): they see every validated param at once, run after the
+# per-param checks and may return rewritten params (the kubectl policy appends log caps). Built in only.
+ACTION_VALIDATORS = {"kubectl": _kubectl_validator}
+ACTION_POLICY_CHECKS = {"kubectl": gw_kubectl.validate_policy}
 
 
 def load_validators(directory=None):
@@ -220,6 +234,8 @@ def load_actions(path, validators=None):
                 raise ValueError("%s: param %s: type must be string or list" % (name, p))
             if not isinstance(spec.get("secret", False), bool):
                 raise ValueError("%s: param %s: secret must be true or false" % (name, p))
+            if not isinstance(spec.get("redact", False), bool) or (spec.get("redact") and ptype != "string"):
+                raise ValueError("%s: param %s: redact must be true or false, on a string param" % (name, p))
             for vname, policy in (spec.get("validate") or {}).items():
                 if vname not in validators:
                     raise ValueError("%s: param %s: unknown validator %r" % (name, p, vname))
@@ -261,9 +277,28 @@ def load_actions(path, validators=None):
                         raise ValueError("%s: list param {%s} must be a whole argv element" % (name, p))
                 if re.search(r"\{(?![a-z_][a-z0-9_]*\})", rest):
                     raise ValueError("%s: argv element %r has a malformed placeholder" % (name, el))
+        av = a.get("validate")
+        if av is not None:
+            if not isinstance(av, dict) or not av:
+                raise ValueError("%s: validate must be a non-empty object" % name)
+            for vname, policy in av.items():
+                if vname not in ACTION_VALIDATORS:
+                    raise ValueError("%s: unknown action validator %r" % (name, vname))
+                ACTION_POLICY_CHECKS[vname](policy, a)
         cred = a.get("credential")
-        if cred is not None and not NAME_RE.fullmatch(str(cred.get("ref", ""))):
-            raise ValueError("%s: credential.ref must be a plain file name" % name)
+        if cred is not None:
+            bp = cred.get("by_param")
+            if bp is None and not NAME_RE.fullmatch(str(cred.get("ref", ""))):
+                raise ValueError("%s: credential.ref must be a plain file name" % name)
+            if "ref" in cred and not NAME_RE.fullmatch(str(cred["ref"])):
+                raise ValueError("%s: credential.ref must be a plain file name" % name)
+            if bp is not None:
+                if not isinstance(bp, dict) or bp.get("param") not in params or \
+                        params[bp["param"]].get("type", "string") != "string":
+                    raise ValueError("%s: credential.by_param.param must name a string param" % name)
+                refs = bp.get("refs")
+                if not isinstance(refs, dict) or not refs or not all(NAME_RE.fullmatch(str(v)) for v in refs.values()):
+                    raise ValueError("%s: credential.by_param.refs must map param values to plain file names" % name)
         describe = a.get("describe", "")
         if not isinstance(describe, str) or not isinstance(a.get("effect", ""), str):
             raise ValueError("%s: describe and effect must be strings" % name)
@@ -271,8 +306,11 @@ def load_actions(path, validators=None):
             if p not in params:
                 raise ValueError("%s: describe uses {%s} which is not an allowed param" % (name, p))
         n = a.get("approvals_required", 1)
-        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 3:
-            raise ValueError("%s: approvals_required must be 1, 2 or 3" % name)
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 3:
+            raise ValueError("%s: approvals_required must be 0, 1, 2 or 3" % name)
+        if n == 0 and a["kind"] == "write" and not (a.get("once_per") and a.get("precheck") and a.get("max_per_hour")):
+            raise ValueError("%s: approvals_required 0 (a bounded write with no person in the loop) needs once_per, "
+                             "precheck and max_per_hour" % name)
         if a["kind"] == "read":
             for k in ("approvals_required", "once_per", "precheck"):
                 if k in a:
@@ -285,25 +323,30 @@ def load_actions(path, validators=None):
             raise ValueError("%s: response must be an object" % name)
         actions[name] = a
     for name, a in actions.items():  # second pass: references between actions
-        pc = a.get("precheck")
-        if pc is None:
+        pcs = a.get("precheck")
+        if pcs is None:
             continue
-        ref = actions.get(pc.get("action"))
-        if ref is None or ref["kind"] != "read":
-            raise ValueError("%s: precheck.action must name a read action in this catalogue" % name)
-        if ref.get("precheck"):
-            raise ValueError("%s: a precheck read may not have its own precheck" % name)
-        for k, v in (pc.get("params") or {}).items():
-            if k not in ref.get("params", {}):
-                raise ValueError("%s: precheck param %s is not a param of %s" % (name, k, pc["action"]))
-            for p in TEMPLATE_RE.findall(str(v)):
-                if p not in a.get("params", {}):
-                    raise ValueError("%s: precheck uses {%s} which is not a param of this action" % (name, p))
-        preds = pc.get("predicates")
-        if not isinstance(preds, list) or not preds:
-            raise ValueError("%s: precheck.predicates must be a non-empty list" % name)
-        for pr in preds:
-            gw_predicates.validate(pr, "%s: precheck predicate" % name)
+        if isinstance(pcs, dict):
+            pcs = [pcs]
+        if not isinstance(pcs, list) or not pcs or not all(isinstance(pc, dict) for pc in pcs):
+            raise ValueError("%s: precheck must be an object or a non-empty list of objects" % name)
+        for pc in pcs:
+            ref = actions.get(pc.get("action"))
+            if ref is None or ref["kind"] != "read":
+                raise ValueError("%s: precheck.action must name a read action in this catalogue" % name)
+            if ref.get("precheck"):
+                raise ValueError("%s: a precheck read may not have its own precheck" % name)
+            for k, v in (pc.get("params") or {}).items():
+                if k not in ref.get("params", {}):
+                    raise ValueError("%s: precheck param %s is not a param of %s" % (name, k, pc["action"]))
+                for p in TEMPLATE_RE.findall(str(v)):
+                    if p not in a.get("params", {}):
+                        raise ValueError("%s: precheck uses {%s} which is not a param of this action" % (name, p))
+            preds = pc.get("predicates")
+            if not isinstance(preds, list) or not preds:
+                raise ValueError("%s: precheck.predicates must be a non-empty list" % name)
+            for pr in preds:
+                gw_predicates.validate(pr, "%s: precheck predicate" % name)
     return actions
 
 
@@ -448,10 +491,17 @@ def validate_params(action, given, validators=None):
                 val = validators[vname](val, policy)
             except ValueError as exc:
                 raise Refuse(400, "param %r: %s" % (key, exc))
+        if s.get("redact"):
+            val = gw_filters.redact_text(val)  # e.g. a note body the gateway will post: masked before it is sent
         out[key] = val
     for key, s in spec.items():
         if key not in out and not s.get("optional"):
             raise Refuse(400, "param %r is required" % key)
+    for vname, policy in (action.get("validate") or {}).items():
+        try:
+            out = ACTION_VALIDATORS[vname](out, policy)
+        except ValueError as exc:
+            raise Refuse(400, str(exc))
     return out
 
 
@@ -608,10 +658,27 @@ class Gateway:
             raise Refuse(503, "credential %r is empty" % ref)
         return value
 
+    @staticmethod
+    def cred_ref(cred, params):
+        """The credential file for this call: credential.by_param picks one by a validated param value (a fixed map in
+        the gateway's config, e.g. one token per project), else credential.ref."""
+        bp = cred.get("by_param")
+        if bp:
+            ref = bp["refs"].get(str(params.get(bp["param"], "")))
+            if ref:
+                return ref
+            if cred.get("ref"):
+                return cred["ref"]
+            raise Refuse(403, "no credential is configured for %s=%r" % (bp["param"], str(params.get(bp["param"]))[:64]))
+        return cred["ref"]
+
     def cred_refs(self, action):
         refs = set()
-        if action.get("credential"):
-            refs.add(action["credential"]["ref"])
+        cred = action.get("credential")
+        if cred:
+            if cred.get("ref"):
+                refs.add(cred["ref"])
+            refs.update((cred.get("by_param") or {}).get("refs", {}).values())
         for el in list(action.get("argv", [])) + list((action.get("env") or {}).values()):
             refs.update(gw_exec.CRED_RE.findall(el))
             refs.update(gw_exec.CREDVAL_RE.findall(el))
@@ -817,18 +884,19 @@ class Gateway:
             return status, None
 
     def precheck(self, action, params):
-        pc = action.get("precheck")
-        if not pc:
+        pcs = action.get("precheck")
+        if not pcs:
             return None
-        ref = self.actions[pc["action"]]
-        rp = {k: TEMPLATE_RE.sub(lambda m: str(params.get(m.group(1), "")), str(v)) for k, v in (pc.get("params") or {}).items()}
-        rp = validate_params(ref, rp, self.validators)
-        status, obj = self.run_read(pc["action"], rp)
-        if not 200 <= int(status) < 300 or obj is None:
-            raise Refuse(409, "precheck: %s answered status %s without JSON; nothing was done" % (pc["action"], status))
-        why = gw_predicates.first_failure(pc["predicates"], obj, params)
-        if why:
-            raise Refuse(409, "precheck failed (%s); nothing was done" % why)
+        for pc in (pcs if isinstance(pcs, list) else [pcs]):  # every read must pass, in order
+            ref = self.actions[pc["action"]]
+            rp = {k: TEMPLATE_RE.sub(lambda m: str(params.get(m.group(1), "")), str(v)) for k, v in (pc.get("params") or {}).items()}
+            rp = validate_params(ref, rp, self.validators)
+            status, obj = self.run_read(pc["action"], rp)
+            if not 200 <= int(status) < 300 or obj is None:
+                raise Refuse(409, "precheck: %s answered status %s without JSON; nothing was done" % (pc["action"], status))
+            why = gw_predicates.first_failure(pc["predicates"], obj, params)
+            if why:
+                raise Refuse(409, "precheck failed (%s: %s); nothing was done" % (pc["action"], why))
         return "pass"
 
     # -- rate limits --
@@ -918,7 +986,12 @@ class Gateway:
                         raise Refuse(503, "writes are switched off (kill switch)")
                     if once and once in self.read_ledger():
                         raise Refuse(409, "already done once for %s" % once[5:])
-                    if self.cfg["dry_run"]:
+                    if int(action.get("approvals_required", 1)) == 0:
+                        out["needs_approval"] = False
+                        if not self.cfg["dry_run"]:
+                            out["precheck"] = self.precheck(action, params)
+                        out["hint"] = "a bounded write: no approval is raised; call POST /act/%s" % name
+                    elif self.cfg["dry_run"]:
                         out["dry_run"] = True  # nothing is raised or read in dry-run
                     else:
                         out["precheck"] = self.precheck(action, params)
@@ -932,10 +1005,15 @@ class Gateway:
             if is_write and os.path.exists(self.cfg["disable"]):
                 raise Refuse(503, "writes are switched off (kill switch)")
             if is_write:
-                if plan_id is None and body.get("approval_id") is not None:
-                    raise Refuse(403, "approval_id is no longer accepted: call POST /plan/<action> and use its plan_id")
-                cid, rec = self.check_approval(agent, name, params, plan_id)
-                info["ask_id"], info["answerer"] = rec["item_id"], rec.get("answerer")
+                if int(action.get("approvals_required", 1)) == 0:
+                    # a bounded write (once_per, precheck and max_per_hour are mandatory): no person in the loop,
+                    # but the kill switch, the precheck, the ledger and the audit record still apply
+                    cid, rec = "gwa-" + secrets.token_hex(16), {"items": [], "item_id": None}
+                else:
+                    if plan_id is None and body.get("approval_id") is not None:
+                        raise Refuse(403, "approval_id is no longer accepted: call POST /plan/<action> and use its plan_id")
+                    cid, rec = self.check_approval(agent, name, params, plan_id)
+                    info["ask_id"], info["answerer"] = rec["item_id"], rec.get("answerer")
                 if once and once in self.read_ledger():
                     raise Refuse(409, "already done once for %s" % once[5:])
             self.check_rate(agent, name, action)
@@ -1025,7 +1103,7 @@ class Gateway:
         headers.update(action.get("headers") or {})
         cred = action.get("credential")
         if cred:
-            value = self.read_cred(cred["ref"])
+            value = self.read_cred(self.cred_ref(cred, params))
             headers[cred.get("header", "Authorization")] = cred.get("prefix", "Bearer ") + value
         payload = None
         if "body" in action:
@@ -1145,6 +1223,10 @@ def check_config(cfg, out=print):
     if not gw.self_principals:
         warnings.append("GATEWAY_SELF_PRINCIPALS is empty: the gateway cannot refuse an approval answered with its own "
                         "Trinity account; set it to that account's user id and email")
+    for name, a in gw.actions.items():
+        if a["kind"] == "write" and int(a.get("approvals_required", 1)) == 0:
+            warnings.append("action %s is a write with approvals_required 0: it runs without a person's approval "
+                            "(bounded by once_per, precheck and max_per_hour)" % name)
     if not cfg["require_answerer"]:
         warnings.append("GATEWAY_REQUIRE_ANSWERER is off: approvals without a recorded answerer are accepted")
     if not cfg.get("audit"):

@@ -24,7 +24,7 @@ RUN set -eu; \
     install -d -m 0755 /opt/determinity/gateway /opt/determinity/lib /etc/determinity/gateway; \
     install -d -m 0700 -o 10001 -g 10001 /var/lib/determinity/gateway /run/determinity-creds
 
-COPY layer/gateway/gateway.py layer/gateway/gw_exec.py layer/gateway/gw_filters.py layer/gateway/gw_predicates.py \
+COPY layer/gateway/gateway.py layer/gateway/gw_exec.py layer/gateway/gw_filters.py layer/gateway/gw_kubectl.py layer/gateway/gw_predicates.py \
      layer/gateway/gw_schema.py layer/gateway/gw_sql.py layer/gateway/actions.schema.json layer/gateway/acl.schema.json \
      /opt/determinity/gateway/
 COPY lib/audit.py /opt/determinity/lib/audit.py

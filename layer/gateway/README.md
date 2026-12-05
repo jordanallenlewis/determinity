@@ -70,12 +70,29 @@ item must match `item_pattern` and no `deny_patterns`, and flags are refused in 
 `--flag=v`, short clusters such as `-pn`, where a letter in `value_short` ends the cluster); a bare `--` is refused.
 `caps` bound numeric flags. Output: `{"exit_code", "json" | "stdout", "stderr", "truncated"}`, 200 on exit 0, else 502.
 
+### kubectl read-only policy (an action-level validator)
+
+`"validate": {"kubectl": {"targets": [{"context": "example-context", "namespace": "example-app"}], "refuse_formats": ["yaml"]}}`
+next to `params` (`gw_kubectl.py`, rules KR1-KR9). The action passes the whole kubectl command, verb first, as one
+list param (`cmd`) and fixes `--kubeconfig={cred:...}`, `--context={context}`, `--namespace={namespace}` and
+`--request-timeout` in `argv`. The gateway then refuses: a (context, namespace) pair not in `targets` (KR1); any
+verb but get, describe, logs, top, events, explain, api-resources, version and `auth can-i`, so exec, cp,
+port-forward, proxy, every write verb and every plugin name (KR2); retargeting, identity, impersonation and verbosity
+flags in every spelling, including `--raw`, `--as`/`--as-group`, `--kubeconfig`/`--server`/`--token`/`--context`
+and a value flag that would swallow one (KR3); secrets, `all` and wildcards in get/describe (KR4); describe of
+configmaps and their json/yaml output (KR5); follow and watch (KR6); logs past `max_tail`/`max_since` (defaults
+appended) (KR7); output templates that reach env, data, args, annotations and other value-carrying fields, recursive
+descent, member wildcards or template files (KR8); formats in `refuse_formats` (KR9). `--check` refuses a kubectl
+policy that adds a verb, lacks `--request-timeout` or does not use a gateway-held kubeconfig. Keep the RBAC of that
+kubeconfig read-only anyway: this policy narrows what the agent can ask, not what the credential can do.
+
 ## Response filters (every action)
 
 `"response": {"redact": true, "drop_fields": [...], "keep_fields": [...], "max_bytes": N, "allow_binary": false}`
 (`gw_filters.py`). Redaction is on by default: values of credential-named keys (password, secret, token, api_key,
 authorization, cookie, private_key, ...), bearer/basic tokens, JWTs, PEM private keys, well-known token prefixes,
-`password: x` pairs, `user:pass@` in URLs, and **every credential the gateway holds for that action** (an upstream
+`password: x` pairs, `DB_PASSWORD: x` style keys and `{"name": "X_TOKEN", "value": ...}` environment pairs (JSON, YAML,
+describe output), `user:pass@` in URLs, and **every credential the gateway holds for that action** (an upstream
 that echoes the credential back) are masked as `[redacted]`. `drop_fields` removes dotted paths (`*` for any key;
 lists walked implicitly); `keep_fields` keeps only the listed paths, a projection the gateway chooses. A JSON body over
 `max_bytes` is refused; text is cut. A body that is not UTF-8 is refused (it cannot be redacted) unless
@@ -98,6 +115,16 @@ ask is raised if it fails) and again right before the write. Predicates: `eq ne 
 contains exists absent older_than_s newer_than_s any_item` and `all`/`any`/`not`; a value `"{param}"` binds the
 write's own param, so the check is about the object the person approved. A failure is 409 and does not spend the
 approval.
+
+A `precheck` may also be a list of such objects: every read runs and must pass, in order (e.g. the MR is still open at
+that commit, and no note for that commit exists yet).
+
+## Bounded writes (no person in the loop)
+
+`"approvals_required": 0` makes a write that runs without an approval, for low-impact writes an owner has decided to
+allow (one review note per commit). It must have `once_per`, `precheck` and `max_per_hour`; the kill switch, the
+ledger and the audit record ("approved" before the write) still apply, `POST /plan` raises nothing, and `--check`
+warns about every such action. Switch it on and off with `enabled`.
 
 ## Approvals for writes
 
@@ -123,6 +150,13 @@ answer them. Trinity shows such a key the answerer of a row; the gateway refuses
 account. Use a dedicated Trinity user for the gateway and list its id and email in `GATEWAY_SELF_PRINCIPALS`
 (`--check` warns when it is empty). With `GATEWAY_REQUIRE_ANSWERER=1` (default) an answer with no recorded
 answerer is refused.
+
+## Credentials by param, redacted params
+
+`"credential": {"by_param": {"param": "project", "refs": {"101": "gitlab-a", "102": "gitlab-b"}}, "header": "PRIVATE-TOKEN", "prefix": ""}`
+picks the credential file from a fixed map by the validated value of one param (one token per project); a value with
+no entry is refused (403) unless a fallback `ref` is given. Every mapped credential is masked in answers. A string
+param with `"redact": true` is passed through the redaction rules before it is used (a note body the gateway posts).
 
 ## Data classes, identity, rate limits
 
@@ -204,8 +238,8 @@ UNKNOWN). Token from `GATEWAY_TOKEN` or `GATEWAY_TOKEN_FILE`. See `MIGRATING.md`
 
 Action fields (all validated by `actions.schema.json`): `kind`, `type`, `enabled`, `data_class`, `describe`,
 `effect`, `sensitive`, `max_per_hour`, `approvals_required`, `once_per`, `precheck`, `response`, `params`
-(`pattern`, `optional`, `secret`, `type`, `validate`, list rules); http: `method`, `url`, `headers`, `body`,
-`credential` (`ref`, `header`, `prefix`); exec: `argv`, `env`, `timeout`, `max_output`, `caps`.
+(`pattern`, `optional`, `secret`, `redact`, `type`, `validate`, list rules), action-level `validate` (`kubectl`); http: `method`, `url`, `headers`, `body`,
+`credential` (`ref`, `by_param`, `header`, `prefix`); exec: `argv`, `env`, `timeout`, `max_output`, `caps`.
 
 ## Limits
 
