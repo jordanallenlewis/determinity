@@ -1,0 +1,37 @@
+[Unit]
+Description=determinity egress proxy (per-client FQDN allowlist for agent containers)
+# The listen address is the agent bridge gateway, which exists once Docker has created the network.
+After=docker.service network-online.target
+Wants=network-online.target
+# Kill switch: touch /etc/determinity/egress-proxy.disable refuses every request (checked per request).
+
+[Service]
+Type=simple
+Environment=EGRESS_PROXY_CONFIG=/etc/determinity/egress-proxy/config.json
+Environment=DETERMINITY_LIB=/usr/local/lib/determinity
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/usr/bin/python3 -I /usr/local/sbin/determinity-egress-proxy --check
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/determinity-egress-proxy
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+StateDirectory=determinity/egress-proxy
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

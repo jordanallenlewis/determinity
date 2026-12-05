@@ -1,5 +1,58 @@
 # firewall: fence for Trinity agent containers
 
+Two versions live here:
+
+- **v2, default-deny (`determinity-firewall`)**: agents reach only DNS, the gateway, the egress proxy and listed
+  `ALLOW_TCP` host:port pairs; IPv6 from the agent bridge is dropped; nft and iptables (`DOCKER-USER`) backends.
+  Use this with `../egress-proxy`. Described in "v2" below.
+- **v1, private-range fence (`agents.nft.example`)**: agents may reach the internet, not private space. Kept
+  unchanged for existing installs; described after v2.
+
+## v2: default-deny egress
+
+`determinity-firewall` (Python, standard library) generates and applies the rules from
+`/etc/determinity/firewall/egress.json` (`egress.example.json`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `backend` | `auto` | `nft` if present, else `iptables` |
+| `docker_network` | `trinity-agent-network` | read for the `auto` values below |
+| `agent_net` / `host_gw` | `172.28.0.0/16` / `172.28.0.1` | agent bridge subnet and the host's address on it |
+| `agent_if` | `auto` | bridge interface (for the IPv6 drop); `auto` asks `docker network inspect` |
+| `host_ports` | `[8780, 3128]` | host ports agents may reach: gateway, egress proxy (add 8790 for the broker) |
+| `dns` | `["auto"]` | resolvers agents may query on port 53; `auto` reads systemd-resolved's or `/etc/resolv.conf` |
+| `allow_tcp` | `[]` | `IPv4:port` pairs agents may reach directly; `ALLOW_TCP="h:p h:p"` in the environment adds more |
+| `exempt_sources` | `["auto"]` | platform containers on the agent bridge (backend, MCP server) left unfiltered; `auto` = every container on the network not named `agent-*` |
+
+What the rules do, for packets from `agent_net`: established replies pass; the host accepts only ping and
+`host_ports` on `host_gw` (and DNS if a resolver is the host); forwarded traffic may go to the same bridge, DNS and
+`allow_tcp`; everything else is counted and dropped. Every IPv6 packet in or out of `agent_if` is dropped.
+nft: one table `inet determinity_egress` at priority -10, replaced atomically (`table {}; delete table; table {...}`
+in one `nft -f`). iptables: `DETERMINITY-EGRESS` (jumped from `DOCKER-USER`), `DETERMINITY-INPUT` (from `INPUT`),
+`DETERMINITY-V6` (ip6tables `INPUT`/`FORWARD`); chains are flushed and refilled, jumps inserted only if missing.
+
+```
+sudo determinity-firewall apply --dry-run      # print the exact ruleset / commands (a runnable script)
+sudo determinity-firewall apply                # load (idempotent)
+sudo determinity-firewall status [--json]      # exit 0 when loaded; also reports the panic layer
+sudo determinity-firewall remove               # unload (idempotent)
+sudo determinity-firewall panic | unpanic      # drop ALL agent-bridge egress in front of everything / undo
+sudo systemctl enable --now determinity-firewall   # re-apply whenever Docker starts
+```
+
+`panic` adds a separate layer (`inet determinity_panic` at priority -20, or `DETERMINITY-PANIC` first in
+`FORWARD`/`INPUT`/`DOCKER-USER`) that drops every packet the agent bridge sends, both families, except replies to
+connections the host opened toward a container. `unpanic` removes only that layer. `determinity-panic` uses it.
+
+Limits: exemptions are by address, read at apply time; if a platform container restarts with a new address,
+re-apply (`systemctl reload determinity-firewall`). Agents are addressed dynamically, so per-agent egress policy
+belongs in the egress proxy (by source address) only for agents given a fixed address. `python3 test_firewall_v2.py`
+tests rule generation, idempotency and removal against a stateful fake; load on a real host with `--dry-run` first.
+
+Undo: `sudo determinity-firewall remove && sudo systemctl disable determinity-firewall`.
+
+# v1: private-range fence
+
 ## What it does
 
 `agents.nft.example` is an nftables ruleset for the machine that runs Trinity's agent containers. It creates one

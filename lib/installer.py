@@ -21,11 +21,14 @@ SYSTEMD = "/etc/systemd/system"
 ETC = "/etc/determinity"
 LIBDIR = "/usr/local/lib/determinity"
 
-DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "ops", "stuck-patch", "compose-override", "ui-mark"]
+DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "firewall-v2", "egress-proxy", "ops", "stuck-patch", "compose-override",
+                      "ui-mark"]
 ALL_COMPONENTS = DEFAULT_COMPONENTS
 UNITS = {  # units enabled with --enable
     "gateway": ["determinity-gateway.service"],
     "ops": ["determinity-caretaker.timer", "determinity-ops-desk.timer", "determinity-capguard.timer"],
+    "egress-proxy": ["determinity-egress-proxy.service"],
+    # firewall-v2's unit is never enabled by the installer: it changes the host's packet filter
 }
 FIREWALL_TABLE = ("inet", "determinity_agents")
 
@@ -63,6 +66,15 @@ def plan_items(repo, comps, trinity_dir):
         add("caddy/tinyauth.env.example", ETC + "/caddy/tinyauth.env.example", 0o644)
     if "firewall-file" in comps:
         add("firewall/agents.nft.example", ETC + "/firewall/agents.nft", 0o644, "config")
+    if "firewall-v2" in comps:
+        add("firewall/determinity-firewall", SBIN + "/determinity-firewall", 0o755)
+        add("firewall/determinity-firewall.service", SYSTEMD + "/determinity-firewall.service", 0o644)
+        add("firewall/egress.example.json", ETC + "/firewall/egress.json", 0o644, "config")
+    if "egress-proxy" in comps:
+        add("egress-proxy/egress_proxy.py", SBIN + "/determinity-egress-proxy", 0o755)
+        add("egress-proxy/egress-proxy.service", SYSTEMD + "/determinity-egress-proxy.service", 0o644)
+        add("egress-proxy/config.example.json", ETC + "/egress-proxy/config.json", 0o644, "config")
+        add("egress-proxy/config.schema.json", ETC + "/egress-proxy/config.schema.json", 0o644)
     if "ops" in comps:
         for t in ("caretaker", "ops-desk", "capguard"):
             add("ops/%s/determinity-%s" % (t, t), "%s/determinity-%s" % (SBIN, t), 0o755)

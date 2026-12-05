@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""determinity-firewall: default-deny egress for the Trinity agent bridge (firewall v2). Standard library only.
+
+  determinity-firewall [--config FILE] [--backend auto|nft|iptables] [--dry-run] [--json]
+                       apply | remove | status | panic | unpanic
+
+Default-deny: traffic from the agent bridge may reach only
+  - DNS (udp/tcp 53) on the listed resolvers,
+  - the host on HOST_PORTS (the gateway, the egress proxy, optionally the GitHub broker),
+  - ALLOW_TCP host:port pairs (an internal API, a Kubernetes API, ...),
+  - other containers on the same bridge;
+everything else is dropped, and every IPv6 packet from (or routed to) the bridge interface is dropped.
+Platform containers that sit on the agent bridge (Trinity's backend, MCP server, ...) are exempt by source
+address ("exempt_sources"; "auto" exempts every container on the network whose name does not start with "agent-").
+
+Backends: nft (one table, inet determinity_egress, replaced atomically on every apply) or iptables (chains
+DETERMINITY-EGRESS in DOCKER-USER, DETERMINITY-INPUT in INPUT, DETERMINITY-V6 in ip6tables INPUT/FORWARD).
+apply and remove are idempotent. --dry-run prints the exact ruleset or commands (a runnable script) and changes
+nothing. panic adds a separate drop-everything layer (table inet determinity_panic / chain DETERMINITY-PANIC)
+in front of the normal rules; unpanic removes only that layer. status exits 0 when the rules are loaded.
+
+Config (JSON, default /etc/determinity/firewall/egress.json; see egress.example.json): agent_net, host_gw,
+agent_if ("auto": from docker network inspect), docker_network, host_ports, dns (["auto"]: from resolv.conf),
+allow_tcp, exempt_sources, backend. ALLOW_TCP in the environment ("h:p h:p") is added to allow_tcp.
+Exit 0 ok, 1 failure (or status: not loaded), 2 usage/config error.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+DEFAULT_CONFIG = "/etc/determinity/firewall/egress.json"
+NFT_TABLE = "determinity_egress"
+NFT_PANIC = "determinity_panic"
+CH_EGRESS, CH_INPUT, CH_V6, CH_PANIC, CH_PANIC_IN = (
+    "DETERMINITY-EGRESS", "DETERMINITY-INPUT", "DETERMINITY-V6", "DETERMINITY-PANIC", "DETERMINITY-PANIC-IN")
+DEFAULTS = {"agent_net": "172.28.0.0/16", "host_gw": "172.28.0.1", "agent_if": "auto",
+            "docker_network": "trinity-agent-network", "host_ports": [8780, 3128], "dns": ["auto"], "allow_tcp": [],
+            "exempt_sources": ["auto"], "backend": "auto"}
+KEYS = set(DEFAULTS)
+IFNAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
+PLACEHOLDER_IF = "AGENT-BRIDGE-IF"
+
+
+class ConfigError(Exception):
+    pass
+
+
+# ---- config ---------------------------------------------------------------------------------------------
+def parse_hostport(s):
+    m = re.fullmatch(r"([0-9.]+):([0-9]{1,5})", s.strip()) if isinstance(s, str) else None
+    if not m:
+        raise ConfigError("allow_tcp entry %r must be IPv4:port" % (s,))
+    ip = ipaddress.IPv4Address(m.group(1))
+    port = int(m.group(2))
+    if not 1 <= port <= 65535:
+        raise ConfigError("allow_tcp entry %r: port out of range" % s)
+    return str(ip), port
+
+
+def resolv_nameservers(path=None):
+    """IPv4 resolvers from systemd-resolved's upstream file, else /etc/resolv.conf; loopback skipped."""
+    paths = [path] if path else ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"]
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8") as fh:
+                out = []
+                for line in fh:
+                    f = line.split()
+                    if len(f) >= 2 and f[0] == "nameserver":
+                        try:
+                            ip = ipaddress.ip_address(f[1])
+                        except ValueError:
+                            continue
+                        if ip.version == 4 and not ip.is_loopback:
+                            out.append(str(ip))
+                return out
+        except OSError:
+            continue
+    return []
+
+
+def docker_network(name, runner=None):
+    """Facts about the agent network from `docker network inspect`: if, subnet, gateway, exempt container IPs."""
+    run = runner or (lambda argv: subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    r = run(["docker", "network", "inspect", name, "--format", "{{json .}}"])
+    if r.returncode != 0:
+        raise ConfigError("docker network inspect %s failed: %s" % (name, (r.stderr or r.stdout).strip()[:200]))
+    return parse_network(json.loads(r.stdout))
+
+
+def parse_network(net):
+    opts = net.get("Options") or {}
+    ifname = opts.get("com.docker.network.bridge.name") or "br-" + net["Id"][:12]
+    cfgs = (net.get("IPAM") or {}).get("Config") or [{}]
+    exempt = []
+    for c in (net.get("Containers") or {}).values():
+        name = c.get("Name", "")
+        addr = (c.get("IPv4Address") or "").split("/")[0]
+        if addr and not name.startswith("agent-"):
+            exempt.append(addr)
+    return {"agent_if": ifname, "subnet": cfgs[0].get("Subnet"), "gateway": cfgs[0].get("Gateway"), "exempt": sorted(exempt)}
+
+
+def load_config(path, env=None, runner=None, resolv=None, need_live=True):
+    """Merge defaults, the config file (if present) and ALLOW_TCP; resolve "auto" values.
+    need_live=False (dry-run) uses placeholders instead of failing when Docker is not reachable."""
+    env = os.environ if env is None else env
+    c = dict(DEFAULTS)
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            raise ConfigError("config must be a JSON object")
+        unknown = [k for k in raw if k not in KEYS and not k.startswith("_")]
+        if unknown:
+            raise ConfigError("unknown config keys: %s" % ", ".join(unknown))
+        c.update({k: v for k, v in raw.items() if not k.startswith("_")})
+    try:
+        net = ipaddress.IPv4Network(c["agent_net"], strict=True)
+        gw = ipaddress.IPv4Address(c["host_gw"])
+    except (ValueError, TypeError) as exc:
+        raise ConfigError("agent_net/host_gw: %s" % exc)
+    if gw not in net:
+        raise ConfigError("host_gw %s is not inside agent_net %s" % (gw, net))
+    ports = c["host_ports"]
+    if not isinstance(ports, list) or not ports or not all(isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535 for p in ports):
+        raise ConfigError("host_ports must be a non-empty list of ports")
+    allow = list(c["allow_tcp"] or []) + [x for x in env.get("ALLOW_TCP", "").split() if x]
+    c["allow_tcp"] = sorted(set(parse_hostport(x) for x in allow), key=lambda t: (ipaddress.IPv4Address(t[0]), t[1]))
+    for t in c["allow_tcp"]:
+        if ipaddress.IPv4Address(t[0]) in net:
+            raise ConfigError("allow_tcp %s:%d is inside the agent network (already allowed)" % t)
+    facts = None
+    want_docker = c["agent_if"] == "auto" or "auto" in (c["exempt_sources"] or [])
+    if want_docker:
+        try:
+            facts = docker_network(c["docker_network"], runner)
+        except (ConfigError, OSError, ValueError, KeyError) as exc:
+            if need_live:
+                raise ConfigError("cannot resolve \"auto\" values from Docker (%s); set agent_if and exempt_sources" % exc)
+            facts = {"agent_if": PLACEHOLDER_IF, "subnet": None, "gateway": None, "exempt": []}
+        if facts.get("subnet") and facts["subnet"] != str(net):
+            raise ConfigError("agent_net %s differs from %s's subnet %s" % (net, c["docker_network"], facts["subnet"]))
+    if c["agent_if"] == "auto":
+        c["agent_if"] = facts["agent_if"]
+    if not IFNAME_RE.fullmatch(str(c["agent_if"])):
+        raise ConfigError("agent_if %r is not an interface name" % c["agent_if"])
+    ex = []
+    for e in c["exempt_sources"] or []:
+        if e == "auto":
+            ex += facts["exempt"]
+            continue
+        try:
+            ip = ipaddress.IPv4Address(e)
+        except ValueError:
+            raise ConfigError("exempt_sources entry %r must be an IPv4 address or \"auto\"" % e)
+        if ip not in net:
+            raise ConfigError("exempt source %s is not inside agent_net" % ip)
+        ex.append(str(ip))
+    c["exempt_sources"] = sorted(set(ex) - {str(gw)}, key=ipaddress.IPv4Address)
+    dns = []
+    for d in c["dns"] or []:
+        if d == "auto":
+            dns += resolv_nameservers(resolv)
+        else:
+            dns.append(str(ipaddress.IPv4Address(d)))
+    c["dns"] = sorted(set(dns), key=ipaddress.IPv4Address)
+    if c["backend"] not in ("auto", "nft", "iptables"):
+        raise ConfigError("backend must be auto, nft or iptables")
+    c["agent_net"], c["host_gw"], c["host_ports"] = str(net), str(gw), sorted(set(ports))
+    return c
+
+
+def pick_backend(want, which=shutil.which):
+    if want != "auto":
+        return want
+    if which("nft"):
+        return "nft"
+    if which("iptables"):
+        return "iptables"
+    raise ConfigError("neither nft nor iptables found")
+
+
+# ---- nft ------------------------------------------------------------------------------------------------
+def _set(items):
+    items = [str(i) for i in items]
+    return items[0] if len(items) == 1 else "{ " + ", ".join(items) + " }"
+
+
+def nft_ruleset(c):
+    """The full nft script: creating, deleting and re-creating the table in one transaction makes it idempotent."""
+    net, gw, ifn = c["agent_net"], c["host_gw"], c["agent_if"]
+    dns_host = [d for d in c["dns"] if d == gw]
+    dns_fwd = [d for d in c["dns"] if d != gw]
+    inp = ['iifname "%s" meta nfproto ipv6 counter drop' % ifn,
+           "meta nfproto != ipv4 return",
+           "ip saddr != %s return" % net]
+    fwd = ['iifname "%s" meta nfproto ipv6 counter drop' % ifn,
+           'oifname "%s" meta nfproto ipv6 counter drop' % ifn,
+           "meta nfproto != ipv4 return",
+           "ip saddr != %s return" % net]
+    if c["exempt_sources"]:
+        inp.append("ip saddr %s return" % _set(c["exempt_sources"]))
+        fwd.append("ip saddr %s return" % _set(c["exempt_sources"]))
+    inp += ["ct state established,related accept",
+            "ip daddr %s icmp type echo-request accept" % gw]
+    if dns_host:
+        inp.append("ip daddr %s meta l4proto { tcp, udp } th dport 53 accept" % gw)
+    inp += ["ip daddr %s tcp dport %s accept" % (gw, _set(c["host_ports"])), "counter drop"]
+    fwd += ["ct state established,related accept", "ip daddr %s accept" % net]
+    if dns_fwd:
+        fwd.append("ip daddr %s meta l4proto { tcp, udp } th dport 53 accept" % _set(dns_fwd))
+    for h, p in c["allow_tcp"]:
+        fwd.append("ip daddr %s tcp dport %d accept" % (h, p))
+    fwd.append("counter drop")
+    out = ["# determinity-firewall: default-deny egress for %s on %s (generated; do not edit)" % (net, ifn),
+           "table inet %s {}" % NFT_TABLE, "delete table inet %s" % NFT_TABLE, "table inet %s {" % NFT_TABLE,
+           "  chain input {", "    type filter hook input priority -10; policy accept;"]
+    out += ["    " + r for r in inp] + ["  }", "  chain forward {", "    type filter hook forward priority -10; policy accept;"]
+    out += ["    " + r for r in fwd] + ["  }", "}"]
+    return "\n".join(out) + "\n"
+
+
+def nft_panic_ruleset(c):
+    """Drop everything agents send, both families, ahead of every other chain (priority -20). Packets in the reply
+    direction (answers to connections the host or Docker opened toward a container) still pass."""
+    ifn, net = c["agent_if"], c["agent_net"]
+    rules = ["ct direction reply accept", 'iifname "%s" counter drop' % ifn, "ip saddr %s counter drop" % net]
+    out = ["# determinity-firewall PANIC: all agent-bridge egress dropped (determinity-firewall unpanic removes it)",
+           "table inet %s {}" % NFT_PANIC, "delete table inet %s" % NFT_PANIC, "table inet %s {" % NFT_PANIC]
+    for ch, hook in (("input", "input"), ("forward", "forward")):
+        out += ["  chain %s {" % ch, "    type filter hook %s priority -20; policy accept;" % hook]
+        out += ["    " + r for r in rules] + ["  }"]
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+
+# ---- iptables -------------------------------------------------------------------------------------------
+class Step:
+    """One command. kind: "run" (must succeed), "try" (failure ignored), "ensure" (run argv only if check fails),
+    "purge" (repeat argv while check succeeds), "nft" (feed text to nft -f -), "nft-del" (delete table if present)."""
+
+    def __init__(self, kind, argv, check=None, text=None):
+        self.kind, self.argv, self.check, self.text = kind, argv, check, text
+
+    def shell(self):
+        q = lambda a: " ".join(shlex.quote(x) for x in a)
+        if self.kind == "run":
+            return q(self.argv)
+        if self.kind == "try":
+            return q(self.argv) + " 2>/dev/null || true"
+        if self.kind == "ensure":
+            return q(self.check) + " 2>/dev/null || " + q(self.argv)
+        if self.kind == "purge":
+            return "while " + q(self.check) + " 2>/dev/null; do " + q(self.argv) + "; done"
+        if self.kind == "nft":
+            return "nft -f - <<'NFT'\n" + self.text + "NFT"
+        if self.kind == "nft-del":
+            return q(["nft", "list", "table"] + self.argv) + " >/dev/null 2>&1 && " + q(["nft", "delete", "table"] + self.argv) + " || true"
+        raise ValueError(self.kind)
+
+
+def _chain(tool, name, rules):
+    """Create-or-flush a chain and fill it."""
+    steps = [Step("try", [tool, "-w", "-N", name]), Step("run", [tool, "-w", "-F", name])]
+    steps += [Step("run", [tool, "-w", "-A", name] + r) for r in rules]
+    return steps
+
+
+def _jump(tool, parent, match, chain, pos="1"):
+    return Step("ensure", [tool, "-w", "-I", parent, pos] + match + ["-j", chain],
+                check=[tool, "-w", "-C", parent] + match + ["-j", chain])
+
+
+def _unjump(tool, parent, match, chain):
+    return Step("purge", [tool, "-w", "-D", parent] + match + ["-j", chain],
+                check=[tool, "-w", "-C", parent] + match + ["-j", chain])
+
+
+def iptables_apply(c):
+    net, gw, ifn = c["agent_net"], c["host_gw"], c["agent_if"]
+    est = ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]
+    egress = [["-s", e, "-j", "RETURN"] for e in c["exempt_sources"]] + [est, ["-d", net, "-j", "RETURN"]]
+    for d in c["dns"]:
+        if d != gw:
+            egress += [["-d", d, "-p", "udp", "--dport", "53", "-j", "RETURN"], ["-d", d, "-p", "tcp", "--dport", "53", "-j", "RETURN"]]
+    egress += [["-d", h, "-p", "tcp", "--dport", str(p), "-j", "RETURN"] for h, p in c["allow_tcp"]]
+    egress.append(["-j", "DROP"])
+    inp = [["-s", e, "-j", "RETURN"] for e in c["exempt_sources"]] + [est,
+           ["-d", gw, "-p", "icmp", "--icmp-type", "echo-request", "-j", "RETURN"]]
+    if gw in c["dns"]:
+        inp += [["-d", gw, "-p", "udp", "--dport", "53", "-j", "RETURN"], ["-d", gw, "-p", "tcp", "--dport", "53", "-j", "RETURN"]]
+    inp += [["-d", gw, "-p", "tcp", "-m", "multiport", "--dports", ",".join(str(p) for p in c["host_ports"]), "-j", "RETURN"],
+            ["-j", "DROP"]]
+    steps = [Step("try", ["iptables", "-w", "-N", "DOCKER-USER"])]  # Docker normally creates it
+    steps += _chain("iptables", CH_EGRESS, egress) + _chain("iptables", CH_INPUT, inp)
+    steps += _chain("ip6tables", CH_V6, [["-j", "DROP"]])
+    steps += [_jump("iptables", "DOCKER-USER", ["-s", net], CH_EGRESS), _jump("iptables", "INPUT", ["-s", net], CH_INPUT),
+              _jump("ip6tables", "INPUT", ["-i", ifn], CH_V6), _jump("ip6tables", "FORWARD", ["-i", ifn], CH_V6),
+              _jump("ip6tables", "FORWARD", ["-o", ifn], CH_V6)]
+    return steps
+
+
+def iptables_remove(c):
+    net, ifn = c["agent_net"], c["agent_if"]
+    steps = [_unjump("iptables", "DOCKER-USER", ["-s", net], CH_EGRESS), _unjump("iptables", "INPUT", ["-s", net], CH_INPUT),
+             _unjump("ip6tables", "INPUT", ["-i", ifn], CH_V6), _unjump("ip6tables", "FORWARD", ["-i", ifn], CH_V6),
+             _unjump("ip6tables", "FORWARD", ["-o", ifn], CH_V6)]
+    for tool, ch in (("iptables", CH_EGRESS), ("iptables", CH_INPUT), ("ip6tables", CH_V6)):
+        steps += [Step("try", [tool, "-w", "-F", ch]), Step("try", [tool, "-w", "-X", ch])]
+    return steps
+
+
+def iptables_panic(c):
+    net, ifn = c["agent_net"], c["agent_if"]
+    reply = ["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"]
+    steps = []
+    for tool in ("iptables", "ip6tables"):
+        steps += _chain(tool, CH_PANIC, [reply, ["-j", "DROP"]])
+        steps += [_jump(tool, "FORWARD", ["-i", ifn], CH_PANIC), _jump(tool, "INPUT", ["-i", ifn], CH_PANIC)]
+    steps += [Step("try", ["iptables", "-w", "-N", "DOCKER-USER"]), _jump("iptables", "DOCKER-USER", ["-s", net], CH_PANIC)]
+    return steps
+
+
+def iptables_unpanic(c):
+    net, ifn = c["agent_net"], c["agent_if"]
+    steps = [_unjump("iptables", "DOCKER-USER", ["-s", net], CH_PANIC)]
+    for tool in ("iptables", "ip6tables"):
+        steps += [_unjump(tool, "FORWARD", ["-i", ifn], CH_PANIC), _unjump(tool, "INPUT", ["-i", ifn], CH_PANIC),
+                  Step("try", [tool, "-w", "-F", CH_PANIC]), Step("try", [tool, "-w", "-X", CH_PANIC])]
+    return steps
+
+
+def plan(c, backend, action):
+    if backend == "nft":
+        return {"apply": [Step("nft", None, text=nft_ruleset(c))], "remove": [Step("nft-del", ["inet", NFT_TABLE])],
+                "panic": [Step("nft", None, text=nft_panic_ruleset(c))], "unpanic": [Step("nft-del", ["inet", NFT_PANIC])]}[action]
+    return {"apply": iptables_apply, "remove": iptables_remove, "panic": iptables_panic, "unpanic": iptables_unpanic}[action](c)
+
+
+def status_checks(c, backend):
+    """[(name, argv)] that all succeed when the rules (and, separately, the panic layer) are loaded."""
+    if backend == "nft":
+        return [("egress", ["nft", "list", "table", "inet", NFT_TABLE])], [("panic", ["nft", "list", "table", "inet", NFT_PANIC])]
+    net, ifn = c["agent_net"], c["agent_if"]
+    return ([("egress", ["iptables", "-w", "-C", "DOCKER-USER", "-s", net, "-j", CH_EGRESS]),
+             ("input", ["iptables", "-w", "-C", "INPUT", "-s", net, "-j", CH_INPUT]),
+             ("ipv6", ["ip6tables", "-w", "-C", "FORWARD", "-i", ifn, "-j", CH_V6])],
+            [("panic", ["iptables", "-w", "-C", "DOCKER-USER", "-s", net, "-j", CH_PANIC])])
+
+
+# ---- execution ------------------------------------------------------------------------------------------
+def default_runner(argv, text=None):
+    return subprocess.run(argv, input=text, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+
+
+def execute(steps, runner=default_runner):
+    """Run steps; return a list of error strings (empty on success)."""
+    errs = []
+    for s in steps:
+        if s.kind == "nft":
+            r = runner(["nft", "-f", "-"], s.text)
+            if r.returncode != 0:
+                errs.append("nft -f - failed: %s" % r.stdout.strip()[:300])
+        elif s.kind == "nft-del":
+            if runner(["nft", "list", "table"] + s.argv).returncode == 0:
+                r = runner(["nft", "delete", "table"] + s.argv)
+                if r.returncode != 0:
+                    errs.append("nft delete table %s failed: %s" % (" ".join(s.argv), r.stdout.strip()[:300]))
+        elif s.kind == "try":
+            runner(s.argv)
+        elif s.kind == "ensure":
+            if runner(s.check).returncode != 0:
+                r = runner(s.argv)
+                if r.returncode != 0:
+                    errs.append("%s failed: %s" % (" ".join(s.argv), r.stdout.strip()[:300]))
+        elif s.kind == "purge":
+            for _ in range(64):  # a jump inserted many times is removed every time
+                if runner(s.check).returncode != 0:
+                    break
+                runner(s.argv)
+        else:
+            r = runner(s.argv)
+            if r.returncode != 0:
+                errs.append("%s failed: %s" % (" ".join(s.argv), r.stdout.strip()[:300]))
+    return errs
+
+
+def main(argv=None, runner=default_runner, env=None, which=shutil.which):
+    ap = argparse.ArgumentParser(prog="determinity-firewall", description="Default-deny egress for the Trinity agent bridge.")
+    ap.add_argument("action", choices=["apply", "remove", "status", "panic", "unpanic"])
+    ap.add_argument("--config", default=DEFAULT_CONFIG)
+    ap.add_argument("--backend", choices=["auto", "nft", "iptables"])
+    ap.add_argument("--dry-run", action="store_true", help="print the rules or commands; change nothing")
+    ap.add_argument("--json", action="store_true", help="status: print JSON")
+    a = ap.parse_args(argv)
+    try:
+        c = load_config(a.config, env=env, need_live=not a.dry_run, runner=runner)
+        want = a.backend or c["backend"]
+        if a.dry_run and want == "auto" and not (which("nft") or which("iptables")):
+            backend = "nft"  # show something useful on a machine without either tool
+        else:
+            backend = pick_backend(want, which)
+    except (ConfigError, OSError, ValueError) as exc:
+        print("determinity-firewall: %s" % exc, file=sys.stderr)
+        return 2
+    if a.action == "status":
+        main_checks, panic_checks = status_checks(c, backend)
+        res = {"backend": backend, "loaded": all(runner(x).returncode == 0 for _, x in main_checks),
+               "panic": all(runner(x).returncode == 0 for _, x in panic_checks)}
+        print(json.dumps(res, sort_keys=True) if a.json else "backend %s: rules %s, panic %s" % (
+            backend, "loaded" if res["loaded"] else "NOT loaded", "ON" if res["panic"] else "off"))
+        return 0 if res["loaded"] else 1
+    steps = plan(c, backend, a.action)
+    if a.dry_run:
+        print("# determinity-firewall %s --backend %s (dry run: nothing was changed)" % (a.action, backend))
+        if c["agent_if"] == PLACEHOLDER_IF:
+            print("# warning: Docker not reachable; %s stands for the agent bridge interface" % PLACEHOLDER_IF)
+        for s in steps:
+            print(s.shell())
+        return 0
+    errs = execute(steps, runner)
+    for e in errs:
+        print("determinity-firewall: " + e, file=sys.stderr)
+    if not errs:
+        print("determinity-firewall: %s done (%s, %s on %s)" % (a.action, backend, c["agent_net"], c["agent_if"]))
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
