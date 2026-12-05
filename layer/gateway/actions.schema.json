@@ -1,0 +1,331 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jordanallenlewis/determinity/layer/gateway/actions.schema.json",
+  "title": "determinity gateway action catalogue",
+  "type": "object",
+  "patternProperties": {
+    "^_": true,
+    "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$": {
+      "$ref": "#/$defs/action"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "rate": {
+      "type": "object",
+      "properties": {
+        "per_minute": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "per_hour": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "action": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "_comment": true,
+        "kind": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "type": {
+          "enum": [
+            "http",
+            "exec"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "data_class": {
+          "enum": [
+            "metadata",
+            "internal",
+            "business",
+            "tenant"
+          ]
+        },
+        "describe": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "effect": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "sensitive": {
+          "type": "boolean"
+        },
+        "max_per_hour": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "approvals_required": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "once_per": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+            "get",
+            "post",
+            "put",
+            "patch",
+            "delete"
+          ]
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "type": [
+            "object",
+            "array"
+          ]
+        },
+        "credential": {
+          "type": "object",
+          "required": [
+            "ref"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "ref": {
+              "$ref": "#/$defs/name"
+            },
+            "header": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9-]{1,64}$"
+            },
+            "prefix": {
+              "type": "string",
+              "maxLength": 32
+            }
+          }
+        },
+        "argv": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "max_output": {
+          "type": "integer",
+          "minimum": 1024
+        },
+        "caps": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "max"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "default": {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "when": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "response": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "redact": {
+              "type": "boolean"
+            },
+            "drop_fields": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "keep_fields": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 64
+            },
+            "allow_binary": {
+              "type": "boolean"
+            }
+          }
+        },
+        "precheck": {
+          "type": "object",
+          "required": [
+            "action",
+            "predicates"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/name"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "predicates": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "params": {
+          "type": "object",
+          "patternProperties": {
+            "^[a-z_][a-z0-9_]*$": {
+              "$ref": "#/$defs/param"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "param": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "_comment": true,
+        "type": {
+          "enum": [
+            "string",
+            "list"
+          ]
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "optional": {
+          "type": "boolean"
+        },
+        "secret": {
+          "type": "boolean"
+        },
+        "allow_dash": {
+          "type": "boolean"
+        },
+        "item_pattern": {
+          "type": "string"
+        },
+        "max_items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "refuse_long": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^--"
+          }
+        },
+        "refuse_long_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^--"
+          }
+        },
+        "allow_long": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^--"
+          }
+        },
+        "refuse_short": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]*$"
+        },
+        "value_short": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]*$"
+        },
+        "deny_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "validate": {
+          "type": "object",
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{0,31}$": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  }
+}
