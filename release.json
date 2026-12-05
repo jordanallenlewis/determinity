@@ -1,11 +1,17 @@
 {
   "name": "determinity",
-  "version": "0.2.0",
+  "version": "0.3.0-dev",
   "tested_upstream": {
     "repo": "abilityai/trinity",
     "tag": "v1.0.5",
     "commit": "87e21ffabb1488f17e47aeb423c06c3d3bcee842"
   },
   "supported_upstream_tags": ["v1.0.5"],
-  "on_unknown_version": "refuse unless --force; warn only when the version cannot be read"
+  "on_unknown_version": "refuse unless --force; warn only when the version cannot be read",
+  "agent_image": {
+    "base": "ghcr.io/abilityai/trinity-agent-base",
+    "base_tag": "v1.0.5",
+    "base_digest": null,
+    "note": "layer/agent-image/build.sh prints the built image's digest; record the base digest here once it has been built and tested"
+  }
 }

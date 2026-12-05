@@ -2,7 +2,7 @@
 
 A deterministic control layer for a self-hosted Trinity: an approval gateway for agent actions, a reverse-proxy sign-in gate, an agent firewall, ops timers and a compose override. It installs on an unmodified Trinity and changes none of Trinity's own files or images.
 
-Tested on `abilityai/trinity` v1.0.5 (see `release.json`). Status: v0.1.0 draft.
+Tested on `abilityai/trinity` v1.0.5 (see `release.json`). Status: 0.3.0-dev (enterprise hardening in progress).
 
 ## Install
 
@@ -15,6 +15,27 @@ sudo ./install.sh --trinity-dir /srv/trinity
 Check it later with `determinity-addon-check`. Remove it with `sudo ./install.sh --uninstall`.
 
 Docs: <docs-link>. Issues: <issues-link>. License: Apache-2.0.
+
+## Enterprise hardening
+
+Layers for running agents under a security review. Each installs as files only; you enable it. Start with
+`docs/threat-model.md` (attacker: a prompt-injected agent with code execution in its container) and
+`docs/control-matrix.md` (each control, its evidence command and its test).
+
+| Piece | What it does | Where |
+|---|---|---|
+| Hardened agent image | overlay of Trinity's agent base image without sudo or setuid binaries; a self-test refuses to start an image that has them; tools baked in at build time | `layer/agent-image/` |
+| Egress proxy | HTTP CONNECT/forward proxy with a per-client FQDN allowlist; IP literals and private resolution refused; every request logged | `layer/egress-proxy/` |
+| Firewall v2 | default-deny for the agent bridge: only DNS, the gateway, the proxy and listed `ALLOW_TCP` pairs; IPv6 dropped; nft or iptables | `layer/firewall/` |
+| Audit | one hash-chained, fsynced JSON event log for gateway, proxy and panic; `determinity-audit-verify`; Vector/Alloy shipping examples | `lib/audit.py`, `layer/audit/` |
+| Live check | `determinity-addon-check --live [--json]`: firewall loaded, gateway healthy, timers fresh, no sudo in agents, egress canary blocked; non-zero for alerting | `determinity-addon-check` |
+| Panic | `determinity-panic`: every kill switch, firewall panic layer, Trinity emergency stop; `--undo` | `bin/`, `docs/runbooks/panic.md` |
+| Bypass attempts | five scripted attempts that must be refused, offline in CI and live on a host | `tests/bypass/` |
+
+Order that works: build the image (`layer/agent-image/build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128`),
+start the gateway and the proxy, `determinity-firewall apply --dry-run` then `apply`, set `GATEWAY_AUDIT` and ship
+the audit files, then alert on `determinity-addon-check --live` and keep `tests/bypass/run-bypass.sh` output as
+evidence.
 
 ## upstream-preview (optional)
 
