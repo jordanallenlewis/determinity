@@ -16,10 +16,10 @@ passes config.stuck_execution_threshold. Adds a regression test.
  create mode 100644 tests/unit/test_stuck_execution_threshold.py
 
 diff --git a/src/backend/services/monitoring_service.py b/src/backend/services/monitoring_service.py
-index 138add8c8..ce8617248 100644
+index 0121cad75..3d70ebc3a 100644
 --- a/src/backend/services/monitoring_service.py
 +++ b/src/backend/services/monitoring_service.py
-@@ -427,7 +427,8 @@ async def check_network_health(
+@@ -476,7 +476,8 @@ async def check_network_health(
  
  async def check_business_health(
      agent_name: str,
@@ -29,7 +29,7 @@ index 138add8c8..ce8617248 100644
  ) -> BusinessHealthCheck:
      """
      Perform Business logic health check.
-@@ -436,7 +437,7 @@ async def check_business_health(
+@@ -485,7 +486,7 @@ async def check_business_health(
      - Runtime availability (from /health response)
      - Claude availability
      - Context window usage (from /api/chat/session)
@@ -38,7 +38,7 @@ index 138add8c8..ce8617248 100644
      - Recent error rate
      """
      now = utc_now_iso()
-@@ -492,8 +493,8 @@ async def check_business_health(
+@@ -541,8 +542,8 @@ async def check_business_health(
                  executions = exec_data.get("executions", [])
                  active_execution_count = len(executions)
  
@@ -49,7 +49,7 @@ index 138add8c8..ce8617248 100644
                  for ex in executions:
                      started_at = ex.get("started_at", "")
                      try:
-@@ -675,7 +676,9 @@ async def perform_health_check(
+@@ -770,7 +771,9 @@ async def perform_health_check(
      # Run network and business checks concurrently
      network_check, business_check = await asyncio.gather(
          check_network_health(agent_name, config.http_timeout),

@@ -1,9 +1,8 @@
-# Applied in this order on abilityai/trinity v1.0.5 (87e21ffa). build.sh stops at the first patch that does not apply.
+# Applied in this order on abilityai/trinity v1.1.0-rc1 (bd8b76c1). build.sh stops at the first patch that does not apply.
+# #4519, #4669 and the other merged contributions are in v1.1.0-rc1 itself, so only unmerged drafts remain here.
 # Backend changes first, then the grid: the two groups touch different files.
 0010-s1-stuck-threshold.patch
 0020-codex-runtime-switch.patch
-0100-backport-4669-grid-pan.patch
-0110-backport-4519-reporting-lines.patch
 0200-g1a-drag-release-cancel.patch
 0210-g1b-drag-pan-zoom.patch
 0400-g2o-arrow-direction-opt-in.patch

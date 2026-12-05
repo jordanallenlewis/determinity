@@ -27,10 +27,10 @@ before. A unit test pins the default output of computeEdges.
  create mode 100644 src/frontend/tests/unit/gridArrowToManager.spec.js
 
 diff --git a/docs/memory/feature-flows/dashboard-grid-view.md b/docs/memory/feature-flows/dashboard-grid-view.md
-index d7a29480d..af56bda85 100644
+index 052c9363c..fec9644c2 100644
 --- a/docs/memory/feature-flows/dashboard-grid-view.md
 +++ b/docs/memory/feature-flows/dashboard-grid-view.md
-@@ -713,6 +713,13 @@ abort the whole rename). Hard purge: `agent_cleanup.py:cascade_delete` calls
+@@ -793,6 +793,13 @@ abort the whole rename). Hard purge: `agent_cleanup.py:cascade_delete` calls
  `delete_reports_to_refs` (dangling refs must not re-attach to a reused name).
  Soft delete keeps refs; `computeEdges` skips unplaced endpoints.
  
@@ -45,7 +45,7 @@ index d7a29480d..af56bda85 100644
  bootstrap fallback (first plain tag = dept while zero `dept-*` exist
  fleet-wide) renders READ-ONLY zones; `zoneAt` resolves overlap by smallest
 diff --git a/src/frontend/src/components/FleetGrid.vue b/src/frontend/src/components/FleetGrid.vue
-index 20ff971e1..a33983497 100644
+index 244a45d7a..e04e68749 100644
 --- a/src/frontend/src/components/FleetGrid.vue
 +++ b/src/frontend/src/components/FleetGrid.vue
 @@ -85,7 +85,7 @@
@@ -57,7 +57,7 @@ index 20ff971e1..a33983497 100644
        <div
          v-if="connecting && connectTarget"
          class="gv-connectpill"
-@@ -259,6 +259,15 @@
+@@ -275,6 +275,15 @@
      <div class="gv-orgctl">
        <button type="button" :class="{ on: showZones }" title="Show department zones (dept-* tags; plain tags as fallback)" @click="toggleZones">Zones</button>
        <button type="button" :class="{ on: showLines }" title="Show reporting lines (reports-to-* tags)" @click="toggleLines">Lines</button>
@@ -73,7 +73,7 @@ index 20ff971e1..a33983497 100644
        <button
          type="button"
          class="act"
-@@ -328,7 +337,7 @@
+@@ -350,7 +359,7 @@
        <span><i class="ls"></i>Scheduled</span>
        <span><i class="lm"></i>Manual · MCP</span>
        <span><i class="le"></i>External</span>
@@ -82,7 +82,7 @@ index 20ff971e1..a33983497 100644
          <svg viewBox="0 0 22 8" width="22" height="8" aria-hidden="true"><path d="M0 4 H14" stroke="currentColor" stroke-width="1.5" fill="none"></path><path d="M13 0.8 L21 4 L13 7.2 Z" fill="currentColor"></path></svg>
          Reporting
        </span>
-@@ -597,6 +606,9 @@ const {
+@@ -757,6 +766,9 @@ const {
    showLines,
    toggleZones,
    toggleLines,
@@ -151,10 +151,10 @@ index 49fff99b2..333b44c38 100644
      meta,
      deptByAgent,
 diff --git a/src/frontend/src/stores/fleetGrid.js b/src/frontend/src/stores/fleetGrid.js
-index c63de5640..da2737c2f 100644
+index db2cfc8ff..db2e8aa28 100644
 --- a/src/frontend/src/stores/fleetGrid.js
 +++ b/src/frontend/src/stores/fleetGrid.js
-@@ -204,16 +204,23 @@ export const useFleetGridStore = defineStore('fleetGrid', () => {
+@@ -208,16 +208,23 @@ export const useFleetGridStore = defineStore('fleetGrid', () => {
    }
  
    // --- org overlay toggles (#305) — owned here since ent#413 ---
@@ -180,7 +180,7 @@ index c63de5640..da2737c2f 100644
      _writeScoped(ORG_KEY, orgPrefs.value)
      _editedSinceLoad.add(PREF_KEYS.org)
      prefs.save(PREF_KEYS.org, orgPrefs.value, { origin: 'gesture' })
-@@ -277,12 +284,12 @@ export const useFleetGridStore = defineStore('fleetGrid', () => {
+@@ -282,12 +289,12 @@ export const useFleetGridStore = defineStore('fleetGrid', () => {
  
      const o = recs[PREF_KEYS.org]
      if (o && !_editedSinceLoad.has(PREF_KEYS.org)) {
@@ -196,7 +196,7 @@ index c63de5640..da2737c2f 100644
          prefs.save(PREF_KEYS.org, orgPrefs.value, { origin: 'reconcile' })
          importedLegacy = importedLegacy || found.legacy
 diff --git a/src/frontend/src/utils/gridOrg.js b/src/frontend/src/utils/gridOrg.js
-index 20adf146d..b9c36e1dd 100644
+index 2eea95803..11f08bda3 100644
 --- a/src/frontend/src/utils/gridOrg.js
 +++ b/src/frontend/src/utils/gridOrg.js
 @@ -377,7 +377,12 @@ function ownTail(pts, id, lines) {

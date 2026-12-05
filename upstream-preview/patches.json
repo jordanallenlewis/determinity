@@ -1,8 +1,8 @@
 {
  "upstream_base": {
   "repo": "abilityai/trinity",
-  "tag": "v1.0.5",
-  "commit": "87e21ffabb1488f17e47aeb423c06c3d3bcee842"
+  "tag": "v1.1.0-rc1",
+  "commit": "bd8b76c120976e830a64fddcaf66b3ebae987079"
  },
  "status_values": [
   "draft",
@@ -20,18 +20,6 @@
    "file": "0020-codex-runtime-switch.patch",
    "upstream_status": "draft",
    "title": "Runtime switch for existing agents with shared Codex auth"
-  },
-  {
-   "file": "0100-backport-4669-grid-pan.patch",
-   "upstream_status": "merged",
-   "title": "Grid pan no longer turns into a browser drag (backport)",
-   "upstream_pr": "https://github.com/abilityai/trinity/pull/4669"
-  },
-  {
-   "file": "0110-backport-4519-reporting-lines.patch",
-   "upstream_status": "merged",
-   "title": "Reporting lines leave the manager's bottom and enter the report's top (backport)",
-   "upstream_pr": "https://github.com/abilityai/trinity/pull/4519"
   },
   {
    "file": "0200-g1a-drag-release-cancel.patch",

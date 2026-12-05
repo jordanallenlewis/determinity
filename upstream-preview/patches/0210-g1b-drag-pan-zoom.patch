@@ -301,7 +301,7 @@ index 000000000..efe4fb323
 +  return { writes, tags }
 +}
 diff --git a/src/frontend/src/components/FleetGrid.vue b/src/frontend/src/components/FleetGrid.vue
-index 5a3bf8136..20ff971e1 100644
+index 963dd9327..244a45d7a 100644
 --- a/src/frontend/src/components/FleetGrid.vue
 +++ b/src/frontend/src/components/FleetGrid.vue
 @@ -68,7 +68,7 @@
@@ -313,7 +313,7 @@ index 5a3bf8136..20ff971e1 100644
              @pointerenter="onEdgeEnter(e)"
              @pointerleave="onEdgeLeave(e)"
            ></path>
-@@ -421,10 +421,27 @@ function zoomStep(factor) {
+@@ -453,10 +453,27 @@ function zoomStep(factor) {
    zoomAt(canvasW.value / 2, canvasH.value / 2, vz.value * factor)
  }
  
@@ -342,7 +342,7 @@ index 5a3bf8136..20ff971e1 100644
    zoomAt(e.clientX - rect.left, e.clientY - rect.top, vz.value * factor)
  }
  
-@@ -883,10 +900,11 @@ const cellMarks = computed(() => {
+@@ -1112,10 +1129,11 @@ const cellMarks = computed(() => {
  // --- canvas pan ---
  const isPanning = ref(false)
  let panPointerId = null
@@ -358,7 +358,7 @@ index 5a3bf8136..20ff971e1 100644
  
  function onCanvasPointerDown(e) {
    // The Tiles control is chrome, not canvas. Without this bail the pointerdown
-@@ -904,7 +922,6 @@ function onCanvasPointerDown(e) {
+@@ -1133,7 +1151,6 @@ function onCanvasPointerDown(e) {
      e.target.closest('.gv-zoomctl') ||
      e.target.closest('.gv-legend') ||
      e.target.closest('.gv-orgctl') ||
@@ -366,7 +366,7 @@ index 5a3bf8136..20ff971e1 100644
      e.target.closest('.gv-newdept') ||
      e.target.closest('.gv-assignbanner') ||
      e.target.closest('.gv-emptyzones') ||
-@@ -913,20 +930,43 @@ function onCanvasPointerDown(e) {
+@@ -1142,20 +1159,43 @@ function onCanvasPointerDown(e) {
    if (e.button > 0) return
    // A second touch during a tile drag must not start a pan (multi-touch).
    if (isPanning.value || draggingName.value) return
@@ -414,7 +414,7 @@ index 5a3bf8136..20ff971e1 100644
  }
  
  // Nothing on the canvas is meant to be dragged by the browser: tiles and
-@@ -939,13 +979,31 @@ function onCanvasDragStart(e) {
+@@ -1168,14 +1208,32 @@ function onCanvasDragStart(e) {
    e.preventDefault()
  }
  
@@ -435,6 +435,7 @@ index 5a3bf8136..20ff971e1 100644
 +    beginPan(origin)
 +  }
    if (!isPanning.value || e.pointerId !== panPointerId) return
+   viewTouched = true
 -  vtx.value = panTX + (e.clientX - panSX)
 -  vty.value = panTY + (e.clientY - panSY)
 +  vtx.value += e.clientX - panLastX
@@ -448,7 +449,7 @@ index 5a3bf8136..20ff971e1 100644
    if (e && e.pointerId !== panPointerId) return
    isPanning.value = false
    panPointerId = null
-@@ -1008,6 +1066,8 @@ onMounted(() => {
+@@ -1301,6 +1359,8 @@ onMounted(() => {
    canvasEl.value.addEventListener('wheel', onWheel, { passive: false })
    window.addEventListener('keydown', onOrgKeydown)
    window.addEventListener('blur', onWindowBlur)
@@ -457,7 +458,7 @@ index 5a3bf8136..20ff971e1 100644
    // A debounced layout write must survive the tab going away (ent#413). Its
    // own listener, not the store's visibility poll hook, which `stopPolling`
    // tears down.
-@@ -1034,6 +1094,8 @@ onBeforeUnmount(() => {
+@@ -1331,6 +1391,8 @@ onBeforeUnmount(() => {
    if (rafId) cancelAnimationFrame(rafId)
    window.removeEventListener('keydown', onOrgKeydown)
    window.removeEventListener('blur', onWindowBlur)

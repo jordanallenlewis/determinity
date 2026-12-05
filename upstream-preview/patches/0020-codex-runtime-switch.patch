@@ -54,10 +54,10 @@ Codex cannot enforce.
  create mode 100644 tests/unit/test_runtime_switch.py
 
 diff --git a/docker/base-image/Dockerfile b/docker/base-image/Dockerfile
-index 71c9b8c94..caeec0755 100644
+index 273c5ac1e..fb0c1b722 100644
 --- a/docker/base-image/Dockerfile
 +++ b/docker/base-image/Dockerfile
-@@ -257,6 +257,7 @@ COPY ./hooks/output-scanner.py /opt/trinity/hooks/output-scanner.py
+@@ -396,6 +396,7 @@ COPY ./hooks/output-scanner.py /opt/trinity/hooks/output-scanner.py
  COPY ./hooks/read-only-guard.py /opt/trinity/hooks/read-only-guard.py
  COPY ./hooks/turn-tier-guard.py /opt/trinity/hooks/turn-tier-guard.py
  COPY ./hooks/file_path_policy.py /opt/trinity/hooks/file_path_policy.py
@@ -285,7 +285,7 @@ index 000000000..3a31f37b2
 +    env["SHELL"] = os.path.join(directory, "bash")
 +    return env
 diff --git a/docker/base-image/agent_server/services/codex_runtime.py b/docker/base-image/agent_server/services/codex_runtime.py
-index 75c641c0f..1f311efba 100644
+index a9d5e597a..d3581d848 100644
 --- a/docker/base-image/agent_server/services/codex_runtime.py
 +++ b/docker/base-image/agent_server/services/codex_runtime.py
 @@ -39,6 +39,7 @@ import logging
@@ -296,7 +296,7 @@ index 75c641c0f..1f311efba 100644
  import traceback
  import uuid
  from concurrent.futures import ThreadPoolExecutor
-@@ -66,6 +67,7 @@ from .execution_env import build_execution_env, strip_protected_env_lines
+@@ -67,6 +68,7 @@ from .execution_env import build_execution_env, strip_protected_env_lines
  from .process_registry import get_process_registry
  from .runtime_adapter import AgentRuntime, RuntimeCapabilities
  from . import turn_scope
@@ -304,7 +304,7 @@ index 75c641c0f..1f311efba 100644
  from .subprocess_lifecycle import (
      _capture_pgid,
      _drain_bounded,
-@@ -346,6 +348,14 @@ _ENDPOINT_PINS = (
+@@ -347,6 +349,14 @@ _ENDPOINT_PINS = (
      "-c", 'openai_base_url=""',
      "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
  )
@@ -319,7 +319,7 @@ index 75c641c0f..1f311efba 100644
  _AGENT_HOME = "/home/developer"
  # ent#787: root-owned, written by the backend as root; it decides while it
  # exists. The agent-owned home copy decides only while it is missing (same
-@@ -455,6 +465,28 @@ _AUTH_MATERIALIZE_LOCK = asyncio.Lock()
+@@ -456,6 +466,28 @@ _AUTH_MATERIALIZE_LOCK = asyncio.Lock()
  # ``codex login`` is a local file write; it must never hang a turn.
  _LOGIN_TIMEOUT_SECONDS = 30
  
@@ -348,7 +348,7 @@ index 75c641c0f..1f311efba 100644
  
  # Tri-state, because "no file" and "a file I cannot parse" must NOT collapse:
  # the first is safe to write, the second is a credential of unknown provenance
-@@ -556,8 +588,11 @@ def _needs_api_key_login(codex_home: str, api_key: str) -> bool:
+@@ -557,8 +589,11 @@ def _needs_api_key_login(codex_home: str, api_key: str) -> bool:
  
      False for: a subscription credential, an auth.json we cannot classify, and
      one that already carries this exact key (so the common path is one small
@@ -361,7 +361,7 @@ index 75c641c0f..1f311efba 100644
      state, data = _read_auth_json(codex_home)
      if state == _AUTH_UNREADABLE:
          return False
-@@ -825,11 +860,14 @@ def _finalize_codex_response(
+@@ -826,11 +861,14 @@ def _finalize_codex_response(
  
  # item.type values that represent tool/command activity (vs. agent_message /
  # reasoning / todo_list). Confirmed against codex exec_events.rs ThreadItemDetails.
@@ -376,7 +376,7 @@ index 75c641c0f..1f311efba 100644
  }
  
  _CODEX_TOOL_DISPLAY = {
-@@ -837,6 +875,7 @@ _CODEX_TOOL_DISPLAY = {
+@@ -838,6 +876,7 @@ _CODEX_TOOL_DISPLAY = {
      "file_change": "FileChange",
      "mcp_tool_call": "McpTool",
      "web_search": "WebSearch",
@@ -384,7 +384,7 @@ index 75c641c0f..1f311efba 100644
  }
  
  
-@@ -1143,6 +1182,18 @@ class CodexRuntime(AgentRuntime):
+@@ -1144,6 +1183,18 @@ class CodexRuntime(AgentRuntime):
          # can write, and the built-in `openai` provider cannot be redefined, so
          # these three pins put the endpoint back in the platform's hands.
          cmd += _ENDPOINT_PINS
@@ -403,7 +403,7 @@ index 75c641c0f..1f311efba 100644
          # Exec-level flags belong to `codex exec`, NOT to the `resume`
          # sub-subcommand. In codex 0.139.0, `exec resume [OPTIONS] [SESSION_ID]
          # [PROMPT]` has a NARROWER option set and rejects -C/--sandbox/--json/-o
-@@ -1189,8 +1240,18 @@ class CodexRuntime(AgentRuntime):
+@@ -1190,8 +1241,18 @@ class CodexRuntime(AgentRuntime):
          allowed_tools: Optional[List[str]],
          execution_id: Optional[str],
          concurrent_reader: bool = False,
@@ -420,9 +420,9 @@ index 75c641c0f..1f311efba 100644
 +        # config default. Same fallback as the Claude headless path.
 +        model = model or agent_state.current_model
  
+         refresh_agents_md()  # Abilityai/lilu#627: identity tracks CLAUDE.md per turn
          api_key = _load_openai_api_key()
-         codex_home = _ensure_codex_home()
-@@ -1265,6 +1326,13 @@ class CodexRuntime(AgentRuntime):
+@@ -1267,6 +1328,13 @@ class CodexRuntime(AgentRuntime):
              env["OPENAI_API_KEY"] = api_key
              if _api_key_source_name() == "CODEX_API_KEY":
                  env["CODEX_API_KEY"] = api_key
@@ -436,7 +436,7 @@ index 75c641c0f..1f311efba 100644
  
          metadata = ExecutionMetadata()
          metadata.context_window = self.get_context_window(model)
-@@ -1361,19 +1429,30 @@ class CodexRuntime(AgentRuntime):
+@@ -1363,19 +1431,30 @@ class CodexRuntime(AgentRuntime):
  
          import threading
  
@@ -471,7 +471,7 @@ index 75c641c0f..1f311efba 100644
                              raw_messages.append(event)
                              try:
                                  registry.publish_log_entry(execution_id, event)
-@@ -1383,6 +1462,19 @@ class CodexRuntime(AgentRuntime):
+@@ -1385,6 +1464,19 @@ class CodexRuntime(AgentRuntime):
                                      pub_err,
                                  )
                              _process_codex_event(event, state)
@@ -491,7 +491,7 @@ index 75c641c0f..1f311efba 100644
                      except Exception as line_err:  # noqa: BLE001
                          logger.debug(
                              "[Codex] per-line processing error (continuing): %s",
-@@ -1426,7 +1518,8 @@ class CodexRuntime(AgentRuntime):
+@@ -1428,7 +1520,8 @@ class CodexRuntime(AgentRuntime):
                  pgid=process_pgid, execution_tag=execution_id,
              )
              stderr = "".join(stderr_lines)
@@ -501,7 +501,7 @@ index 75c641c0f..1f311efba 100644
  
          # The lock-serialized chat path uses the bounded single-worker executor;
          # the concurrent /api/task path uses the loop's default executor so
-@@ -1494,6 +1587,12 @@ class CodexRuntime(AgentRuntime):
+@@ -1496,6 +1589,12 @@ class CodexRuntime(AgentRuntime):
                      detail=f"Codex execution timed out after {timeout_seconds} seconds",
                  )
  
@@ -514,7 +514,7 @@ index 75c641c0f..1f311efba 100644
              if return_code != 0:
                  status_code, detail = _classify_codex_failure(
                      return_code, stderr_output, metadata
-@@ -1507,7 +1606,9 @@ class CodexRuntime(AgentRuntime):
+@@ -1509,7 +1608,9 @@ class CodexRuntime(AgentRuntime):
              # -o file is authoritative; JSONL parts are the fallback.
              result_text = _read_and_consume_result_file(result_file, codex_home)
              response_text = _finalize_codex_response(result_text, response_parts)
@@ -525,7 +525,7 @@ index 75c641c0f..1f311efba 100644
  
              tool_use_count = len([e for e in execution_log if e.type == "tool_use"])
              metadata.tool_count = tool_use_count
-@@ -1643,6 +1744,7 @@ class CodexRuntime(AgentRuntime):
+@@ -1642,6 +1743,7 @@ class CodexRuntime(AgentRuntime):
                  allowed_tools=allowed_tools,
                  execution_id=execution_id,
                  concurrent_reader=True,  # /api/task runs concurrently → default reader
@@ -773,10 +773,10 @@ index 000000000..5d4cf1d67
 +if __name__ == "__main__":
 +    sys.exit(main(sys.argv[1:]))
 diff --git a/docker/base-image/startup.sh b/docker/base-image/startup.sh
-index 9d182bc35..b21cf96fc 100644
+index ef0ffa496..62c73a119 100644
 --- a/docker/base-image/startup.sh
 +++ b/docker/base-image/startup.sh
-@@ -669,6 +669,28 @@ if [ "${AGENT_RUNTIME}" = "codex" ]; then
+@@ -733,6 +733,28 @@ if [ "${AGENT_RUNTIME}" = "codex" ]; then
      CODEX_HOME_DIR="${CODEX_HOME:-${AGENT_TMPDIR}/codex}"
      mkdir -p "${CODEX_HOME_DIR}" 2>/dev/null && chmod 700 "${CODEX_HOME_DIR}" 2>/dev/null || \
          echo "  Warning: could not create CODEX_HOME ${CODEX_HOME_DIR}"
@@ -804,12 +804,12 @@ index 9d182bc35..b21cf96fc 100644
 +    fi
  fi
  
- # Ensure core agent-server dependencies are installed correctly
+ # === OpenCode runtime setup (Abilityai/lilu#257) ===
 diff --git a/docs/memory/architecture/api-endpoints.md b/docs/memory/architecture/api-endpoints.md
-index e1a81e122..5cc670296 100644
+index 4d67b3847..c473d094d 100644
 --- a/docs/memory/architecture/api-endpoints.md
 +++ b/docs/memory/architecture/api-endpoints.md
-@@ -63,6 +63,7 @@
+@@ -66,6 +66,7 @@
  | GET/PUT | `/api/agents/{name}/read-only` | Read-only mode status / toggle (blocks source file writes) |
  | GET/PUT | `/api/agents/{name}/timeout` | Execution timeout (60–7200s, default 3600s, #665). PUT 400 `agent_timeout_below_active_schedules` if the new cap drops below any non-deleted schedule's `timeout_seconds` (#929) |
  | GET/PUT | `/api/agents/{name}/public-channel-model` | Per-agent model override for **public-facing** channels — public link, Slack/Telegram/WhatsApp, x402 (#894). GET returns raw override + resolved model + selectable list; PUT owner-only, whitelist-validated (422), NULL clears → platform default. The whitelist `settings_service.PUBLIC_CHANNEL_MODELS` now **derives from the single-source `services/model_catalog.py`** (#2086 — re-export, so `claude-opus-5` is selectable end-to-end and the list can't drift from the frontend picker). Resolved at `public.py`/`message_router.py`/`paid.py` (override → platform default → fallback); the owner's own chats/schedules are unaffected |
@@ -829,10 +829,10 @@ index 39bde3924..7c934704d 100644
 +vision/images. The post-creation runtime switch (`PUT /api/agents/{name}/runtime`)
 +is specified in requirements/runtimes.md §40.2.
 diff --git a/docs/memory/requirements/runtimes.md b/docs/memory/requirements/runtimes.md
-index b7f3633b6..a5627c674 100644
+index 08bea7cb9..5d0718ce0 100644
 --- a/docs/memory/requirements/runtimes.md
 +++ b/docs/memory/requirements/runtimes.md
-@@ -319,10 +319,84 @@ AUTH-only counting and the SUB-003 auth switch stay inert for Codex.
+@@ -328,10 +328,84 @@ AUTH-only counting and the SUB-003 auth switch stay inert for Codex.
  
  **Out of scope (fast-follow):** shared subprocess-helper DRY extraction; Session-tab
  cached-UUID resume for Codex; backend reading `ExecutionMetadata.error_code`
@@ -920,10 +920,10 @@ index b7f3633b6..a5627c674 100644
  
  ## 41. Model-Conditional Prompt Tiers (ent#243)
 diff --git a/src/backend/models.py b/src/backend/models.py
-index fbf940203..f1ac46e29 100644
+index 3ff982298..35c4c948d 100644
 --- a/src/backend/models.py
 +++ b/src/backend/models.py
-@@ -2795,6 +2795,19 @@ class PublicChannelModelUpdate(BaseModel):
+@@ -2817,6 +2817,19 @@ class PublicChannelModelUpdate(BaseModel):
      model: Optional[str] = None
  
  
@@ -944,11 +944,11 @@ index fbf940203..f1ac46e29 100644
      """Body for POST /api/agents/{name}/executions/{id}/result (#1083).
  
 diff --git a/src/backend/routers/agent_config.py b/src/backend/routers/agent_config.py
-index dd859bc9c..57a4b6b26 100644
+index 2539540ce..b141bf891 100644
 --- a/src/backend/routers/agent_config.py
 +++ b/src/backend/routers/agent_config.py
 @@ -1,12 +1,15 @@
- # mcp: permissions.ts (get_agent_capability_grants → GET /capability-grants, read-only, ent#991); everything else — the owner configuration surface (autonomy / timeout / resources / capabilities / tool access — trinity-enterprise#341: no tool reads or writes a profile, agent self-selection is a later grant) and the capability-grant PUT — is a grant, not a use; deliberately unexposed (Invariant #8)
+ # mcp: permissions.ts (get_agent_capability_grants → GET /capability-grants, read-only, ent#991); schedules.ts (get_agent_autonomy / set_agent_autonomy → GET / PUT /autonomy, #4902 — the PUT stays require_person + owner-or-admin, and the tool is listed to a person's user key only); everything else — the owner configuration surface (timeout / resources / capabilities / tool access — trinity-enterprise#341: no tool reads or writes a profile, agent self-selection is a later grant) and the capability-grant PUT — is a grant, not a use; deliberately unexposed (Invariant #8)
 -"""Per-agent configuration endpoints: api-key, autonomy, read-only, tool access, resources, capabilities, capacity, timeout."""
 +"""Per-agent configuration endpoints: api-key, autonomy, read-only, tool access, resources, capabilities, capacity, timeout, runtime."""
  import logging
@@ -1205,7 +1205,7 @@ index dd859bc9c..57a4b6b26 100644
 +        "shared_codex_auth": bool(binds),
 +    }
 diff --git a/src/backend/services/agent_route_tiers.json b/src/backend/services/agent_route_tiers.json
-index 77426a669..536270da8 100644
+index b8e44b031..edd42f525 100644
 --- a/src/backend/services/agent_route_tiers.json
 +++ b/src/backend/services/agent_route_tiers.json
 @@ -199,6 +199,12 @@
@@ -1222,10 +1222,10 @@ index 77426a669..536270da8 100644
    "method": "PUT",
    "path": "/api/agents/{agent_name}/timeout",
 diff --git a/src/backend/services/agent_service/helpers.py b/src/backend/services/agent_service/helpers.py
-index 751405973..165bc8a17 100644
+index e8efdc31f..ebfa129b3 100644
 --- a/src/backend/services/agent_service/helpers.py
 +++ b/src/backend/services/agent_service/helpers.py
-@@ -664,6 +664,18 @@ def check_api_key_env_matches(container, agent_name: str) -> bool:
+@@ -711,6 +711,18 @@ def check_api_key_env_matches(container, agent_name: str) -> bool:
      has_api_key = "ANTHROPIC_API_KEY" in env_dict and env_dict["ANTHROPIC_API_KEY"]
      has_oauth_token = "CLAUDE_CODE_OAUTH_TOKEN" in env_dict and env_dict["CLAUDE_CODE_OAUTH_TOKEN"]
  
@@ -1245,10 +1245,10 @@ index 751405973..165bc8a17 100644
      subscription_id = db.get_agent_subscription_id(agent_name)
      if subscription_id is not None:
 diff --git a/src/backend/services/agent_service/lifecycle.py b/src/backend/services/agent_service/lifecycle.py
-index 0ed053ab4..44e65bbf4 100644
+index ea15579a3..1a1a21ea2 100644
 --- a/src/backend/services/agent_service/lifecycle.py
 +++ b/src/backend/services/agent_service/lifecycle.py
-@@ -1003,6 +1003,9 @@ async def recreate_container_with_updated_config(
+@@ -1068,6 +1068,9 @@ async def recreate_container_with_updated_config(
      *,
      full_capabilities: Optional[bool] = None,
      env_overrides: Optional[dict] = None,
@@ -1258,7 +1258,7 @@ index 0ed053ab4..44e65bbf4 100644
      require_running: bool = True,
      preserve_run_state: bool = False,
  ):
-@@ -1065,6 +1068,18 @@ async def recreate_container_with_updated_config(
+@@ -1130,6 +1133,18 @@ async def recreate_container_with_updated_config(
              did, the checker would keep demanding a recreate the writer never
              satisfies (infinite recreate loop — the hazard this module already
              documents for the guardrails/PAT matchers).
@@ -1277,7 +1277,7 @@ index 0ed053ab4..44e65bbf4 100644
      """
      # #2092: the precondition, enforced rather than assumed. Read BEFORE any
      # work, so a refusal costs nothing and cannot half-recreate.
-@@ -1092,6 +1107,9 @@ async def recreate_container_with_updated_config(
+@@ -1157,6 +1172,9 @@ async def recreate_container_with_updated_config(
      validate_base_image(image)
      env_vars = {e.split("=", 1)[0]: e.split("=", 1)[1] for e in old_config.get("Env", []) if "=" in e}
      labels = old_config.get("Labels", {})
@@ -1287,7 +1287,7 @@ index 0ed053ab4..44e65bbf4 100644
  
      # #1098: redirect scratch (pip/npm/build) off the 100 MB noexec /tmp tmpfs
      # onto the disk-backed home volume. setdefault so a template/user-set TMPDIR
-@@ -1348,6 +1366,14 @@ async def recreate_container_with_updated_config(
+@@ -1420,6 +1438,14 @@ async def recreate_container_with_updated_config(
      # coerced to str because they go straight into the Docker `environment` dict.
      if env_overrides:
          env_vars.update({str(k): str(v) for k, v in env_overrides.items() if k})
@@ -1302,7 +1302,7 @@ index 0ed053ab4..44e65bbf4 100644
  
      try:
          new_container = await _provision_folders_and_run_agent_container(
-@@ -1674,6 +1700,62 @@ async def _read_template_yaml_from_volume(agent_name: str) -> dict:
+@@ -1755,6 +1781,62 @@ async def _read_template_yaml_from_volume(agent_name: str) -> dict:
          return {}
  
  
@@ -1362,9 +1362,9 @@ index 0ed053ab4..44e65bbf4 100644
 +        return False
 +
 +
+ @agent_run_state.marks_starting  # #4891: never read as stopped mid-start
  async def recreate_missing_container(agent_name: str):
      """Rebuild a container for an existing agent that has **no** container —
-     the soft-delete recovery gap (#1559).
 diff --git a/src/backend/services/subscription_auto_switch.py b/src/backend/services/subscription_auto_switch.py
 index 2f4fdde65..8d4c93b00 100644
 --- a/src/backend/services/subscription_auto_switch.py

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Trinity v1.0.5 plus the patches in ./series as local images.
+# Build Trinity (UPSTREAM_TAG below) plus the patches in ./series as local images.
 #
 #   ./build.sh --check                 fetch, verify, apply, write the manifest (no Docker)
 #   ./build.sh --check --tests         ... and run upstream's unit suites against its baselines
@@ -17,8 +17,8 @@
 # The agent base image is not built: agents keep upstream's image.
 set -euo pipefail
 
-UPSTREAM_TAG="v1.0.5"
-UPSTREAM_COMMIT="87e21ffabb1488f17e47aeb423c06c3d3bcee842"
+UPSTREAM_TAG="v1.1.0-rc1"
+UPSTREAM_COMMIT="bd8b76c120976e830a64fddcaf66b3ebae987079"
 SERVICES=(backend frontend scheduler mcp-server)
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,6 +63,9 @@ done
 src="$workdir/src"
 out="$workdir/out"
 mkdir -p "$workdir" "$out"
+# Tests write a lot of temp data; keep it next to the work tree (on disk), never in a RAM-backed /tmp.
+export TMPDIR="$workdir/tmp"; rm -rf "$TMPDIR"; mkdir -p "$TMPDIR"
+trap 'rm -rf "$TMPDIR"' EXIT
 
 # 1. Fetch upstream by commit and verify it.
 echo "== fetch $UPSTREAM_TAG ($UPSTREAM_COMMIT) from $upstream_url"
