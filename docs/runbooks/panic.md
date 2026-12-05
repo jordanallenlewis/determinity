@@ -16,13 +16,13 @@ It does three things, in this order, and keeps going if one fails:
 
 | Step | Effect | Undone by `--undo` |
 |---|---|---|
-| `disable` | creates `/etc/determinity/<piece>.disable` for gateway, ghbroker, review-signer, merge-gate, caretaker, ops-desk, capguard, egress-proxy: gateway writes refused, the proxy refuses everything, timers become no-ops | yes (only files it created) |
+| `disable` | creates `/etc/determinity/<piece>.disable` for gateway, ghbroker, review-signer, merge-gate, caretaker, ops-desk, capguard, egress-proxy, model-gateway: gateway writes refused, the proxy refuses everything, every model request is refused, timers become no-ops | yes (only files it created) |
 | `firewall` | `determinity-firewall panic`: every packet the agent bridge sends is dropped, IPv4 and IPv6, ahead of all other rules | yes |
 | `trinity` | `POST /api/ops/emergency-stop`: every enabled schedule paused, every running non-system agent stopped | **no**: restart deliberately |
 
 Each line ends `ok` or `FAIL`; the exit code is 1 if any step failed. Fix and re-run, or do that step by hand:
 
-- disable: `sudo touch /etc/determinity/{gateway,ghbroker,review-signer,merge-gate,caretaker,ops-desk,capguard,egress-proxy}.disable`
+- disable: `sudo touch /etc/determinity/{gateway,ghbroker,review-signer,merge-gate,caretaker,ops-desk,capguard,egress-proxy,model-gateway}.disable`
 - firewall: `sudo determinity-firewall panic`; last resort `sudo docker network disconnect` per agent container
 - trinity: Trinity UI, Operations, Emergency stop; or
   `curl -X POST -H "Authorization: Bearer $(sudo cat /etc/determinity/panic/trinity-token)" http://127.0.0.1:8000/api/ops/emergency-stop`
@@ -46,6 +46,8 @@ sudo determinity-audit-verify /var/lib/determinity-addon/panic-audit.jsonl
 
 - Gateway decisions: `sudo determinity-audit-verify /var/lib/determinity/gateway/audit.jsonl`, then read it with
   `jq` (`select(.agent=="<name>")`). Compare its last hash with the copy in your SIEM (`--anchor`).
+- Model traffic: `sudo docker run --rm -v determinity-model-gateway-state:/s:ro python:3.12-slim cat /s/audit.jsonl`
+  (or the shipped copy): which agent used which model, when, and how many tokens; no prompt content is recorded.
 - Egress attempts: `/var/lib/determinity/egress-proxy/audit.jsonl` and `journalctl -u determinity-egress-proxy`:
   refused hosts show what the agent tried to reach.
 - Trinity: the agent's executions and the operator queue (who answered which ask).

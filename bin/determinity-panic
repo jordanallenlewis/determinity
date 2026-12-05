@@ -7,7 +7,7 @@
 
 Panic, in this order (each step runs even if an earlier one failed; the exit code reports any failure):
   1. kill switches: touch /etc/determinity/<piece>.disable for every component (gateway, ghbroker,
-     review-signer, merge-gate, caretaker, ops-desk, capguard, egress-proxy). Files that already existed are
+     review-signer, merge-gate, caretaker, ops-desk, capguard, egress-proxy, model-gateway). Files that already existed are
      left as they are and are not removed by --undo.
   2. firewall: `determinity-firewall panic` drops every packet the agent bridge sends (both IP families),
      in front of the normal rules.
@@ -33,7 +33,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PIECES = ("gateway", "ghbroker", "review-signer", "merge-gate", "caretaker", "ops-desk", "capguard", "egress-proxy")
+PIECES = ("gateway", "ghbroker", "review-signer", "merge-gate", "caretaker", "ops-desk", "capguard", "egress-proxy",
+          "model-gateway")
 ETC = "/etc/determinity"
 STATE = "/var/lib/determinity-addon/panic.json"
 AUDIT = "/var/lib/determinity-addon/panic-audit.jsonl"

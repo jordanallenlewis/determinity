@@ -14,7 +14,8 @@ PANIC = os.path.join(h.REPO, "bin", "determinity-panic")
 spec = importlib.util.spec_from_file_location("determinity_audit", os.path.join(h.REPO, "lib", "audit.py"))
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
-PIECES = ("gateway", "ghbroker", "review-signer", "merge-gate", "caretaker", "ops-desk", "capguard", "egress-proxy")
+PIECES = ("gateway", "ghbroker", "review-signer", "merge-gate", "caretaker", "ops-desk", "capguard", "egress-proxy",
+          "model-gateway")
 
 
 class PanicTest(unittest.TestCase):
