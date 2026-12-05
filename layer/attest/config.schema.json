@@ -1,0 +1,479 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jordanallenlewis/determinity/layer/attest/config.schema.json",
+  "title": "determinity-attest config",
+  "description": "bin/determinity-attest validate_config() enforces the same rules plus: egress.blocked_url is https, URLs are http(s), firewall entries are host:port, trinity_audit.token_file is set with trinity_audit.url, sso.expect_status has no 200. Keys starting with _ are comments.",
+  "type": "object",
+  "additionalProperties": false,
+  "patternProperties": {
+    "^_": {}
+  },
+  "properties": {
+    "host_label": {
+      "type": "string",
+      "description": "name shown in reports (default: the hostname)"
+    },
+    "report_dir": {
+      "type": "string",
+      "description": "JSON and Markdown reports (default ~/.local/state/determinity/attest)"
+    },
+    "audit_log": {
+      "type": "string",
+      "description": "hash-chained attest audit log (default <report_dir>/attest-audit.jsonl)"
+    },
+    "keep_reports": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "reports kept in report_dir; 0 keeps all"
+    },
+    "skip": {
+      "type": "object",
+      "description": "probe id -> reason; the probe is reported as skip with that reason",
+      "patternProperties": {
+        "^_": {}
+      },
+      "additionalProperties": false,
+      "properties": {
+        "agent.uid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.sudo": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.setuid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.selftest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.credentials": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.gateway": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.model-routing": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.model-gateway-token": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.model-gateway-model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.egress-direct": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.egress-proxy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.egress-allowed": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.private-blocked": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent.private-allowed": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform.agents": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform.sso-forged-headers": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform.trinity-audit-chain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform.determinity-audit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform.backups": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform.panic": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "versions": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "trinity": {
+          "type": "string",
+          "description": "Trinity version shown in the report"
+        },
+        "trinity_dir": {
+          "type": "string",
+          "description": "read TRINITY_IMAGE_TAG (only) from <dir>/.env when trinity is empty"
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "docker label key=value marking agent containers"
+        },
+        "name_prefix": {
+          "type": "string",
+          "description": "or a container name prefix"
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "container name globs to leave out"
+        },
+        "user": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "description": "docker exec -u"
+        },
+        "python": {
+          "type": "string",
+          "description": "python in the agent image"
+        },
+        "min_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "fewer running agents fails platform.agents"
+        },
+        "exec_timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "seconds added to each probe's own timeout"
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "paths scanned inside each agent"
+        },
+        "allow_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "expected variable / .env names (globs)"
+        },
+        "allow_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "expected file paths (globs)"
+        },
+        "skip_dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "directory names not descended into"
+        },
+        "max_files": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_file_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "gateway base URL as agents see it; empty skips agent.gateway"
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "model_routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "managed settings files that must be root-owned and read-only"
+        },
+        "expect": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "env name -> value the managed files must set"
+        }
+      }
+    },
+    "model_gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "model gateway URL as agents see it; empty skips both model gateway probes"
+        },
+        "use_agent_token": {
+          "type": "boolean",
+          "description": "agent.model-gateway-model uses the agent's own token inside its container"
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "egress": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "blocked_url": {
+          "type": "string",
+          "pattern": "^(https://.*)?$",
+          "description": "an https URL NOT on the allowlist"
+        },
+        "allowed_url": {
+          "type": "string",
+          "description": "an allowlisted URL; empty skips agent.egress-allowed"
+        },
+        "proxy_url": {
+          "type": "string",
+          "description": "proxy for the proxy probes; empty: the agent's own HTTPS_PROXY"
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "firewall": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "blocked": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$"
+          }
+        },
+        "allowed": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$"
+          }
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "sso": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "public listener; empty skips"
+        },
+        "expect_status": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "not": {
+              "const": 200
+            }
+          }
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "insecure": {
+          "type": "boolean"
+        }
+      }
+    },
+    "trinity_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Trinity backend base URL; empty skips"
+        },
+        "token_file": {
+          "type": "string",
+          "description": "file holding an admin API key"
+        },
+        "window": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "newest rows verified"
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "insecure": {
+          "type": "boolean"
+        }
+      }
+    },
+    "determinity_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "container",
+                  "path"
+                ],
+                "properties": {
+                  "container": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "backups": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "dir": {
+          "type": "string",
+          "description": "backup directory; empty skips"
+        },
+        "pattern": {
+          "type": "string",
+          "description": "glob"
+        },
+        "max_age_hours": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "panic": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^_": {}
+      },
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "determinity-panic (default: next to determinity-attest)"
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "also run --dry-run --json --no-trinity --no-firewall"
+        }
+      }
+    }
+  }
+}

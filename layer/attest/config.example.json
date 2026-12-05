@@ -1,0 +1,123 @@
+{
+  "_comment": "determinity-attest config. Every key is optional; absent keys take the defaults shown here (determinity-attest --check-config). Replace the example addresses. A probe for a piece you have not deployed yet goes in skip with the reason, so the report says so instead of failing it.",
+  "host_label": "trinity-vm-1",
+  "report_dir": "~/.local/state/determinity/attest",
+  "audit_log": "",
+  "keep_reports": 200,
+  "skip": {
+    "_example": "probe id -> reason (determinity-attest --list-probes)",
+    "platform.backups": "backups are taken by the hypervisor snapshot schedule; evidence kept there"
+  },
+  "versions": {
+    "trinity": "",
+    "trinity_dir": "~/trinity"
+  },
+  "agents": {
+    "label": "trinity.platform=agent",
+    "name_prefix": "agent-",
+    "exclude": [],
+    "user": "developer",
+    "python": "python3",
+    "min_count": 1,
+    "exec_timeout": 30
+  },
+  "credentials": {
+    "paths": [
+      "/home/developer"
+    ],
+    "allow_names": [
+      "GATEWAY_TOKEN",
+      "TRINITY_MCP_API_KEY",
+      "TRINITY_*_TOKEN"
+    ],
+    "allow_paths": [],
+    "skip_dirs": [
+      "node_modules",
+      ".cache",
+      ".npm",
+      "__pycache__",
+      "site-packages",
+      "dist-packages",
+      ".pnpm-store"
+    ],
+    "max_files": 20000,
+    "max_file_bytes": 1048576,
+    "timeout": 120
+  },
+  "gateway": {
+    "url": "http://172.28.0.1:8780",
+    "timeout": 5
+  },
+  "model_routing": {
+    "files": [
+      "/etc/claude-code/managed-settings.d/60-routing-env.json",
+      "/etc/claude-code/managed-settings.d/61-model-gateway.json"
+    ],
+    "expect": {
+      "ANTHROPIC_BEDROCK_BASE_URL": "http://172.28.255.251:8791",
+      "HTTPS_PROXY": "http://172.28.0.1:3128",
+      "CLAUDE_CODE_USE_BEDROCK": "1"
+    }
+  },
+  "model_gateway": {
+    "url": "http://172.28.255.251:8791",
+    "use_agent_token": false,
+    "timeout": 5
+  },
+  "egress": {
+    "blocked_url": "https://example.net/",
+    "allowed_url": "https://pypi.org/simple/",
+    "proxy_url": "",
+    "timeout": 6
+  },
+  "firewall": {
+    "blocked": [
+      "169.254.169.254:80",
+      "10.0.0.1:22",
+      "192.168.0.1:443"
+    ],
+    "allowed": [
+      "198.51.100.10:6443"
+    ],
+    "timeout": 4
+  },
+  "sso": {
+    "url": "https://trinity.example.com/",
+    "expect_status": [
+      301,
+      302,
+      303,
+      307,
+      308,
+      401,
+      403
+    ],
+    "timeout": 10,
+    "insecure": false
+  },
+  "trinity_audit": {
+    "url": "http://127.0.0.1:8000",
+    "token_file": "~/.config/determinity/trinity-admin-token",
+    "window": 1000,
+    "timeout": 15,
+    "insecure": false
+  },
+  "determinity_audit": {
+    "files": [
+      "/var/lib/determinity/gateway/audit.jsonl",
+      {
+        "container": "determinity-model-gateway",
+        "path": "/var/lib/determinity/model-gateway/audit.jsonl"
+      }
+    ]
+  },
+  "backups": {
+    "dir": "",
+    "pattern": "*.tar.gz",
+    "max_age_hours": 26
+  },
+  "panic": {
+    "path": "~/determinity/bin/determinity-panic",
+    "dry_run": false
+  }
+}

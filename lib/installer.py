@@ -55,6 +55,9 @@ def plan_items(repo, comps, trinity_dir):
     items.append(Item(os.path.join(repo, "lib", "audit.py"), LIBDIR + "/audit.py", 0o644))
     items.append(Item(os.path.join(repo, "bin", "determinity-audit-verify"), SBIN + "/determinity-audit-verify", 0o755))
     items.append(Item(os.path.join(repo, "bin", "determinity-panic"), SBIN + "/determinity-panic", 0o755))
+    # the live controls attestation (cron-friendly; runs as a docker-group user or root)
+    items.append(Item(os.path.join(repo, "bin", "determinity-attest"), SBIN + "/determinity-attest", 0o755))
+    items.append(Item(os.path.join(L, "attest", "config.example.json"), ETC + "/attest/config.json", 0o644, "config"))
     if "gateway" in comps:
         add("gateway/gateway.py", SBIN + "/determinity-gateway", 0o755)
         for mod in ("gw_exec.py", "gw_filters.py", "gw_predicates.py", "gw_schema.py", "gw_sql.py",
