@@ -24,6 +24,7 @@ Layers for running agents under a security review. Each installs as files only; 
 
 | Piece | What it does | Where |
 |---|---|---|
+| Gateway v2 | the only holder of agent credentials: named http and exec (CLI) actions, response redaction, SQL policy, prechecks, approvals answered by a person other than the gateway or the agent (optionally two), data classes, per-agent identity and rate limits; runs as a non-root container; `bin/gw` client | `layer/gateway/` |
 | Hardened agent image | overlay of Trinity's agent base image without sudo or setuid binaries; a self-test refuses to start an image that has them; tools baked in at build time | `layer/agent-image/` |
 | Egress proxy | HTTP CONNECT/forward proxy with a per-client FQDN allowlist; IP literals and private resolution refused; every request logged | `layer/egress-proxy/` |
 | Firewall v2 | default-deny for the agent bridge: only DNS, the gateway, the proxy and listed `ALLOW_TCP` pairs; IPv6 dropped; nft or iptables | `layer/firewall/` |
@@ -33,7 +34,7 @@ Layers for running agents under a security review. Each installs as files only; 
 | Bypass attempts | five scripted attempts that must be refused, offline in CI and live on a host | `tests/bypass/` |
 
 Order that works: build the image (`layer/agent-image/build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128`),
-start the gateway and the proxy, `determinity-firewall apply --dry-run` then `apply`, set `GATEWAY_AUDIT` and ship
+start the gateway (`layer/gateway/docker-compose.gateway.yml`, after `gateway.py --check`) and the proxy, `determinity-firewall apply --dry-run` then `apply`, set `GATEWAY_AUDIT` and ship
 the audit files, then alert on `determinity-addon-check --live` and keep `tests/bypass/run-bypass.sh` output as
 evidence.
 

@@ -22,7 +22,8 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
                                                     ▼
  ┌──────────────────────────── host ────────────────────────────────────────┐
  │  root-only: gateway creds, plans/ledger, audit logs, firewall, configs   │ (B2: container → host)
- │  determinity-gateway :8780 ── injects credential ──▶ upstream APIs        │ (B3: host → upstream)
+ │  determinity-gateway :8780 (container, uid 10001, creds volume 0600)      │
+ │      ── injects credential / runs CLI ──▶ upstream APIs, clusters, DBs    │ (B3: host → upstream)
  │  determinity-egress-proxy :3128 ── allowlisted names ──▶ internet         │ (B4: host → internet)
  │        ▲            ▲                                                     │
  │  ══════╪════════════╪═══ agent bridge 172.28.0.0/16 (default-deny) ══════ │
@@ -37,8 +38,9 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 
 | Flow | Path | What crosses | Control |
 |---|---|---|---|
-| F1 read action | agent → gateway `/act` → upstream | agent token, validated params; response (size-capped) | token → ACL → param regex → credential injected on the host |
-| F2 write action | agent → `/plan` → gateway raises ask → person approves in Trinity → agent → `/act` → upstream | params bound by sha256; ask text written by the gateway | plan/approval binding, single-use ledger, `approved` audit event before the call |
+| F1 read action | agent → gateway `/act` → upstream | agent token (and source address), validated params; response filtered | identity → ACL → data class → param regex / list rules / SQL policy → rate limits → credential injected on the host → response filter (redaction, field drop/keep, size cap) |
+| F2 write action | agent → `/plan` → precheck → gateway raises ask(s) → person approves in Trinity → agent → `/act` → precheck again → upstream | params bound by sha256; ask text written by the gateway | plan/approval binding, answerer is a person who is neither the gateway's account nor the agent (distinct people for two approvals), exact option, unexpired, single-use ledger, `once_per`, `approved` audit event before the call |
+| F7 exec action | agent → gateway `/act` → CLI run by the gateway (argv template, gateway-held kubeconfig) | validated scalars and list items; command output filtered | fixed argv[0] and target flags, no shell, fixed env, flag refusal in every spelling, deny patterns, caps, timeout, output redaction |
 | F3 web/API egress | agent → egress proxy → allowlisted host | host name, port; TLS tunnelled | per-client FQDN allowlist, private-address block, JSON log + audit |
 | F4 direct egress | agent → anything else | anything | firewall v2 drops it (IPv4 and IPv6) |
 | F5 platform | agent → Trinity backend / MCP server (same bridge) | the agent's own Trinity key | Trinity's own auth (agent keys cannot answer admin-gated routes) |
@@ -52,6 +54,15 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 | Read a credential and call the API directly | gateway + firewall v2 | credentials only on the host; direct connections dropped | `run-bypass.sh` attempt 1; agent `env` holds no upstream credentials |
 | Call a write action without approval | gateway | plan raised by the gateway, approved by a person, same params hash, single use | `test_gateway.py`, attempt 5 |
 | Approve its own request | gateway | only asks the gateway raised and recorded count; agent-raised asks match nothing | attempt 5; audit `answerer` field |
+| Get an approval answered with the gateway's own Trinity key or the agent's identity | gateway (answerer check) | the answerer must be recorded and must not be in `GATEWAY_SELF_PRINCIPALS`, the agent's name or its `trinity_principals`; two approvals need two people | attempt 7 (`test_self_approval_by_gateway_account_or_agent`) |
+| Replay a used approval, or post twice for one object version | gateway | fsynced ledger of plan ids, queue item ids and `once_per` keys, checked before every write; ids normalised | attempt 8 (`test_replay_of_a_used_ask`) |
+| Act on an object whose state changed after approval | gateway (precheck) | the precheck read runs again right before the write; a mismatch refuses without spending the approval | `test_gateway_v2.py` (Precheck) |
+| Read business or tenant data | gateway (data class) | every action carries a data class; agents are cleared for metadata and internal only unless granted | attempt 9; `acl.json` clearance |
+| Retarget a CLI or project secrets out of it (`--context`, `-n`, `-o jsonpath={.data}`, `secret/x`) | gateway (exec rules) | forced argv elements; refused flags in every spelling; deny patterns; no shell | attempt 9 (`test_projection_and_redaction`) |
+| Read tables outside the allowlist through a SQL action | gateway (SQL policy) | single SELECT/WITH statement, relation allowlist, no DML/DDL, conservative quoting rules | attempt 9; `test_gw_policy.py` (Sql) |
+| Get a credential back in an answer (an upstream that echoes it, a kubeconfig printed by a CLI) | gateway (response filter) | the gateway masks every credential it holds for the action and credential-shaped values | attempt 6 and 9 |
+| Use a stolen gateway token from another container | gateway (identity) | `GATEWAY_IDENTITY=token+source_ip`: the token only works from the agent's registered address | `test_gateway_v2.py` (identity) |
+| Flood an upstream or the approval queue | gateway | per-action, per-agent and per-agent-action rate limits; plans per hour | `test_gateway_v2.py` (Rates) |
 | Send data to an arbitrary host | egress proxy + firewall v2 | name allowlist per client, IP literals refused, private resolution refused | attempt 2; proxy log of refused hosts |
 | Reach the LAN, VPN peers, cloud metadata | firewall v2 + proxy | default-deny; proxy refuses names resolving to private/link-local | `determinity-firewall status`; proxy `private address` refusals |
 | Use IPv6 around IPv4 rules | firewall v2 | every IPv6 packet in/out of the bridge dropped | nft `iifname ... ipv6 drop` rules |
@@ -64,8 +75,15 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 - **Allowed hosts as channels.** The proxy sees names, not content. Anything allowed (including the model API) can
   carry data out. Keep the list short; prefer hosts that cannot store arbitrary data for later retrieval.
 - **Approver error.** The gateway guarantees the person saw the exact params; it cannot make them read carefully.
-- **The gateway's Trinity key** is a user-scoped admin key that could answer asks; keep it root-only. A non-answering
-  key (or an answerer check) is planned.
+- **The gateway's Trinity key** is a user-scoped admin key. It can still answer asks inside Trinity, but the gateway
+  refuses any approval answered by its own account (`GATEWAY_SELF_PRINCIPALS`) or with no recorded answerer, so such
+  an answer buys nothing. It stays in the credential volume; a key that can raise but not answer asks is an upstream
+  request.
+- **Precheck time of use.** The precheck runs right before the write, but the state can change in between.
+- **Pattern-based redaction and a conservative SQL tokenizer.** Both refuse or mask what they recognise; prefer
+  `keep_fields` projections, narrow actions and least-privileged upstream credentials over relying on them.
+- **Source-address identity** depends on stable bridge addresses; Docker can reassign them when containers are
+  re-created. Pin addresses or use token identity.
 - **Platform reach.** Agents still reach Trinity's backend and MCP server on the bridge with their own keys; Trinity's
   authorization is the control there.
 - **Exemptions by address.** Firewall exemptions for platform containers are read at apply time; re-apply after they
