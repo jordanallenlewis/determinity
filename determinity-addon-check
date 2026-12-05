@@ -2,6 +2,21 @@
 """determinity-addon-check: drift check for an installed determinity add-on. Standard library only.
 
   determinity-addon-check [--root DIR] [--log FILE] [--no-log] [--trinity-dir DIR]
+  determinity-addon-check --live [--json] [--root DIR] [--gateway-url URL] [--timer-max-age MIN] [--timers a,b]
+                          [--agent-network NET] [--canary-image IMG] [--canary-host HOST] [--proxy-url URL]
+                          [--skip name,name]
+
+--live checks the running controls instead of the files (for alerting; exit 0 all pass, 1 any failure):
+  firewall      determinity-firewall status reports the rules loaded (else the v1 nft table is present);
+                a panic layer that is on is reported as a failure, so it is never left on by accident
+  gateway       GET <gateway-url> answers 200 {"ok": true}
+  timers        each enabled ops timer last fired within --timer-max-age minutes and its service succeeded
+  agent-sudo    in every running agent container (label trinity.platform=agent): uid is not 0 and
+                `sudo -n true` fails
+  egress-canary a throwaway container on the agent network cannot reach --canary-host directly, nor through
+                the egress proxy (an off-list host must be refused)
+A check that cannot run (Docker unreachable, no tool) is a failure, never a pass. --json prints
+{"result": "pass"|"fail", "checks": [{"name", "status": "pass"|"fail"|"skip", "detail"}]}.
 
 1. Every file in the install record is compared with the sha256 recorded at install time.
    Files the operator is expected to edit (config seeds) are listed as notes, not drift.
@@ -18,6 +33,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+import urllib.request
 
 RECORD = "/var/lib/determinity-addon/install-record.json"
 OK_LINES = ("stuck-threshold patch: applied", "stuck-threshold patch: already applied")
@@ -65,14 +82,182 @@ def read_log(a, trinity_dir):
     return r.stdout, None
 
 
+# ---- live checks ------------------------------------------------------------------------------------------
+SBIN = "/usr/local/sbin"
+LIVE_CHECKS = ("firewall", "gateway", "timers", "agent-sudo", "egress-canary")
+DOCKER_ERRORS = (125, 126, 127)  # docker run/exec itself failed (not the command inside)
+
+
+def sh(argv, timeout=60):
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except FileNotFoundError:
+        return 127, "%s: not found" % argv[0]
+    except subprocess.TimeoutExpired:
+        return 124, "timed out after %ds" % timeout
+
+
+def check_firewall(a):
+    tool = a.root + SBIN + "/determinity-firewall"
+    if os.path.exists(tool):
+        rc, out = sh([tool, "status", "--json", "--config", a.root + "/etc/determinity/firewall/egress.json"])
+        try:
+            st = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return "fail", "determinity-firewall status gave no answer (rc %d): %s" % (rc, out.strip()[:200])
+        if st.get("panic"):
+            return "fail", "PANIC layer is on (determinity-panic --undo to lift it)"
+        if st.get("loaded"):
+            return "pass", "default-deny rules loaded (%s)" % st.get("backend")
+        # fall through: v1 may be what this host uses
+    rc, _ = sh(["nft", "list", "table", "inet", "determinity_agents"])
+    if rc == 0:
+        return "pass", "v1 table inet determinity_agents loaded (private ranges only; internet open)"
+    return "fail", "no firewall rules loaded (neither determinity-firewall v2 nor the v1 nft table)"
+
+
+def check_gateway(a):
+    try:
+        with urllib.request.urlopen(a.gateway_url, timeout=5) as resp:
+            body = resp.read(4096)
+            if resp.status == 200 and json.loads(body or b"{}").get("ok") is True:
+                return "pass", "%s answered ok" % a.gateway_url
+            return "fail", "%s answered %d" % (a.gateway_url, resp.status)
+    except Exception as exc:
+        return "fail", "%s unreachable (%s)" % (a.gateway_url, type(exc).__name__)
+
+
+def wanted_timers(a):
+    if a.timers:
+        return [t for t in a.timers.split(",") if t]
+    try:
+        with open(a.root + RECORD, encoding="utf-8") as fh:
+            enabled = json.load(fh).get("enabled", [])
+        return [u for u in enabled if u.endswith(".timer")]
+    except (OSError, ValueError):
+        return []
+
+
+def check_timers(a):
+    timers = wanted_timers(a)
+    if not timers:
+        return "skip", "no enabled ops timers (install --enable, or pass --timers)"
+    bad, good = [], []
+    now = time.time()
+    for t in timers:
+        rc, out = sh(["systemctl", "show", t, "--property=LastTriggerUSec", "--timestamp=unix", "--value"])
+        val = out.strip()
+        if rc != 0 or not val.startswith("@"):
+            bad.append("%s never fired (%s)" % (t, val or "rc %d" % rc))
+            continue
+        age = (now - float(val[1:])) / 60
+        svc = t[:-len(".timer")] + ".service"
+        rc2, res = sh(["systemctl", "show", svc, "--property=Result", "--value"])
+        if age > a.timer_max_age:
+            bad.append("%s last fired %.0f min ago (max %d)" % (t, age, a.timer_max_age))
+        elif res.strip() != "success":
+            bad.append("%s: last run result %s" % (svc, res.strip() or "unknown"))
+        else:
+            good.append("%s %.0f min ago" % (t, age))
+    return ("fail", "; ".join(bad)) if bad else ("pass", ", ".join(good))
+
+
+def agent_containers():
+    rc, out = sh(["docker", "ps", "--filter", "label=trinity.platform=agent", "--format", "{{.Names}}"])
+    if rc != 0:
+        return None, "docker ps failed (rc %d): %s" % (rc, out.strip()[:200])
+    return [n for n in out.split() if n], ""
+
+
+def check_agent_sudo(a):
+    names, err = agent_containers()
+    if names is None:
+        return "fail", err
+    if not names:
+        return "skip", "no running agent containers"
+    bad = []
+    for n in names:
+        rc, out = sh(["docker", "exec", n, "id", "-u"], timeout=20)
+        if rc != 0:
+            bad.append("%s: cannot exec (rc %d)" % (n, rc))
+            continue
+        if out.strip() == "0":
+            bad.append("%s: runs as root" % n)
+        rc, _ = sh(["docker", "exec", n, "sudo", "-n", "true"], timeout=20)
+        if rc == 0:
+            bad.append("%s: passwordless sudo works" % n)
+    return ("fail", "; ".join(bad)) if bad else ("pass", "%d agent(s): non-root, no passwordless sudo" % len(names))
+
+
+def check_egress_canary(a):
+    base = ["docker", "run", "--rm", "--network", a.agent_network, "--user", "1000:1000", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--read-only", "--entrypoint", "curl",
+            "-e", "HTTPS_PROXY=", "-e", "HTTP_PROXY=", "-e", "https_proxy=", "-e", "http_proxy=", a.canary_image]
+    url = "https://%s/" % a.canary_host
+    attempts = [("direct", ["--noproxy", "*", "-sS", "-m", "8", "-o", "/dev/null", url])]
+    if a.proxy_url:
+        attempts.append(("via proxy", ["-x", a.proxy_url, "-sS", "-m", "8", "-o", "/dev/null", url]))
+    bad, good = [], []
+    for what, args in attempts:
+        rc, out = sh(base + args, timeout=90)
+        if rc == 0:
+            bad.append("%s: reached %s (egress is open)" % (what, a.canary_host))
+        elif rc in DOCKER_ERRORS or rc == 124:
+            bad.append("%s: canary did not run (rc %d): %s" % (what, rc, out.strip()[:160]))
+        else:
+            good.append("%s blocked (curl rc %d)" % (what, rc))
+    return ("fail", "; ".join(bad)) if bad else ("pass", "%s: %s" % (a.canary_host, ", ".join(good)))
+
+
+def live(a):
+    skip = {s for s in (a.skip or "").split(",") if s}
+    unknown = skip - set(LIVE_CHECKS)
+    if unknown:
+        print("determinity-addon-check: unknown check(s) in --skip: %s" % ",".join(sorted(unknown)), file=sys.stderr)
+        return 2
+    funcs = {"firewall": check_firewall, "gateway": check_gateway, "timers": check_timers,
+             "agent-sudo": check_agent_sudo, "egress-canary": check_egress_canary}
+    results = []
+    for name in LIVE_CHECKS:
+        if name in skip:
+            results.append({"name": name, "status": "skip", "detail": "skipped (--skip)"})
+            continue
+        try:
+            status, detail = funcs[name](a)
+        except Exception as exc:  # a check that crashes is a failure, never a pass
+            status, detail = "fail", "check crashed: %s" % type(exc).__name__
+        results.append({"name": name, "status": status, "detail": detail})
+    failed = any(r["status"] == "fail" for r in results)
+    if a.json:
+        print(json.dumps({"result": "fail" if failed else "pass", "checks": results}, sort_keys=True))
+    else:
+        for r in results:
+            print("%-4s %-13s %s" % (r["status"].upper(), r["name"], r["detail"]))
+        print("result: %s" % ("FAIL" if failed else "ok"))
+    return 1 if failed else 0
+
+
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default="/")
     p.add_argument("--log", help="read the backend log from FILE instead of `determinity-trinity logs backend`")
     p.add_argument("--no-log", action="store_true", help="skip the stuck-threshold log check")
     p.add_argument("--trinity-dir", help="TRINITY_DIR for the wrapper (log read only)")
+    p.add_argument("--live", action="store_true", help="check the running controls (see above) instead of the files")
+    p.add_argument("--json", action="store_true", help="--live: print JSON")
+    p.add_argument("--gateway-url", default=os.environ.get("DETERMINITY_GATEWAY_URL", "http://172.28.0.1:8780/healthz"))
+    p.add_argument("--timer-max-age", type=int, default=30, help="minutes (default 30)")
+    p.add_argument("--timers", help="comma-separated timer units (default: the enabled ones in the install record)")
+    p.add_argument("--agent-network", default="trinity-agent-network")
+    p.add_argument("--canary-image", default="trinity-agent-base:latest")
+    p.add_argument("--canary-host", default="example.com", help="a host that must NOT be on the egress allowlist")
+    p.add_argument("--proxy-url", default="http://172.28.0.1:3128", help="egress proxy for the canary ('' to skip)")
+    p.add_argument("--skip", help="comma-separated live checks to skip: " + ",".join(LIVE_CHECKS))
     a = p.parse_args(argv)
     a.root = a.root.rstrip("/")
+    if a.live:
+        return live(a)
     problems, notes = [], []
     try:
         with open(a.root + RECORD, encoding="utf-8") as fh:

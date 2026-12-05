@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""determinity-panic: stop every agent action and all agent egress at once. --undo lifts what it set.
+
+  determinity-panic [--root DIR] [--dry-run] [--json] [--no-trinity] [--no-firewall]
+                    [--trinity-url URL] [--token-file FILE] [--system-prefix PREFIX]
+  determinity-panic --undo [--root DIR] [--dry-run] [--json]
+
+Panic, in this order (each step runs even if an earlier one failed; the exit code reports any failure):
+  1. kill switches: touch /etc/determinity/<piece>.disable for every component (gateway, ghbroker,
+     review-signer, merge-gate, caretaker, ops-desk, capguard, egress-proxy). Files that already existed are
+     left as they are and are not removed by --undo.
+  2. firewall: `determinity-firewall panic` drops every packet the agent bridge sends (both IP families),
+     in front of the normal rules.
+  3. Trinity: POST <trinity-url>/api/ops/emergency-stop (admin only: it pauses every enabled schedule and stops
+     every running non-system agent). The token is an admin user's API key read from --token-file (default
+     /etc/determinity/panic/trinity-token, else /etc/determinity/gateway/trinity-token). Agent keys are refused
+     by Trinity.
+
+--undo removes the .disable files this tool created and runs `determinity-firewall unpanic`. It does NOT restart
+agents or resume schedules: do that deliberately in Trinity (docs/runbooks/panic.md). State is kept in
+/var/lib/determinity-addon/panic.json; every step is appended to /var/lib/determinity-addon/panic-audit.jsonl
+(hash-chained, lib/audit.py) when the library is available.
+Exit 0 all steps succeeded, 1 any step failed, 2 usage error.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PIECES = ("gateway", "ghbroker", "review-signer", "merge-gate", "caretaker", "ops-desk", "capguard", "egress-proxy")
+ETC = "/etc/determinity"
+STATE = "/var/lib/determinity-addon/panic.json"
+AUDIT = "/var/lib/determinity-addon/panic-audit.jsonl"
+FIREWALL = "/usr/local/sbin/determinity-firewall"
+TOKEN_FILES = ("/etc/determinity/panic/trinity-token", "/etc/determinity/gateway/trinity-token")
+
+
+def load_audit(path):
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (os.environ.get("DETERMINITY_LIB"), os.path.join(here, "..", "lib"), "/usr/local/lib/determinity"):
+        p = os.path.join(d, "audit.py") if d else ""
+        if p and os.path.isfile(p):
+            spec = importlib.util.spec_from_file_location("determinity_audit", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.AuditWriter(path, "panic")
+    return None
+
+
+class Panic:
+    def __init__(self, a):
+        self.a = a
+        self.root = a.root.rstrip("/")
+        self.steps = []
+        self.audit = None
+        if not a.dry_run:
+            try:
+                os.makedirs(os.path.dirname(self.root + AUDIT), exist_ok=True)
+                self.audit = load_audit(self.root + AUDIT)
+            except OSError:
+                self.audit = None
+
+    def step(self, name, ok, detail):
+        self.steps.append({"step": name, "ok": ok, "detail": detail})
+        if not self.a.json:
+            print("%-4s %-10s %s" % ("ok" if ok else "FAIL", name, detail), flush=True)
+        if self.audit is not None:
+            try:
+                self.audit.write(actor="operator", action=("unpanic " if self.a.undo else "panic ") + name,
+                                 decision="allow" if ok else "error")
+            except Exception:
+                pass
+
+    def read_state(self):
+        try:
+            with open(self.root + STATE, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    def write_state(self, st):
+        p = self.root + STATE
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh, indent=1, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+
+    # -- 1. kill switches
+    def disable_files(self, st):
+        created, existing = [], []
+        for piece in PIECES:
+            logical = "%s/%s.disable" % (ETC, piece)
+            real = self.root + logical
+            if os.path.exists(real):
+                existing.append(logical)
+                continue
+            if not self.a.dry_run:
+                os.makedirs(os.path.dirname(real), exist_ok=True)
+                with open(real, "w") as fh:
+                    fh.write("set by determinity-panic at %s\n" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            created.append(logical)
+        st["created"] = sorted(set(st.get("created", [])) | set(created))
+        self.step("disable", True, "%d kill switch file(s) set%s%s" % (
+            len(created), ", %d already present" % len(existing) if existing else "", " (dry run)" if self.a.dry_run else ""))
+
+    def remove_disable_files(self, st):
+        removed = []
+        for logical in st.get("created", []):
+            real = self.root + logical
+            if os.path.exists(real):
+                if not self.a.dry_run:
+                    os.remove(real)
+                removed.append(logical)
+        if not self.a.dry_run:
+            st["created"] = []
+        self.step("disable", True, "%d kill switch file(s) removed (files present before the panic are kept)%s" % (
+            len(removed), " (dry run)" if self.a.dry_run else ""))
+
+    # -- 2. firewall
+    def firewall(self, action):
+        tool = self.root + FIREWALL
+        if not os.path.exists(tool):
+            return self.step("firewall", False, "%s is not installed: agent egress NOT blocked" % FIREWALL)
+        argv = [tool, action, "--config", self.root + ETC + "/firewall/egress.json"]
+        if self.a.dry_run:
+            argv.append("--dry-run")
+        try:
+            r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+            ok, out = r.returncode == 0, r.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            ok, out = False, type(exc).__name__
+        last = out.splitlines()[-1] if out else ""
+        self.step("firewall", ok, ("determinity-firewall %s: %s" % (action, last))[:300])
+
+    # -- 3. Trinity emergency stop
+    def token(self):
+        for p in ([self.a.token_file] if self.a.token_file else [self.root + f for f in TOKEN_FILES]):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    t = fh.read().strip()
+                if t:
+                    return t
+            except OSError:
+                continue
+        return None
+
+    def emergency_stop(self):
+        url = self.a.trinity_url.rstrip("/") + "/api/ops/emergency-stop"
+        if self.a.system_prefix:
+            url += "?" + urllib.parse.urlencode({"system_prefix": self.a.system_prefix})
+        if self.a.dry_run:
+            return self.step("trinity", True, "would POST %s (dry run)" % url)
+        tok = self.token()
+        if not tok:
+            return self.step("trinity", False, "no Trinity admin token (--token-file): agents NOT stopped")
+        req = urllib.request.Request(url, data=b"", method="POST", headers={"Authorization": "Bearer " + tok})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                body = json.loads(resp.read(1024 * 1024) or b"{}")
+            errs = body.get("errors") or []
+            self.step("trinity", not errs, "emergency-stop: %s schedule(s) paused, %s agent(s) stopped%s" % (
+                body.get("schedules_paused", "?"), body.get("agents_stopped", "?"),
+                ", %d error(s): %s" % (len(errs), "; ".join(map(str, errs))[:200]) if errs else ""))
+        except urllib.error.HTTPError as e:
+            self.step("trinity", False, "emergency-stop answered HTTP %d (an admin user key is required)" % e.code)
+        except Exception as exc:
+            self.step("trinity", False, "emergency-stop failed: %s" % type(exc).__name__)
+
+    def run(self):
+        st = self.read_state()
+        if self.a.undo:
+            self.remove_disable_files(st)
+            if st.get("firewall", True):
+                self.firewall("unpanic")
+            st.update(active=False, lifted_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        else:
+            self.disable_files(st)
+            if not self.a.no_firewall:
+                self.firewall("panic")
+            if not self.a.no_trinity:
+                self.emergency_stop()
+            st.update(active=True, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), firewall=not self.a.no_firewall)
+        if not self.a.dry_run:
+            self.write_state(st)
+        ok = all(s["ok"] for s in self.steps)
+        if self.a.json:
+            print(json.dumps({"action": "undo" if self.a.undo else "panic", "ok": ok, "dry_run": self.a.dry_run,
+                              "steps": self.steps}, sort_keys=True))
+        else:
+            if self.a.undo:
+                print("panic lifted. Agents stay stopped and schedules stay paused: restart them in Trinity "
+                      "(docs/runbooks/panic.md).")
+            print("result: %s" % ("ok" if ok else "FAILED (see the lines above)"))
+        return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="determinity-panic", description=__doc__.split("\n")[0])
+    ap.add_argument("--undo", action="store_true", help="lift the kill switches and the firewall panic layer")
+    ap.add_argument("--root", default="/")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-trinity", action="store_true", help="skip Trinity's emergency stop")
+    ap.add_argument("--no-firewall", action="store_true", help="skip the firewall panic layer")
+    ap.add_argument("--trinity-url", default=os.environ.get("TRINITY_URL", "http://127.0.0.1:8000"))
+    ap.add_argument("--token-file")
+    ap.add_argument("--system-prefix", help="only stop agents whose names start with this prefix")
+    a = ap.parse_args(argv)
+    if a.undo and (a.no_trinity or a.system_prefix):
+        print("determinity-panic: --undo does not take Trinity options", file=sys.stderr)
+        return 2
+    if a.root == "/" and not a.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("determinity-panic: run as root (kill switch files and the firewall need it)", file=sys.stderr)
+        return 2
+    return Panic(a).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
