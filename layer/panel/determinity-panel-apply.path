@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply what Determinity's page in Trinity asked for (watch the panel's request directory)
+
+[Path]
+DirectoryNotEmpty=/var/lib/determinity-panel/requests
+MakeDirectory=no
+
+[Install]
+WantedBy=paths.target

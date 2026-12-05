@@ -1,0 +1,10 @@
+[Unit]
+Description=determinity-panel-apply: apply settings and actions requested from Trinity
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/determinity-panel-apply
+# root: it touches /etc/determinity, reloads units and runs determinity-panic
+NoNewPrivileges=yes
+PrivateTmp=yes

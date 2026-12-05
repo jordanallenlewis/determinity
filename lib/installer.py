@@ -23,11 +23,12 @@ LIBDIR = "/usr/local/lib/determinity"
 
 DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "firewall-v2", "egress-proxy", "ops", "stuck-patch", "compose-override",
                       "ui-mark"]
-ALL_COMPONENTS = DEFAULT_COMPONENTS
+ALL_COMPONENTS = DEFAULT_COMPONENTS + ["panel"]  # panel: opt-in, it adds a container to the Trinity stack
 UNITS = {  # units enabled with --enable
     "gateway": ["determinity-gateway.service"],
     "ops": ["determinity-caretaker.timer", "determinity-ops-desk.timer", "determinity-capguard.timer"],
     "egress-proxy": ["determinity-egress-proxy.service"],
+    "panel": ["determinity-panel-apply.path"],
     # firewall-v2's unit is never enabled by the installer: it changes the host's packet filter
 }
 FIREWALL_TABLE = ("inet", "determinity_agents")
@@ -99,6 +100,12 @@ def plan_items(repo, comps, trinity_dir):
         add("ui-mark/determinity-mark.css", trinity_dir + "/ui-mark/determinity-mark.css", 0o644)
         add("ui-mark/determinity-mark.conf", trinity_dir + "/ui-mark/determinity-mark.conf", 0o644)
         add("ui-mark/docker-compose.determinity-ui-mark.yml", trinity_dir + "/docker-compose.determinity-ui-mark.yml", 0o644)
+    if "panel" in comps:  # Determinity's page in Trinity: the applier on the host, the rest for docker compose
+        add("panel/determinity-panel-apply", SBIN + "/determinity-panel-apply", 0o755)
+        add("panel/determinity-panel-apply.path", SYSTEMD + "/determinity-panel-apply.path", 0o644)
+        add("panel/determinity-panel-apply.service", SYSTEMD + "/determinity-panel-apply.service", 0o644)
+        for f in ("determinity_panel.py", "addon-manifest.json", "Dockerfile", "docker-compose.determinity-panel.yml"):
+            add("panel/" + f, LIBDIR + "/panel/" + f, 0o644)
     return items
 
 

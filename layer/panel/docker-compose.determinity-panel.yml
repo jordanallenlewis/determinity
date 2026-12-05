@@ -1,0 +1,64 @@
+# determinity-panel: Determinity's page in Trinity (Trinity's add-on surface). Run from the Trinity directory together
+# with Trinity's own compose files, so the backend service below is Trinity's backend:
+#
+#   docker compose -f docker-compose.yml [-f docker-compose.prod.yml] \
+#     -f /etc/determinity/panel/docker-compose.determinity-panel.yml up -d --build
+#
+# What it changes in Trinity's stack: the backend joins one extra network (determinity-addons) and mounts the add-on
+# directory read-only. Nothing else. The panel is on that network only: agents (trinity-agent-network) cannot reach
+# it, and it cannot reach Redis or Postgres. Trinity's add-on proxy refuses any address that is not private.
+#
+# Volumes (all read-only except /state):
+#   /etc/determinity                     kill switch files, gateway actions.json + acl.json, egress-proxy config.json
+#   /var/lib/determinity                 gateway and egress-proxy audit logs (host-run components)
+#   /var/lib/determinity-addon           panic.json
+#   attestation report directory         attest-*.json
+#   /var/lib/determinity-panel (rw)      desired.json, applied.json, requests/, panel-audit.jsonl
+#   /etc/determinity/panel/token         the bearer token Trinity sends (same value as addons.d/determinity.token)
+#
+# determinity-panel-apply --init creates the token, the state directory and the read grants; see README.md.
+services:
+  backend:
+    networks:
+      determinity-addons: {}
+    volumes:
+      - ${TRINITY_ADDONS_HOST_DIR:-/etc/trinity/addons.d}:/etc/trinity/addons.d:ro
+    environment:
+      TRINITY_ADDONS_DIR: /etc/trinity/addons.d
+
+  determinity-panel:
+    build:
+      context: ${DETERMINITY_REPO:-/opt/determinity-addon}
+      dockerfile: layer/panel/Dockerfile
+    image: determinity-panel:local
+    container_name: determinity-panel
+    restart: unless-stopped
+    user: "10003:10003"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      DP_TOKEN_FILE: /run/secrets/panel-token
+      DP_ATTEST_DIR: /data/attest
+      DP_GATEWAY_AUDIT: ${DP_GATEWAY_AUDIT:-/var-determinity/gateway/audit.jsonl}
+    volumes:
+      - /etc/determinity:/etc/determinity:ro
+      - /var/lib/determinity:/var-determinity:ro
+      - /var/lib/determinity-addon:/addon-state:ro
+      - ${DETERMINITY_ATTEST_DIR:-/var/lib/determinity-attest/.local/state/determinity/attest}:/data/attest:ro
+      - /var/lib/determinity-panel:/state
+      - /etc/determinity/panel/token:/run/secrets/panel-token:ro
+    networks:
+      determinity-addons: {}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  determinity-addons:
+    name: determinity-addons
+    internal: true

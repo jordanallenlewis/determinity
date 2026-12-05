@@ -115,6 +115,16 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.root + "/srv/trinity/docker-compose.determinity.yml"))
         self.assertEqual(h.install(self.root, "--components", "nope").returncode, 2)
 
+    def test_panel_is_opt_in(self):
+        h.install(self.root)
+        self.assertFalse(os.path.exists(self.root + "/usr/local/sbin/determinity-panel-apply"))
+        r = h.install(self.root, "--components", "panel")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        for p in ("/usr/local/sbin/determinity-panel-apply", "/etc/systemd/system/determinity-panel-apply.path",
+                  "/usr/local/lib/determinity/panel/addon-manifest.json",
+                  "/usr/local/lib/determinity/panel/docker-compose.determinity-panel.yml"):
+            self.assertTrue(os.path.isfile(self.root + p), p)
+
     def test_installed_gateway_finds_its_policy_modules(self):
         r = h.install(self.root, "--components", "gateway")
         self.assertEqual(r.returncode, 0, r.stdout)
