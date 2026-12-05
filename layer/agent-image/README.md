@@ -11,6 +11,7 @@
 - keeps user `developer` (uid 1000), which Trinity's agent server runs as;
 - bakes tools in at build time (`EXTRA_APT_PACKAGES`, `EXTRA_PIP_PACKAGES` installed root-owned and system-wide,
   optional `KUBECTL_VERSION` checked against its published sha256);
+- offers build profiles for common tool sets: `--profile browser` (the shared libraries headless Chrome needs, for puppeteer or playwright) and `--profile k8s` (a root-owned, checksum-verified kubectl). Profiles add to the default packages, never replace them, and are recorded in the `io.determinity.profiles` label.
 - writes, at build time, the two root-owned files Trinity's `startup.sh` writes with `sudo` at boot: the
   guardrails runtime config (the image baseline) and Claude Code's routing pins (set to `EGRESS_PROXY`), and
   sets `HTTP(S)_PROXY` / `NO_PROXY` for every other tool;

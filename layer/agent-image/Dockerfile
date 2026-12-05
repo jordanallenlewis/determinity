@@ -21,6 +21,9 @@ ARG BASE_IMAGE
 ARG BASE_TAG
 # Debian packages baked in at build time (space separated). Agents cannot install packages at runtime.
 ARG EXTRA_APT_PACKAGES="dnsutils iputils-ping netcat-openbsd less procps"
+# Packages from build.sh --profile (browser, k8s). Kept apart from EXTRA_APT_PACKAGES so a profile never drops the defaults.
+ARG PROFILE_APT_PACKAGES=""
+ARG PROFILES=""
 # Python packages installed system-wide, root-owned, so the agent cannot replace them (pin: name==version).
 ARG EXTRA_PIP_PACKAGES=""
 # Optional kubectl release to bake in (for example v1.31.4). Empty skips it. Verified against the published sha256.
@@ -40,7 +43,8 @@ LABEL org.opencontainers.image.title="determinity hardened Trinity agent image" 
       org.opencontainers.image.base.name="${BASE_IMAGE}:${BASE_TAG}" \
       org.opencontainers.image.licenses="Apache-2.0" \
       io.determinity.hardened="no-sudo,no-setuid" \
-      io.determinity.base-tag="${BASE_TAG}"
+      io.determinity.base-tag="${BASE_TAG}" \
+      io.determinity.profiles="${PROFILES}"
 
 USER root
 
@@ -48,7 +52,7 @@ USER root
 #    sudo is removed again by the purge below, and the assertions at the end fail the build if any of it is left.
 RUN set -eu; \
     apt-get update; \
-    if [ -n "${EXTRA_APT_PACKAGES}" ]; then apt-get install -y --no-install-recommends ${EXTRA_APT_PACKAGES}; fi; \
+    if [ -n "${EXTRA_APT_PACKAGES}${PROFILE_APT_PACKAGES}" ]; then apt-get install -y --no-install-recommends ${EXTRA_APT_PACKAGES} ${PROFILE_APT_PACKAGES}; fi; \
     if [ -n "${KUBECTL_VERSION}" ]; then \
         arch="$(dpkg --print-architecture)"; \
         curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl"; \
