@@ -14,6 +14,10 @@
 - writes, at build time, the two root-owned files Trinity's `startup.sh` writes with `sudo` at boot: the
   guardrails runtime config (the image baseline) and Claude Code's routing pins (set to `EGRESS_PROXY`), and
   sets `HTTP(S)_PROXY` / `NO_PROXY` for every other tool;
+- with `MODEL_GATEWAY_URL` and `MODEL_GATEWAY_REGION`: pins Claude Code's Bedrock base URL to the model gateway in
+  the same routing drop-in and writes a second root-owned drop-in (`61-model-gateway.json`) that turns Bedrock
+  mode on as policy env (`../model-gateway`), so agents run on Bedrock with no AWS credential and cannot switch
+  back to another endpoint from their own settings;
 - adds `determinity-selftest`, run by the entrypoint before Trinity's `/app/startup.sh`. It exits non-zero if the
   uid is 0 or `sudo -n true` succeeds, and the container stops (exit 78) instead of starting the agent. The build
   runs it in `--strict` mode (also no setuid files) and fails if it fails.
@@ -32,6 +36,8 @@ This overlay does that work at build time instead and takes root away.
 ./build.sh --as-latest                    # also tag it trinity-agent-base:latest (see below)
 ./build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128 \
            --build-arg EXTRA_PIP_PACKAGES="requests==2.32.3" --build-arg KUBECTL_VERSION=v1.31.4
+./build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128 \
+           --build-arg MODEL_GATEWAY_URL=http://172.28.255.251:8791 --build-arg MODEL_GATEWAY_REGION=us-east-1
 ./build.sh --push registry.example.com/agents/trinity-agent-base --record build-record.json
 ./build.sh --dry-run                      # print the docker commands only
 ```

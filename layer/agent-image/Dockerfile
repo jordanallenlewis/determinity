@@ -27,8 +27,14 @@ ARG EXTRA_PIP_PACKAGES=""
 ARG KUBECTL_VERSION=""
 # Egress proxy for agent traffic (layer/egress-proxy), for example http://172.28.0.1:3128. Empty: no proxy.
 ARG EGRESS_PROXY=""
-# Destinations that bypass the proxy: Trinity's own services on the agent bridge and the host gateway.
-ARG EGRESS_NO_PROXY="localhost,127.0.0.1,backend,mcp-server,otel-collector,172.28.0.1"
+# Destinations that bypass the proxy: Trinity's own services on the agent bridge, the host gateway, and the
+# determinity gateway and model gateway containers at their compose addresses (the proxy refuses private addresses).
+ARG EGRESS_NO_PROXY="localhost,127.0.0.1,backend,mcp-server,otel-collector,172.28.0.1,172.28.255.250,172.28.255.251"
+# Model gateway (layer/model-gateway), for example http://172.28.255.251:8791, and the AWS region it signs for.
+# Set both to run Claude Code on Amazon Bedrock with no AWS credential in the container: the base URL is pinned in
+# Claude Code's routing drop-in and a second root-owned drop-in turns Bedrock mode on. Empty: Anthropic API as before.
+ARG MODEL_GATEWAY_URL=""
+ARG MODEL_GATEWAY_REGION=""
 
 LABEL org.opencontainers.image.title="determinity hardened Trinity agent image" \
       org.opencontainers.image.base.name="${BASE_IMAGE}:${BASE_TAG}" \
@@ -65,15 +71,21 @@ RUN set -eu; \
 #    the image's copies stay, so write them here with the values this image should run with:
 #    - guardrails runtime config: the image baseline (per-agent AGENT_GUARDRAILS overrides no longer apply);
 #    - Claude Code routing pins: the proxy below, so Claude Code uses the egress proxy and nothing an agent
-#      writes in its own settings files can point it elsewhere.
+#      writes in its own settings files can point it elsewhere; with MODEL_GATEWAY_URL also the Bedrock base URL;
+#    - with MODEL_GATEWAY_URL: Bedrock mode as policy env, which beats user, project and process env.
 RUN set -eu; \
     if [ -f /opt/trinity/hooks/write-runtime-config.py ]; then \
         env -i /usr/local/bin/python3 -I -S /opt/trinity/hooks/write-runtime-config.py; \
     fi; \
     if [ -f /opt/trinity/hooks/write-routing-env.py ]; then \
         env -i HTTPS_PROXY="${EGRESS_PROXY}" HTTP_PROXY="${EGRESS_PROXY}" https_proxy="${EGRESS_PROXY}" http_proxy="${EGRESS_PROXY}" \
-            NO_PROXY="${EGRESS_NO_PROXY}" no_proxy="${EGRESS_NO_PROXY}" \
+            NO_PROXY="${EGRESS_NO_PROXY}" no_proxy="${EGRESS_NO_PROXY}" ANTHROPIC_BEDROCK_BASE_URL="${MODEL_GATEWAY_URL}" \
             /usr/local/bin/python3 -I -S /opt/trinity/hooks/write-routing-env.py; \
+    fi; \
+    if [ -n "${MODEL_GATEWAY_URL}" ]; then \
+        [ -n "${MODEL_GATEWAY_REGION}" ] || { echo "MODEL_GATEWAY_REGION is required with MODEL_GATEWAY_URL" >&2; exit 1; }; \
+        install -d -m 0755 /etc/claude-code/managed-settings.d; \
+        /usr/local/bin/python3 -I -S -c 'import json,os,sys; p="/etc/claude-code/managed-settings.d/61-model-gateway.json"; f=open(p,"w"); json.dump({"env": {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_SKIP_BEDROCK_AUTH": "1", "AWS_REGION": sys.argv[1]}}, f, indent=2, sort_keys=True); f.close(); os.chmod(p, 0o444)' "${MODEL_GATEWAY_REGION}"; \
     fi
 
 # Every other tool (git, curl, pip, npm) reads the proxy from the environment. Trinity copies a container's

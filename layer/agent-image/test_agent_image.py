@@ -106,6 +106,19 @@ class DockerfileStatic(unittest.TestCase):
         self.assertIn("write-routing-env.py", body)
         self.assertIn('HTTPS_PROXY="${EGRESS_PROXY}"', body)
 
+    def test_model_gateway_pins_bedrock_at_build_time(self):
+        body = " ".join(self.runs())
+        self.assertIn('ANTHROPIC_BEDROCK_BASE_URL="${MODEL_GATEWAY_URL}"', body)
+        self.assertIn("61-model-gateway.json", body)
+        self.assertIn("MODEL_GATEWAY_REGION is required with MODEL_GATEWAY_URL", body)
+        for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "AWS_REGION", "0o444"):
+            self.assertIn(name, body)
+        self.assertIn('ARG MODEL_GATEWAY_URL=""', self.ins)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", self.text)
+        self.assertNotIn("AWS_BEARER_TOKEN_BEDROCK", self.text)
+        no_proxy = [i for i in self.ins if i.startswith("ARG EGRESS_NO_PROXY=")][0]
+        self.assertIn("172.28.255.251", no_proxy)
+
     def test_no_secrets_or_internal_hosts(self):
         for pat in (r"sk-[A-Za-z0-9]", r"ghp_", r"\b10\.\d+\.\d+\.\d+", r"192\.168\."):
             self.assertNotRegex(self.text, pat)
