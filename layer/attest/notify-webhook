@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""notify-webhook: post stdin as one chat message to an incoming webhook (Google Chat, Slack and similar).
+
+  notify-webhook --url-file FILE [--timeout SECONDS]
+
+For determinity-attest --notify-cmd. The webhook URL is a secret: it is read from FILE (mode 0600, never argv or
+the environment), never printed. The body is {"text": <stdin, at most 4000 characters>}, which Google Chat and
+Slack incoming webhooks both accept. Exit 0 posted, 1 failed, 2 usage error. Standard library only.
+"""
+import argparse
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.request
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="notify-webhook", description=__doc__.split("\n")[0])
+    ap.add_argument("--url-file", required=True, help="file holding the webhook URL (mode 0600)")
+    ap.add_argument("--timeout", type=float, default=15)
+    a = ap.parse_args(argv)
+    try:
+        st = os.stat(a.url_file)
+        with open(a.url_file, encoding="utf-8") as fh:
+            url = fh.read().strip()
+    except OSError as exc:
+        print("notify-webhook: cannot read --url-file: %s" % (exc.strerror or exc), file=sys.stderr)
+        return 2
+    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        print("notify-webhook: --url-file is readable by group or others; chmod 600 it", file=sys.stderr)
+        return 2
+    if not url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        print("notify-webhook: the URL in --url-file must be https", file=sys.stderr)
+        return 2
+    text = sys.stdin.read()[:4000] or "(empty)"
+    req = urllib.request.Request(url, data=json.dumps({"text": text}).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json; charset=UTF-8"})
+    try:
+        with urllib.request.urlopen(req, timeout=a.timeout) as resp:
+            resp.read(65536)
+        return 0
+    except urllib.error.HTTPError as e:
+        print("notify-webhook: the webhook answered HTTP %d" % e.code, file=sys.stderr)
+    except Exception as exc:
+        print("notify-webhook: post failed (%s)" % type(exc).__name__, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

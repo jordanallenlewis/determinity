@@ -1,0 +1,18 @@
+# For hosts where you have root and systemd. Without them use attest.cron.example.
+[Unit]
+Description=determinity-attest: live controls attestation
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+# A docker-group user is enough; root also works.
+User=determinity-attest
+Group=docker
+ExecStart=/usr/local/sbin/determinity-attest --config /etc/determinity/attest/config.json --markdown --quiet
+StateDirectory=determinity-attest
+Environment=HOME=/var/lib/determinity-attest
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/determinity-attest
+PrivateTmp=yes
