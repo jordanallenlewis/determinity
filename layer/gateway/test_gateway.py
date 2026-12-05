@@ -82,7 +82,7 @@ class GatewayTest(unittest.TestCase):
         return {"status": "created", "id": iid, "request_id": ask["request_id"]}
 
     def answer(self, iid, response="Approve", status="responded"):
-        self.items[iid].update(status=status, response=response)
+        self.items[iid].update(status=status, response=response, responded_by_id="person-1")
 
     def plan(self, action="service.restart", params=None, token=TOKEN_A):
         st, data, _ = self.call(token, action, {"params": params or {"id": "web", "state": "on"}}, route="plan")

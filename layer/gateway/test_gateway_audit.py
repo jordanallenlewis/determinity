@@ -120,7 +120,14 @@ class GatewayAuditTest(unittest.TestCase):
             self.assertEqual(gateway.config()["audit"], "/var/lib/determinity/gateway/audit.jsonl")
         finally:
             del os.environ["GATEWAY_AUDIT"]
-        self.assertEqual(gateway.config()["audit"], "")
+        os.environ.pop("GATEWAY_AUDIT", None)
+        self.assertEqual(gateway.config()["audit"], "/var/lib/determinity/gateway/audit.jsonl")  # on by default
+        for off in ("off", "", "none"):
+            os.environ["GATEWAY_AUDIT"] = off
+            try:
+                self.assertEqual(gateway.config()["audit"], "")
+            finally:
+                del os.environ["GATEWAY_AUDIT"]
 
 
 import unittest.mock  # noqa: E402
