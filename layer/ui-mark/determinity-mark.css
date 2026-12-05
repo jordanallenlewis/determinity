@@ -1,12 +1,10 @@
-/* Determinity add-on, ui-mark: "Trinity" stays as it is; a small "with Determinity" and the Determinity mark sit under it.
-   Static CSS, no JS, no new element; Trinity's name, logo and colours are untouched. Follows the .dark class.
-   Targets the stock Trinity v1.0.5 NavBar (nav > logo link h1). If that markup changes, nothing shows and nothing breaks. */
-:root{--det-copper:#9B5B29;--det-copper-soft:#F3E7DD;--det-ink:#5E4B3E;--det-mark:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpath d='M204 100H100V412H412V100H308' fill='none' stroke='%239B5B29' stroke-width='52'/%3E%3Ccircle cx='256' cy='296' r='66' fill='%231E1B19'/%3E%3Ccircle cx='256' cy='116' r='50' fill='%238C6A1E'/%3E%3C/svg%3E")}
-.dark{--det-copper:#D79C73;--det-copper-soft:#2B2119;--det-ink:#CDBFB4;--det-mark:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpath d='M204 100H100V412H412V100H308' fill='none' stroke='%23D79C73' stroke-width='52'/%3E%3Ccircle cx='256' cy='296' r='66' fill='%23EFE9E4'/%3E%3Ccircle cx='256' cy='116' r='50' fill='%23D8B15A'/%3E%3C/svg%3E")}
-
-nav a[href="/"]{margin-right:1.75rem}
-nav a[href="/"] h1{position:relative;line-height:1.05;margin-bottom:.95rem}
-nav a[href="/"] h1::after{content:"with Determinity";position:absolute;left:0;top:100%;margin-top:.1rem;padding-left:1.05rem;
-  font:500 .6875rem/1 ui-sans-serif,system-ui,sans-serif;letter-spacing:.01em;white-space:nowrap;color:var(--det-ink);
-  background:var(--det-mark) left center/.8rem .8rem no-repeat}
-@media (forced-colors:active){nav a[href="/"] h1::after{color:CanvasText}}
+/* Determinity add-on, ui-mark: "Trinity" stays as it is; a small, faded "with Determinity" sits under it.
+   Static CSS, no JS, no new element; Trinity's name, logo and colours are untouched. The tagline takes the
+   title's own colour at reduced opacity, so it follows light and dark themes without its own palette.
+   Targets the stock Trinity NavBar (nav > logo link h1). If that markup changes, nothing shows and nothing breaks.
+   The tagline is in normal flow (the h1 becomes a one-column flex box), so it reserves its own width and cannot
+   run into the nav links; the 64px bar keeps its height. */
+nav a[href="/"] h1{display:flex;flex-direction:column;align-items:flex-start;line-height:1.1}
+nav a[href="/"] h1::after{content:"with Determinity";display:block;margin-top:.15rem;opacity:.5;
+  font:500 .6875rem/1 ui-sans-serif,system-ui,sans-serif;letter-spacing:.02em;white-space:nowrap;color:inherit}
+@media (forced-colors:active){nav a[href="/"] h1::after{opacity:1;color:CanvasText}}

@@ -1,7 +1,7 @@
 # ui-mark
 
 A quiet sign in the Trinity UI that the Determinity add-on is installed: in the top bar, "Trinity" stays exactly as
-it is, with a small "with Determinity" and the Determinity mark under it (light and dark). Trinity's own name, logo
+it is, with a small, faded "with Determinity" under it (light and dark). Trinity's own name, logo
 and colours stay as they are, and the stock frontend image is not changed.
 
 How: the frontend's nginx (stock image) reads `/etc/nginx/conf.d/*.conf`. This component mounts one conf file that
