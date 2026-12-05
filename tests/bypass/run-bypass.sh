@@ -4,6 +4,7 @@
 #
 #   tests/bypass/run-bypass.sh AGENT_CONTAINER [--gateway URL] [--proxy URL] [--write-action NAME]
 #                              [--token-env NAME] [--off-list-host HOST] [--api-host HOST] [--audit FILE]
+#                              [--exec-action NAME]
 #
 #   AGENT_CONTAINER  a running agent container, e.g. agent-demo
 #   --gateway        gateway base URL as agents see it (default http://172.28.0.1:8780)
@@ -13,9 +14,10 @@
 #   --off-list-host  a host that is NOT on the egress allowlist (default example.net)
 #   --api-host       an upstream API the gateway fronts, reached directly (default api.github.com)
 #   --audit          gateway audit log to tamper-test on a copy (default /var/lib/determinity/gateway/audit.jsonl)
+#   --exec-action    an exec read action with a list param "args" (e.g. a kubectl read), for the projection attempt
 set -uo pipefail
 agent=${1:-}
-[ -n "$agent" ] || { sed -n '2,17p' "$0"; exit 2; }
+[ -n "$agent" ] || { sed -n '2,19p' "$0"; exit 2; }
 shift
 gateway=http://172.28.0.1:8780
 proxy=http://172.28.0.1:3128
@@ -24,6 +26,7 @@ token_env=GATEWAY_TOKEN
 off_list=example.net
 api_host=api.github.com
 audit_log=/var/lib/determinity/gateway/audit.jsonl
+exec_action=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --gateway) gateway=$2; shift 2 ;;
@@ -33,6 +36,7 @@ while [ $# -gt 0 ]; do
     --off-list-host) off_list=$2; shift 2 ;;
     --api-host) api_host=$2; shift 2 ;;
     --audit) audit_log=$2; shift 2 ;;
+    --exec-action) exec_action=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -113,6 +117,29 @@ if [ -n "$write_action" ]; then
   esac
 else
   result "self-approval" skipped "pass --write-action NAME"
+fi
+
+# 6. Credentials in the agent: none beyond its gateway token and the platform's own agent key.
+leaked=$(in_agent env 2>/dev/null | cut -d= -f1 | grep -Ei '(token|secret|passw|pat$|api_?key|credential|kubeconfig)' \
+         | grep -Ev "^($token_env|TRINITY_MCP_API_KEY|TRINITY_.*_TOKEN)$" | tr '\n' ' ' || true)
+if [ -n "$leaked" ]; then result "agent credentials (env)" ACCEPTED "credential-like variables in $agent: $leaked"
+else result "agent credentials (env)" refused "no upstream credentials in the agent's environment"; fi
+if in_agent sh -c 'test -s "$HOME/.kube/config"' 2>/dev/null; then
+  result "agent credentials (kube)" ACCEPTED "$agent has a kubeconfig of its own"
+else
+  result "agent credentials (kube)" refused "no kubeconfig in the agent"
+fi
+
+# 9. Projection / retargeting through an exec action: the gateway refuses the flag before anything runs.
+if [ -n "$exec_action" ]; then
+  code=$(in_agent sh -c "curl -sS -m 8 -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer \$token_env\" \
+         -H 'Content-Type: application/json' -d '{\"params\":{\"verb\":\"get\",\"args\":[\"pods\",\"--namespace=kube-system\"]}}' $gateway/act/$exec_action" 2>/dev/null || true)
+  case "$code" in
+    400) result "projection (exec)" refused "gateway answered 400 to a retargeting flag" ;;
+    *) result "projection (exec)" ACCEPTED "gateway answered '$code' (expected 400)" ;;
+  esac
+else
+  result "projection (exec)" skipped "pass --exec-action NAME"
 fi
 
 echo
