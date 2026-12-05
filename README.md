@@ -31,14 +31,15 @@ Layers for running agents under a security review. Each installs as files only; 
 | Firewall v2 | default-deny for the agent bridge: only DNS, the gateway, the proxy and listed `ALLOW_TCP` pairs; IPv6 dropped; nft or iptables | `layer/firewall/` |
 | Audit | one hash-chained, fsynced JSON event log for gateway, proxy, model gateway and panic; `determinity-audit-verify`; Vector/Alloy shipping examples | `lib/audit.py`, `layer/audit/` |
 | Live check | `determinity-addon-check --live [--json]`: firewall loaded, gateway healthy, timers fresh, no sudo in agents, egress canary blocked; non-zero for alerting | `determinity-addon-check` |
+| Attest | `determinity-attest`: proves each control in the matrix against the running install (probes inside agents via `docker exec -u developer`, read-only, no secret values; platform probes for SSO header forgery, audit chains, backups, panic); pass/fail/skip per control id, JSON and Markdown reports, one hash-chained audit event per run, `--notify-cmd`; cron-friendly | `bin/`, `layer/attest/` |
 | Panic | `determinity-panic`: every kill switch, firewall panic layer, Trinity emergency stop; `--undo` | `bin/`, `docs/runbooks/panic.md` |
 | Bypass attempts | five scripted attempts that must be refused, offline in CI and live on a host | `tests/bypass/` |
 
 Order that works: build the image (`layer/agent-image/build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128`),
 start the gateway (`layer/gateway/docker-compose.gateway.yml`, after `gateway.py --check`), the model gateway
 (`layer/model-gateway/docker-compose.model-gateway.yml`, after `--check`; build the image with `MODEL_GATEWAY_URL`) and the proxy, `determinity-firewall apply --dry-run` then `apply`, set `GATEWAY_AUDIT` and ship
-the audit files, then alert on `determinity-addon-check --live` and keep `tests/bypass/run-bypass.sh` output as
-evidence.
+the audit files, then alert on `determinity-addon-check --live`, schedule `determinity-attest` (`layer/attest/`) and keep its reports
+and `tests/bypass/run-bypass.sh` output as evidence.
 
 ## upstream-preview (optional)
 

@@ -74,7 +74,7 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 | Use IPv6 around IPv4 rules | firewall v2 | every IPv6 packet in/out of the bridge dropped | nft `iifname ... ipv6 drop` rules |
 | Edit or delete the record of what it did | audit | logs live on the host; hash chain; off-host copy | attempt 4; `determinity-audit-verify --anchor` |
 | Keep going during an incident | panic | kill switches, firewall panic layer, Trinity emergency stop | `docs/runbooks/panic.md` drill output |
-| Silently weaken a control (timer stopped, rules flushed) | live check | `--live` exits non-zero for alerting | alert history on the check's exit status |
+| Silently weaken a control (timer stopped, rules flushed) | live check, attest | `--live` exits non-zero for alerting; `determinity-attest` re-proves each control from inside the agents and records each run in a hash chain | alert history on the check's exit status; attest reports and `attest-audit.jsonl` |
 
 ## Residual risks (accepted or tracked)
 
