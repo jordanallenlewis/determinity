@@ -32,5 +32,6 @@ jobs:
           bash -n tests/bypass/run-bypass.sh
           bash -n layer/gateway/gateway-secret
           python3 -m py_compile layer/gateway/bin/gw
+          python3 -m py_compile layer/model-gateway/model_gateway.py layer/model-gateway/mg_sigv4.py layer/model-gateway/mg_eventstream.py
       - name: Tests
         run: ci/run-tests.sh

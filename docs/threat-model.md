@@ -25,6 +25,8 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
  │  determinity-gateway :8780 (container, uid 10001, creds volume 0600)      │
  │      ── injects credential / runs CLI ──▶ upstream APIs, clusters, DBs    │ (B3: host → upstream)
  │  determinity-egress-proxy :3128 ── allowlisted names ──▶ internet         │ (B4: host → internet)
+ │  determinity-model-gateway :8791 (container, AWS credential volume 0600)  │
+ │      ── SigV4, pinned region and models ──▶ Amazon Bedrock (HTTPS)        │ (B7: host → model provider)
  │        ▲            ▲                                                     │
  │  ══════╪════════════╪═══ agent bridge 172.28.0.0/16 (default-deny) ══════ │
  │  ┌─────┴──────┐ ┌───┴────────┐                                           │
@@ -44,7 +46,8 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 | F3 web/API egress | agent → egress proxy → allowlisted host | host name, port; TLS tunnelled | per-client FQDN allowlist, private-address block, JSON log + audit |
 | F4 direct egress | agent → anything else | anything | firewall v2 drops it (IPv4 and IPv6) |
 | F5 platform | agent → Trinity backend / MCP server (same bridge) | the agent's own Trinity key | Trinity's own auth (agent keys cannot answer admin-gated routes) |
-| F6 evidence | gateway/proxy/panic → audit file → shipper → off-host | hashes, decisions, no param values | hash chain, fsync, off-host copy, verifier |
+| F6 evidence | gateway/proxy/model gateway/panic → audit file → shipper → off-host | hashes, decisions, token counts, no param values or prompt content | hash chain, fsync, off-host copy, verifier |
+| F8 model traffic | Claude Code in the agent → model gateway `/model/<id>/invoke[-with-response-stream]` → Bedrock | prompts and answers (content passes, is never logged); agent's gateway token | only the two invoke paths; identity; model allow-list and mapping; body and `max_tokens` ceilings; daily budget; new request built by the gateway (agent's auth and `x-amz-*` headers dropped), signed with the gateway-held credential for the pinned region; audit event per request |
 
 ## What each layer stops
 
@@ -52,6 +55,9 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 |---|---|---|---|
 | `sudo` to root, then disable in-container guards | agent-image | no sudo, no sudoers, no setuid bits; self-test refuses to start an image that has them | `determinity-addon-check --live` (agent-sudo); `docker exec <agent> sudo -n true` fails |
 | Read a credential and call the API directly | gateway + firewall v2 | credentials only on the host; direct connections dropped | `run-bypass.sh` attempt 1; agent `env` holds no upstream credentials |
+| Take the model credential (AWS keys, Bedrock API key, Anthropic key) and use it elsewhere | model gateway + agent image | the AWS credential exists only in the model gateway's volume; agents run Bedrock mode with `CLAUDE_CODE_SKIP_BEDROCK_AUTH` and hold only a gateway token that AWS does not accept | `docker exec <agent> env` (no `AWS_*` keys, no `ANTHROPIC_API_KEY`); `test_model_gateway.py` (header stripping, signature) |
+| Use a model, region or volume the operator did not approve | model gateway | region pinned in the gateway's config; path model id must map to a configured id the agent may use; `max_tokens` ceiling; daily token and request budgets | audit `refuse` events with `detail.reason`; `test_model_gateway.py` (ModelMapping, budgets) |
+| Repoint Claude Code at its own endpoint or switch provider | agent image (routing pins + policy env) | the Bedrock base URL and Bedrock mode are root-owned managed settings that beat user, project and process env | `docker exec <agent> cat /etc/claude-code/managed-settings.d/6*.json`; `test_agent_image.py` |
 | Call a write action without approval | gateway | plan raised by the gateway, approved by a person, same params hash, single use | `test_gateway.py`, attempt 5 |
 | Approve its own request | gateway | only asks the gateway raised and recorded count; agent-raised asks match nothing | attempt 5; audit `answerer` field |
 | Get an approval answered with the gateway's own Trinity key or the agent's identity | gateway (answerer check) | the answerer must be recorded and must not be in `GATEWAY_SELF_PRINCIPALS`, the agent's name or its `trinity_principals`; two approvals need two people | attempt 7 (`test_self_approval_by_gateway_account_or_agent`) |
@@ -73,7 +79,12 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 ## Residual risks (accepted or tracked)
 
 - **Allowed hosts as channels.** The proxy sees names, not content. Anything allowed (including the model API) can
-  carry data out. Keep the list short; prefer hosts that cannot store arbitrary data for later retrieval.
+  carry data out. Keep the list short; prefer hosts that cannot store arbitrary data for later retrieval. The model
+  gateway records who sent how much to which model, not what was sent.
+- **Model budgets overshoot under concurrency.** A budget is checked before a request and charged after it; parallel
+  requests can exceed it by their combined size. Usage that cannot be parsed is charged the request's `max_tokens`.
+- **Stock agent image.** Without the hardened image's policy env, an agent can turn Bedrock mode off; it then reaches
+  only the Anthropic API, which must be closed (no platform key, not on the proxy allowlist).
 - **Approver error.** The gateway guarantees the person saw the exact params; it cannot make them read carefully.
 - **The gateway's Trinity key** is a user-scoped admin key. It can still answer asks inside Trinity, but the gateway
   refuses any approval answered by its own account (`GATEWAY_SELF_PRINCIPALS`) or with no recorded answerer, so such

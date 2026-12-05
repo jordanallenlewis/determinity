@@ -26,15 +26,17 @@ Layers for running agents under a security review. Each installs as files only; 
 |---|---|---|
 | Gateway v2 | the only holder of agent credentials: named http and exec (CLI) actions, response redaction, SQL policy, prechecks, approvals answered by a person other than the gateway or the agent (optionally two), data classes, per-agent identity and rate limits; runs as a non-root container; `bin/gw` client | `layer/gateway/` |
 | Hardened agent image | overlay of Trinity's agent base image without sudo or setuid binaries; a self-test refuses to start an image that has them; tools baked in at build time | `layer/agent-image/` |
+| Model gateway | Claude Code on Amazon Bedrock with no AWS credential in agents: only the two invoke paths, per-agent token, model allow-list and mapping, pinned region, SigV4 by the gateway, `max_tokens` ceiling, daily token budgets, kill switch, streamed answers, one audit event per request without prompt content; `--mock-upstream` | `layer/model-gateway/` |
 | Egress proxy | HTTP CONNECT/forward proxy with a per-client FQDN allowlist; IP literals and private resolution refused; every request logged | `layer/egress-proxy/` |
 | Firewall v2 | default-deny for the agent bridge: only DNS, the gateway, the proxy and listed `ALLOW_TCP` pairs; IPv6 dropped; nft or iptables | `layer/firewall/` |
-| Audit | one hash-chained, fsynced JSON event log for gateway, proxy and panic; `determinity-audit-verify`; Vector/Alloy shipping examples | `lib/audit.py`, `layer/audit/` |
+| Audit | one hash-chained, fsynced JSON event log for gateway, proxy, model gateway and panic; `determinity-audit-verify`; Vector/Alloy shipping examples | `lib/audit.py`, `layer/audit/` |
 | Live check | `determinity-addon-check --live [--json]`: firewall loaded, gateway healthy, timers fresh, no sudo in agents, egress canary blocked; non-zero for alerting | `determinity-addon-check` |
 | Panic | `determinity-panic`: every kill switch, firewall panic layer, Trinity emergency stop; `--undo` | `bin/`, `docs/runbooks/panic.md` |
 | Bypass attempts | five scripted attempts that must be refused, offline in CI and live on a host | `tests/bypass/` |
 
 Order that works: build the image (`layer/agent-image/build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128`),
-start the gateway (`layer/gateway/docker-compose.gateway.yml`, after `gateway.py --check`) and the proxy, `determinity-firewall apply --dry-run` then `apply`, set `GATEWAY_AUDIT` and ship
+start the gateway (`layer/gateway/docker-compose.gateway.yml`, after `gateway.py --check`), the model gateway
+(`layer/model-gateway/docker-compose.model-gateway.yml`, after `--check`; build the image with `MODEL_GATEWAY_URL`) and the proxy, `determinity-firewall apply --dry-run` then `apply`, set `GATEWAY_AUDIT` and ship
 the audit files, then alert on `determinity-addon-check --live` and keep `tests/bypass/run-bypass.sh` output as
 evidence.
 
