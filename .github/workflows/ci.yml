@@ -26,5 +26,8 @@ jobs:
           bash -n layer/caddy/determinity-trinity-gate
           bash -n layer/github-broker/determinity-gh
           bash -n layer/compose/trinity
+          bash -n layer/agent-image/build.sh
+          sh -n layer/agent-image/determinity-selftest
+          sh -n layer/agent-image/determinity-entry
       - name: Tests
         run: ci/run-tests.sh

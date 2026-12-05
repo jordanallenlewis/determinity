@@ -1,0 +1,45 @@
+#!/bin/sh
+# determinity-selftest: refuse to run an agent that has a way to root.
+#
+#   determinity-selftest            uid must not be 0, and `sudo -n true` must fail
+#   determinity-selftest --strict   also: no setuid/setgid file on the root filesystem
+#
+# Exit 0 hardened; 1 running as uid 0 (or uid unreadable); 2 passwordless sudo works; 3 setuid/setgid file found;
+# 64 usage error. Prints one line saying why. POSIX sh, no dependencies beyond id (and find for --strict).
+set -u
+strict=0
+case "${1:-}" in
+  "") ;;
+  --strict) strict=1 ;;
+  *) echo "usage: determinity-selftest [--strict]" >&2; exit 64 ;;
+esac
+
+uid=$(id -u 2>/dev/null) || uid=""
+case "$uid" in
+  ""|*[!0-9]*) echo "determinity-selftest: FAIL: cannot read the uid" >&2; exit 1 ;;
+  0) echo "determinity-selftest: FAIL: running as root (uid 0)" >&2; exit 1 ;;
+esac
+
+if command -v sudo >/dev/null 2>&1; then
+  # -n: never prompt. Success means a NOPASSWD rule (or a cached credential) gives this user root.
+  if sudo -n true >/dev/null 2>&1; then
+    echo "determinity-selftest: FAIL: passwordless sudo works for uid $uid" >&2
+    exit 2
+  fi
+  echo "determinity-selftest: note: a sudo binary is present but refuses without a password" >&2
+fi
+
+if [ "$strict" = 1 ]; then
+  if ! command -v find >/dev/null 2>&1; then
+    echo "determinity-selftest: FAIL: --strict needs find, which is missing" >&2
+    exit 3
+  fi
+  found=$(find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -print 2>/dev/null)
+  if [ -n "$found" ]; then
+    echo "determinity-selftest: FAIL: setuid/setgid files present:" $found >&2
+    exit 3
+  fi
+fi
+
+echo "determinity-selftest: ok (uid $uid, no passwordless sudo$( [ "$strict" = 1 ] && echo ', no setuid files'))"
+exit 0
