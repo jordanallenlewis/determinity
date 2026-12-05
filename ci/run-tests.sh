@@ -13,7 +13,7 @@ count() {  # add the "Ran N tests" figure from the last run to the total
   n=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' "$log" | tail -n 1)
   total=$((total + ${n:-0}))
 }
-echo "== tests/ (installer, drift check, audit, live check, panic, bypass)"
+echo "== tests/ (installer, drift check, audit, live check, panic, bypass, attest)"
 if ! PYTHONDONTWRITEBYTECODE=1 python3 -I -m unittest discover -s tests 2>&1 | tee "$log"; then failed+=("tests/"); fi
 grep -q '^OK' "$log" || { case " ${failed[*]-} " in *" tests/ "*) ;; *) failed+=("tests/");; esac; }
 count
