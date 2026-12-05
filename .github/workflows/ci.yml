@@ -30,5 +30,7 @@ jobs:
           sh -n layer/agent-image/determinity-selftest
           sh -n layer/agent-image/determinity-entry
           bash -n tests/bypass/run-bypass.sh
+          bash -n layer/gateway/gateway-secret
+          python3 -m py_compile layer/gateway/bin/gw
       - name: Tests
         run: ci/run-tests.sh
