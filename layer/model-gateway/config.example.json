@@ -1,0 +1,37 @@
+{
+  "_comment": "Example only. Replace the Bedrock ids with the model ids, inference profile ids or ARNs enabled in your account (aws bedrock list-inference-profiles). Keys are the names Claude Code puts in the request path: the exact id, or the id without its region prefix and 'anthropic.' (us.anthropic.claude-sonnet-5-5 -> claude-sonnet-5-5).",
+  "region": "us-east-1",
+  "identity": "token",
+  "models": {
+    "claude-sonnet-5-5": "us.anthropic.claude-sonnet-5-5-v1:0",
+    "claude-opus-5-5": "us.anthropic.claude-opus-5-5-v1:0",
+    "claude-haiku-5-5": "us.anthropic.claude-haiku-5-5-v1:0",
+    "claude-sonnet-4-5-20250929-v1:0": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/example0sonnet45"
+  },
+  "agents": {
+    "ops-agent": {
+      "models": [
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5"
+      ],
+      "daily_tokens": 5000000,
+      "daily_requests": 3000,
+      "max_tokens": 32000
+    },
+    "docs-agent": {
+      "models": [
+        "*"
+      ],
+      "daily_tokens": 1000000
+    }
+  },
+  "limits": {
+    "max_body_bytes": 8388608,
+    "max_tokens": 64000,
+    "max_tokens_mode": "clamp",
+    "timeout": 600,
+    "unparsed_request_tokens": null,
+    "refusal_status": 400
+  },
+  "audit_body_sha256": false
+}
