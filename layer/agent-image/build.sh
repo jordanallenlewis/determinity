@@ -13,6 +13,7 @@
 #                  The previous :latest is kept as trinity-agent-base:stock-<id12> first, unless it already is
 #                  a determinity image, so it can be restored (see README, Undo).
 #   --push REPO    also push to REPO:<base-tag>-determinity and print the registry digest
+#   --no-pull      do not pass --pull (implied when --base-image has no registry path, i.e. a local image)
 #   --record FILE  write a JSON build record (base, tags, image id, registry digest)
 #   --dry-run      print the docker commands, run nothing
 #
@@ -41,6 +42,7 @@ push=""
 record=""
 force=0
 dry=0
+no_pull=0
 build_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -53,6 +55,7 @@ while [ $# -gt 0 ]; do
     --record) record=$2; shift 2 ;;
     --force) force=1; shift ;;
     --dry-run) dry=1; shift ;;
+    --no-pull) no_pull=1; shift ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "build.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -79,7 +82,12 @@ run() {
 
 iidfile=$(mktemp "${TMPDIR:-/tmp}/determinity-iid.XXXXXX")
 trap 'rm -f "$iidfile"' EXIT
-run "$DOCKER" build --pull --iidfile "$iidfile" \
+# A base without a registry path (e.g. a locally built trinity-agent-base:<tag>) exists only in
+# the local image store; --pull would send it to Docker Hub and fail. --no-pull forces the same.
+pull_args=(--pull)
+case "$base_image" in */*) ;; *) pull_args=() ;; esac
+[ "$no_pull" = 1 ] && pull_args=()
+run "$DOCKER" build ${pull_args[@]+"${pull_args[@]}"} --iidfile "$iidfile" \
   --build-arg "BASE_IMAGE=$base_image" --build-arg "BASE_TAG=$base_tag" ${build_args[@]+"${build_args[@]}"} \
   -t "$tag" "$HERE"
 run "$DOCKER" run --rm --network none --entrypoint /usr/local/bin/determinity-selftest "$tag" --strict

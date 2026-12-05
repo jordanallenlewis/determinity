@@ -51,7 +51,7 @@ RUN set -eu; \
     fi; \
     if [ -n "${EXTRA_PIP_PACKAGES}" ]; then /usr/local/bin/python3 -m pip install --no-cache-dir ${EXTRA_PIP_PACKAGES}; fi; \
     gpasswd -d developer sudo || true; \
-    apt-get purge -y sudo; \
+    SUDO_FORCE_REMOVE=yes apt-get purge -y sudo; \
     apt-get autoremove -y; \
     rm -rf /var/lib/apt/lists/*; \
     rm -rf /etc/sudoers /etc/sudoers.d /etc/sudoers.dpkg-old /etc/sudoers.dpkg-dist; \

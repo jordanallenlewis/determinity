@@ -235,6 +235,21 @@ exit 0''' % self.log)
         self.assertIn("image id: sha256:1111222233334444", r.stdout)
         self.assertFalse(any(x.startswith("tag ") for x in c))
 
+    def test_local_base_image_is_not_pulled(self):
+        r = self.build("--base-image", "trinity-agent-base", "--base-tag", "v1.0.5")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(self.calls()[0].startswith("build --iidfile"), self.calls())
+
+    def test_no_pull_flag(self):
+        r = self.build("--no-pull")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("--pull", self.calls()[0])
+
+    def test_dockerfile_forces_sudo_removal(self):
+        # Debian's sudo prerm refuses removal without SUDO_FORCE_REMOVE=yes
+        # ("Refusing to remove sudo."), which failed the first real build.
+        self.assertIn("SUDO_FORCE_REMOVE=yes apt-get purge -y sudo", slurp(os.path.join(os.path.dirname(BUILD), "Dockerfile")))
+
     def test_unknown_base_tag_refused_unless_forced(self):
         r = self.build("--base-tag", "v9.9.9")
         self.assertEqual(r.returncode, 2, r.stdout)
