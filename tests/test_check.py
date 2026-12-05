@@ -24,7 +24,7 @@ class CheckTests(unittest.TestCase):
     def setUp(self):
         self.root = h.make_root()
         self.addCleanup(shutil.rmtree, self.root, True)
-        h.install(self.root)
+        h.install(self.root, "--components", h.NO_UI_MARK)  # the ui-mark check: test_ui_mark.py
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
