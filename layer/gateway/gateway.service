@@ -17,6 +17,9 @@ Environment=GATEWAY_LEDGER=/var/lib/determinity/gateway/used.json
 Environment=GATEWAY_PLANS=/var/lib/determinity/gateway/plans.json
 Environment=TRINITY_URL=http://127.0.0.1:8000
 Environment=PYTHONDONTWRITEBYTECODE=1
+# Optional tamper-evident audit log (lib/audit.py, installed in /usr/local/lib/determinity). Uncomment both:
+#Environment=GATEWAY_AUDIT=/var/lib/determinity/gateway/audit.jsonl
+#Environment=DETERMINITY_LIB=/usr/local/lib/determinity
 # Root-only credential files are copied into a private per-service directory ($CREDENTIALS_DIRECTORY,
 # which gateway.py uses as GATEWAY_CREDS). Add one line per file named by an action's credential.ref.
 LoadCredential=weather-key:/etc/determinity/gateway/creds/weather-key

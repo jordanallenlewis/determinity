@@ -30,7 +30,8 @@ class InstallerTests(unittest.TestCase):
         for p in ("usr/local/sbin/determinity-gateway", "etc/systemd/system/determinity-gateway.service",
                   "usr/local/sbin/determinity-trinity", "srv/trinity/docker-compose.determinity.yml",
                   "srv/trinity/patches/stuck-threshold.py", "etc/determinity/firewall/agents.nft",
-                  "usr/local/sbin/determinity-addon-check", "etc/determinity/ops-desk/rules.json"):
+                  "usr/local/sbin/determinity-addon-check", "etc/determinity/ops-desk/rules.json",
+                  "usr/local/lib/determinity/audit.py", "usr/local/sbin/determinity-audit-verify"):
             self.assertTrue(os.path.isfile(os.path.join(self.root, p)), p)
         rec = json.loads(h.slurp(self.root + "/var/lib/determinity-addon/install-record.json"))
         self.assertEqual(rec["entries"]["/usr/local/sbin/determinity-gateway"]["kind"], "new")

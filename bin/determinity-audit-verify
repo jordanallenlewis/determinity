@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""determinity-audit-verify FILE... [--anchor HASH] [--start-hash HASH] [--json]
+
+Verifies the hash chain of determinity audit logs (lib/audit.py) and reports the first broken link.
+Exit 0 intact, 1 broken, 2 unreadable or usage error. Finds audit.py in DETERMINITY_LIB, ../lib next to this
+script (a checkout), or /usr/local/lib/determinity (installed).
+"""
+import importlib.util
+import os
+import sys
+
+
+def load_audit():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (os.environ.get("DETERMINITY_LIB"), os.path.join(here, "..", "lib"), "/usr/local/lib/determinity"):
+        if d and os.path.isfile(os.path.join(d, "audit.py")):
+            spec = importlib.util.spec_from_file_location("determinity_audit", os.path.join(d, "audit.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    print("determinity-audit-verify: cannot find audit.py (set DETERMINITY_LIB)", file=sys.stderr)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    sys.exit(load_audit().main(sys.argv[1:]))

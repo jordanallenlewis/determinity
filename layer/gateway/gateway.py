@@ -31,7 +31,10 @@ still needs a new plan. Ids are normalised to one canonical string before any lo
 Fails closed: Trinity unreachable, ledger unwritable, credential file missing -> refusal.
 Kill switch: the file GATEWAY_DISABLE refuses every write; reads keep working.
 Logs one line per call: agent, action, decision, status. Never tokens or credentials, and no
-param values for actions marked "sensitive". Secret params (a param with "secret": true, or every
+param values for actions marked "sensitive". Optional audit log (GATEWAY_AUDIT=<file>): every call is also
+appended, hash-chained and fsynced, through lib/audit.py (actor, agent, action, params sha256, decision, ask id,
+answerer, upstream status; never param values). For a write, an "approved" event is written before the upstream
+call and the call is refused if it cannot be written. Unset: no audit file, behaviour as before. Secret params (a param with "secret": true, or every
 param of a "sensitive" action that marks none) never leave the gateway: the ask shows them as
 "(secret, not shown)" in the title, question and context, and the ask carries no hash of the params
 (a short code would be recovered from it by trying every value). The plan record binds the real values.
@@ -40,6 +43,7 @@ Flags: --dry-run, --check, --hash (see --help).
 import argparse
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -230,6 +234,28 @@ def validate_params(action, given):
     return out
 
 
+def load_audit_module():
+    """lib/audit.py: DETERMINITY_LIB, /usr/local/lib/determinity (installed), or ../../lib (a checkout)."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (ENV("DETERMINITY_LIB"), "/usr/local/lib/determinity", os.path.join(here, "..", "..", "lib")):
+        p = os.path.join(d, "audit.py") if d else ""
+        if p and os.path.isfile(p):
+            spec = importlib.util.spec_from_file_location("determinity_audit", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise RuntimeError("GATEWAY_AUDIT is set but lib/audit.py was not found (set DETERMINITY_LIB)")
+
+
+def answerer_of(item):
+    """Who answered the queue item, if Trinity says: responded_by_id, else responded_by_email, else None."""
+    for k in ("responded_by_id", "responded_by_email", "responded_by"):
+        v = item.get(k) if isinstance(item, dict) else None
+        if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip():
+            return str(v).strip()
+    return None
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None  # a 3xx comes back to the agent as-is; the credential never follows it
@@ -249,6 +275,9 @@ class Gateway:
         self.ledger_lock = threading.Lock()
         self.plan_lock = threading.Lock()
         self.opener = urllib.request.build_opener(NoRedirect)
+        self.audit = None
+        if cfg.get("audit"):  # fail at start, not at the first call, if the audit log cannot be used
+            self.audit = load_audit_module().AuditWriter(cfg["audit"], "gateway")
 
     # -- Trinity and upstream; tests replace these three --
     def _trinity_token(self):
@@ -379,7 +408,7 @@ class Gateway:
         if str(item.get("status", "")).lower() not in ("responded", "acknowledged") or \
                 str(item.get("response", "")).strip().lower() not in APPROVING:
             raise Refuse(403, "approval is not approved")
-        return cid, rec
+        return cid, dict(rec, answerer=answerer_of(item))
 
     def burn(self, cid, item_id, agent, name):
         """Record the plan and its queue item as used; refuse if either was used or the ledger cannot be written."""
@@ -402,9 +431,30 @@ class Gateway:
     def used(self, plan_id):
         return self.is_used(canon_id(plan_id) or "")
 
+    # -- audit (optional) --
+    def audit_event(self, info, decision=None, upstream_status=None):
+        """Append one event to the audit log. Raises on failure; callers decide whether that refuses the call."""
+        if self.audit is None:
+            return
+        agent = info["agent"] if info["agent"] != "-" else None
+        self.audit.write(actor=("agent:" + agent) if agent else "unauthenticated", agent=agent, action=info["action"][:64],
+                         decision=decision or info["decision"], params_hash=info.get("params_sha256"),
+                         ask_id=info.get("ask_id"), answerer=info.get("answerer"), upstream_status=upstream_status)
+
     # -- the one entry point --
     def process(self, route, token, name, raw_body):
-        """Return (status, content_type, bytes, log_info). log_info: dict(agent, action, decision, detail)."""
+        """Return (status, content_type, bytes, log_info). log_info: dict(agent, action, decision, detail).
+        With an audit log configured, one event per call is appended (best effort: a failure is logged, the
+        answer stands; the write path's fail-closed event is written inside _process)."""
+        status, ctype, data, info = self._process(route, token, name, raw_body)
+        if self.audit is not None:
+            try:
+                self.audit_event(info, upstream_status=info.get("upstream_status"))
+            except Exception as exc:
+                print("audit: cannot write the event for %s/%s (%s)" % (info["agent"], info["action"][:64], type(exc).__name__), flush=True)
+        return status, ctype, data, info
+
+    def _process(self, route, token, name, raw_body):
         info = {"agent": "-", "action": name, "decision": "refuse", "detail": ""}
         try:
             agent = lookup_agent(self.tokens, token)
@@ -426,6 +476,7 @@ class Gateway:
             plan_id = body.get("plan_id")
             params = validate_params(action, body["params"] if "params" in body else
                                      {k: v for k, v in body.items() if k not in ("plan_id", "approval_id")})
+            info["params_sha256"] = plan_hash(name, params)
             shown = "[sensitive]" if action.get("sensitive") else json.dumps(shown_params(action, params))[:300]
             info["detail"] = "params=%s" % shown
             if route == "plan":
@@ -438,6 +489,7 @@ class Gateway:
                         out["dry_run"] = True  # nothing is raised in dry-run
                     else:
                         pid, item_id, title, question = self.make_plan(agent, name, action, params)
+                        info["ask_id"] = item_id
                         out.update({"plan_id": pid, "queue_item_id": item_id, "title": title, "question": question,
                                     "hint": "a person must approve the queue item; then call POST /act/%s with this plan_id" % name})
                 return 200, "application/json", json.dumps(out).encode(), info
@@ -448,6 +500,7 @@ class Gateway:
                 if plan_id is None and body.get("approval_id") is not None:
                     raise Refuse(403, "approval_id is no longer accepted: call POST /plan/<action> and use its plan_id")
                 cid, rec = self.check_approval(agent, name, params, plan_id)
+                info["ask_id"], info["answerer"] = rec["item_id"], rec.get("answerer")
             if limit and not self.rate.take((agent, name), int(limit)):
                 raise Refuse(429, "hourly cap for this action reached")
             url, headers, payload = self.build(action, params)
@@ -457,9 +510,15 @@ class Gateway:
                        "headers": sorted(headers), "body_bytes": len(payload or b"")}
                 return 200, "application/json", json.dumps(out).encode(), info
             if is_write:
+                if self.audit is not None:  # the record of an approved write exists before the write happens
+                    try:
+                        self.audit_event(info, decision="approved")
+                    except Exception as exc:
+                        raise Refuse(503, "audit log unavailable (%s); writes fail closed" % type(exc).__name__)
                 self.burn(cid, rec["item_id"], agent, name)  # before sending: single use even if upstream fails
             info["decision"] = "allow"
             status, ctype, data = self.send(action["method"], url, headers, payload)
+            info["upstream_status"] = status
             return status, ctype, data, info
         except Refuse as r:
             return r.status, "application/json", json.dumps({"error": "refused", "reason": r.reason}).encode(), info
@@ -541,6 +600,7 @@ def config(dry_run=False):
         "trinity_url": ENV("TRINITY_URL", "http://127.0.0.1:8000").rstrip("/"),
         "trinity_token_file": ENV("TRINITY_TOKEN_FILE", "/etc/determinity/gateway/trinity-token"),
         "timeout": int(ENV("GATEWAY_TIMEOUT", "20")), "dry_run": dry_run,
+        "audit": ENV("GATEWAY_AUDIT", ""),
     }
 
 

@@ -19,6 +19,7 @@ RECORD = STATE + "/install-record.json"
 SBIN = "/usr/local/sbin"
 SYSTEMD = "/etc/systemd/system"
 ETC = "/etc/determinity"
+LIBDIR = "/usr/local/lib/determinity"
 
 DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "ops", "stuck-patch", "compose-override", "ui-mark"]
 ALL_COMPONENTS = DEFAULT_COMPONENTS
@@ -47,6 +48,9 @@ def plan_items(repo, comps, trinity_dir):
     # the drift check ships with the add-on itself
     items.append(Item(os.path.join(repo, "determinity-addon-check"), SBIN + "/determinity-addon-check", 0o755))
     items.append(Item(os.path.join(repo, "release.json"), ETC + "/addon-release.json", 0o644))
+    # the shared audit library and its verifier ship with the add-on itself (used by gateway, proxy, panic)
+    items.append(Item(os.path.join(repo, "lib", "audit.py"), LIBDIR + "/audit.py", 0o644))
+    items.append(Item(os.path.join(repo, "bin", "determinity-audit-verify"), SBIN + "/determinity-audit-verify", 0o755))
     if "gateway" in comps:
         add("gateway/gateway.py", SBIN + "/determinity-gateway", 0o755)
         add("gateway/gateway.service", SYSTEMD + "/determinity-gateway.service", 0o644)

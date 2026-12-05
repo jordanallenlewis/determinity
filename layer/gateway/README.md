@@ -144,6 +144,8 @@ each action narrow (regexes, `max_per_hour`) and put no admin-capable credential
 | `GATEWAY_TIMEOUT` | `20` | upstream timeout, seconds |
 | `GATEWAY_APPROVE_VALUES` | `approve,approved,yes,ok` | answers that count as approval |
 | `TRINITY_URL` | `http://127.0.0.1:8000` | Trinity backend |
+| `GATEWAY_AUDIT` | unset | hash-chained audit log (`lib/audit.py`): one event per call, plus an `approved` event before each write (a write is refused if that cannot be written). Unset: stdout lines only, as before. Check with `determinity-audit-verify` |
+| `DETERMINITY_LIB` | `/usr/local/lib/determinity` | where `audit.py` is found (a checkout's `lib/` is tried last) |
 | `TRINITY_TOKEN_FILE` | `/etc/determinity/gateway/trinity-token` | bearer token for Trinity |
 
 Action fields: `kind` (`read` must use GET; or `write`), `method`, `url` (with `{param}` placeholders), `credential`
