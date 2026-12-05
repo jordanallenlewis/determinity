@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import shutil
 import unittest
 
@@ -113,6 +114,17 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.root + "/usr/local/sbin/determinity-gateway"))
         self.assertFalse(os.path.exists(self.root + "/srv/trinity/docker-compose.determinity.yml"))
         self.assertEqual(h.install(self.root, "--components", "nope").returncode, 2)
+
+    def test_installed_gateway_finds_its_policy_modules(self):
+        r = h.install(self.root, "--components", "gateway")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        lib = self.root + "/usr/local/lib/determinity"
+        for mod in ("gw_exec.py", "gw_sql.py", "actions.schema.json", "gw"):
+            self.assertTrue(os.path.isfile(lib + "/gateway/" + mod), mod)
+        out = h.run([sys.executable, "-I", self.root + "/usr/local/sbin/determinity-gateway", "--hash", "a.b", "{}"],
+                    env=dict(os.environ, DETERMINITY_LIB=lib))
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertRegex(out.stdout.strip(), "^[0-9a-f]{64}$")
 
     def test_upgrade_replaces_our_own_file(self):
         h.install(self.root)

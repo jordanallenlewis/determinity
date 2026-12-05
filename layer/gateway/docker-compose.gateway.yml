@@ -1,0 +1,67 @@
+# determinity gateway v2, run by a user in the docker group (no root systemd unit on the host).
+#
+#   docker compose -f layer/gateway/docker-compose.gateway.yml up -d --build
+#
+# Volumes:
+#   ./etc (bind, read-only)              actions.json, acl.json, tokens (hashes only), trinity-token is NOT here
+#   determinity-gateway-creds (volume)   upstream credentials and the Trinity token: files owned by uid 10001,
+#                                        mode 0600, written with ./gateway-secret; the volume lives under
+#                                        /var/lib/docker/volumes (root-only on the host); agents never mount it
+#   determinity-gateway-state (volume)   plans.json, used.json (single-use ledger), audit.jsonl, the kill-switch file
+#
+# Networks: the gateway joins the agent bridge with a fixed address (agents reach it there, and with
+# GATEWAY_IDENTITY=token+source_ip their container address is part of their identity) and a separate upstream
+# network for its own egress, so the agent bridge's default-deny firewall rules never need an exception for it.
+name: determinity-gateway
+
+services:
+  gateway:
+    build:
+      context: ../..
+      dockerfile: layer/gateway/Dockerfile
+    image: determinity-gateway:local
+    container_name: determinity-gateway
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 512m
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    environment:
+      GATEWAY_ACTIONS: /etc/determinity/gateway/actions.json
+      GATEWAY_ACL: /etc/determinity/gateway/acl.json
+      GATEWAY_TOKENS: /etc/determinity/gateway/tokens
+      GATEWAY_IDENTITY: token+source_ip
+      GATEWAY_SELF_PRINCIPALS: ${GATEWAY_SELF_PRINCIPALS:?set the gateway's own Trinity user id and email, comma-separated}
+      TRINITY_URL: ${TRINITY_URL:-http://backend:8000}
+      TRINITY_TOKEN_FILE: /run/determinity-creds/trinity-token
+      # the host's kill-switch directory, so determinity-panic (touch /etc/determinity/gateway.disable) stops writes
+      GATEWAY_DISABLE: /run/determinity-switch/gateway.disable
+    volumes:
+      - ./etc:/etc/determinity/gateway:ro
+      - determinity-gateway-creds:/run/determinity-creds:ro
+      - determinity-gateway-state:/var/lib/determinity/gateway
+      - ${DETERMINITY_SWITCH_DIR:-/etc/determinity}:/run/determinity-switch:ro
+    networks:
+      agents:
+        ipv4_address: ${GATEWAY_AGENT_IP:-172.28.255.250}
+      upstream: {}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+
+volumes:
+  determinity-gateway-creds:
+    name: determinity-gateway-creds
+  determinity-gateway-state:
+    name: determinity-gateway-state
+
+networks:
+  agents:
+    external: true
+    name: ${AGENT_NETWORK:-trinity-agent-network}
+  upstream:
+    name: determinity-gateway-upstream
