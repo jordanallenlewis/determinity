@@ -114,6 +114,15 @@
           }
         }
       }
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "enforce",
+        "observe"
+      ],
+      "default": "enforce",
+      "description": "enforce: refuse what the allowlist does not allow. observe: log those requests as decision \"observe\" (would refuse) and let them through, for building the allowlist from real traffic. Observe never lets through private destinations, kill-switch or malformed requests."
     }
   }
 }

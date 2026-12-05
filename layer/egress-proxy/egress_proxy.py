@@ -42,14 +42,18 @@ DEFAULT_DISABLE = "/etc/determinity/egress-proxy.disable"
 MAX_HEAD = 16 * 1024
 LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 TOP_KEYS = {"listen", "clients", "audit_log", "block_private_destinations", "connect_timeout", "idle_timeout",
-            "max_connections", "disable_file"}
+            "max_connections", "disable_file", "mode"}
+MODES = ("enforce", "observe")
 CLIENT_KEYS = {"name", "sources", "allow", "ports", "private_ok"}
 EXTRA_PRIVATE = [ipaddress.ip_network("100.64.0.0/10")]  # CGNAT: not is_private on every Python version
 HOP_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "trailer", "upgrade"}
 
 
 class Refused(Exception):
-    def __init__(self, status, reason):
+    # policy=True: an allowlist decision that observe mode may let through. Private destinations, kill switch,
+    # malformed requests and port refusals are never let through.
+    def __init__(self, status, reason, policy=False):
+        self.policy = policy
         super().__init__(reason)
         self.status, self.reason = status, reason
 
@@ -145,6 +149,8 @@ def validate_config(cfg):
     for k in ("audit_log", "disable_file"):
         if k in cfg and not isinstance(cfg[k], str):
             errs.append("%s must be a string" % k)
+    if "mode" in cfg and cfg["mode"] not in MODES:
+        errs.append("mode must be one of %s" % ", ".join(MODES))
     if "block_private_destinations" in cfg and not isinstance(cfg["block_private_destinations"], bool):
         errs.append("block_private_destinations must be true or false")
     clients = cfg.get("clients")
@@ -230,20 +236,20 @@ class Policy:
         """Return (client entry, [(family, sockaddr)] to connect to). Raises Refused."""
         c = self.client_for(client_addr)
         if c is None:
-            raise Refused(403, "client %s is not in any clients entry" % client_addr)
+            raise Refused(403, "client %s is not in any clients entry" % client_addr, policy=True)
         if not isinstance(port, int) or port not in c.get("ports", [443]):
-            raise Refused(403, "port %s is not allowed for %s" % (port, c["name"]))
+            raise Refused(403, "port %s is not allowed for %s" % (port, c["name"]), policy=True)
         ip = parse_ip(host)
         if ip is not None:
             if not ip_allowed(ip, c["allow"]):
-                raise Refused(403, "IP literal %s is not allowlisted for %s" % (ip, c["name"]))
+                raise Refused(403, "IP literal %s is not allowlisted for %s" % (ip, c["name"]), policy=True)
             fam = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
             return c, [(fam, (str(ip), port))]
         name = normalize_name(host)
         if name is None:
             raise Refused(403, "host %r is not a DNS name" % host[:255])
         if not any(name_matches(name, p) for p in c["allow"] if not parse_ip(p) and "/" not in p):
-            raise Refused(403, "host %s is not on the allowlist for %s" % (name, c["name"]))
+            raise Refused(403, "host %s is not on the allowlist for %s" % (name, c["name"]), policy=True)
         try:
             addrs = self.resolver(name, port)
         except OSError as exc:
@@ -373,8 +379,14 @@ class Proxy:
             name = c["name"] if c else None
             if os.path.exists(self.disable_file):
                 raise Refused(503, "egress is switched off (kill switch)")
-            c, addrs = self.policy.decide(client, host, port)
-            name = c["name"]
+            try:
+                c, addrs = self.policy.decide(client, host, port)
+                name = c["name"]
+            except Refused as r:
+                if not (r.policy and self.cfg.get("mode") == "observe"):
+                    raise
+                addrs = self._observe_addrs(host, port)
+                self.log(client, name, method, host, port, "observe", "would refuse: " + r.reason)
             upstream = self._connect(addrs)
         except Refused as r:
             self.log(client, name, method, host, port, "refuse", r.reason)
@@ -401,6 +413,28 @@ class Proxy:
             pass
         finally:
             upstream.close()
+
+    def _observe_addrs(self, host, port):
+        """Observe mode lets a request the allowlist would refuse through, but never to a private address
+        (when block_private_destinations is on) and never to anything but a DNS name or a public IP literal."""
+        ip = parse_ip(host)
+        if ip is None:
+            if normalize_name(host) is None:
+                raise Refused(403, "host %r is not a DNS name" % host[:255])
+            try:
+                addrs = self.policy.resolver(normalize_name(host), port)
+            except OSError as exc:
+                raise Refused(502, "cannot resolve %s (%s)" % (host, type(exc).__name__))
+            if not addrs:
+                raise Refused(502, "%s has no address" % host)
+        else:
+            fam = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            addrs = [(fam, (str(ip), port))]
+        if self.cfg.get("block_private_destinations", True):
+            bad = [a[1][0] for a in addrs if is_private(ipaddress.ip_address(a[1][0].split("%")[0]))]
+            if bad:
+                raise Refused(403, "%s resolves to a private address (%s)" % (host, bad[0]))
+        return addrs
 
     def _connect(self, addrs):
         last = None
@@ -446,20 +480,51 @@ class Handler(socketserver.BaseRequestHandler):
         self.server.proxy.handle(self.request, self.client_address[0])
 
 
+def report(lines):
+    """Summarise proxy log lines (the JSON lines it prints): per client, each host:port with counts by decision,
+    and the allow entries observe mode says are missing. Returns a dict; main() prints it as JSON."""
+    seen = {}
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("component") != "egress-proxy" or "decision" not in rec:
+            continue
+        who = rec.get("client_name") or "client:%s" % rec.get("client")
+        key = "%s:%s" % (rec.get("host"), rec.get("port"))
+        d = seen.setdefault(who, {}).setdefault(key, {})
+        d[rec["decision"]] = d.get(rec["decision"], 0) + 1
+    out = {}
+    for who, targets in sorted(seen.items()):
+        missing = sorted({k.rsplit(":", 1)[0] for k, v in targets.items() if v.get("observe")})
+        ports = sorted({int(k.rsplit(":", 1)[1]) for k, v in targets.items() if v.get("observe") and k.rsplit(":", 1)[1].isdigit()})
+        out[who] = {"targets": dict(sorted(targets.items())), "suggest_allow": missing, "suggest_ports": ports}
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="HTTP CONNECT/forward proxy with a per-client FQDN allowlist.")
     ap.add_argument("--config", default=os.environ.get("EGRESS_PROXY_CONFIG", DEFAULT_CONFIG))
     ap.add_argument("--check", action="store_true", help="validate the config, print a summary, exit")
     ap.add_argument("--decide", nargs=3, metavar=("CLIENT_IP", "HOST", "PORT"),
                     help="print the decision for one request (resolves names; connects to nothing), exit")
+    ap.add_argument("--report", metavar="LOGFILE",
+                    help="summarise a proxy log (its JSON lines; '-' for stdin): hosts per client and, from observe "
+                         "mode, the allow entries that are missing; exit")
     a = ap.parse_args(argv)
+    if a.report:
+        fh = sys.stdin if a.report == "-" else open(a.report, encoding="utf-8", errors="replace")
+        with fh:
+            print(json.dumps(report(fh), indent=1, sort_keys=True))
+        return 0
     try:
         cfg = load_config(a.config)
     except (OSError, ValueError) as exc:
         print("egress-proxy: bad config %s: %s" % (a.config, exc), file=sys.stderr)
         return 2
     if a.check:
-        print("clients: %d, sources: %d, allow patterns: %d, listen %s:%d" % (
+        print("mode: %s, clients: %d, sources: %d, allow patterns: %d, listen %s:%d" % (cfg.get("mode", "enforce"),
             len(cfg["clients"]), sum(len(c["sources"]) for c in cfg["clients"]),
             sum(len(c["allow"]) for c in cfg["clients"]), cfg["listen"]["host"], cfg["listen"]["port"]))
         return 0

@@ -331,5 +331,80 @@ class SocketTest(unittest.TestCase):
         self.assertTrue(audit.verify([self.audit_path])["ok"])
 
 
+class ObserveMode(SocketTest):
+    """observe: the allowlist logs instead of refusing; private destinations, the kill switch and malformed
+    requests are still refused."""
+
+    def use(self, block_private):
+        self.proxy.cfg = dict(self.proxy.cfg, mode="observe", block_private_destinations=block_private)
+
+    def test_off_list_host_passes_and_is_logged_as_observe(self):
+        self.use(block_private=False)
+        s, head = self.tunnel("denied.test")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+        s.sendall(b"x")
+        self.assertEqual(s.recv(100), b"UPSTREAM:x")
+        s.close()
+        recs = self.logs()
+        self.assertEqual(recs[0]["decision"], "observe")
+        self.assertIn("would refuse: host denied.test is not on the allowlist", recs[0]["reason"])
+        self.assertEqual(recs[1]["decision"], "allow")
+
+    def test_off_list_port_passes_in_observe(self):
+        self.use(block_private=False)
+        out = self.send(("GET http://denied.test:%d/ HTTP/1.1\r\nHost: denied.test\r\n\r\n" % self.up.port).encode())
+        self.assertTrue(out.startswith(b"UPSTREAM:GET / HTTP/1.1"), out)
+
+    def test_private_destination_still_refused(self):
+        self.use(block_private=True)
+        out = self.send(("CONNECT denied.test:%d HTTP/1.1\r\n\r\n" % self.up.port).encode())
+        self.assertTrue(out.startswith(b"HTTP/1.1 403"), out)
+        self.assertIn("private address", self.logs()[-1]["reason"])
+        self.assertEqual(self.up.received, [])
+
+    def test_unresolvable_refused(self):
+        self.use(block_private=False)
+        out = self.send(("CONNECT nowhere.test:%d HTTP/1.1\r\n\r\n" % self.up.port).encode())
+        self.assertTrue(out.startswith(b"HTTP/1.1 502"), out)
+
+    def test_kill_switch_still_refuses(self):
+        self.use(block_private=False)
+        open(self.disable, "w").close()
+        s, head = self.tunnel("denied.test")
+        s.close()
+        self.assertTrue(head.startswith(b"HTTP/1.1 503"), head)
+
+    def test_bad_requests_still_refused(self):
+        self.use(block_private=False)
+        self.assertTrue(self.send(b"garbage\r\n\r\n").startswith(b"HTTP/1.1 400"))
+
+
+class Report(unittest.TestCase):
+    def test_report_lists_missing_allow_entries(self):
+        lines = [json.dumps(r) for r in (
+            {"component": "egress-proxy", "client": "10.0.0.5", "client_name": "all", "host": "a.example.com", "port": 443, "decision": "allow"},
+            {"component": "egress-proxy", "client": "10.0.0.5", "client_name": "all", "host": "new.example.org", "port": 443, "decision": "observe"},
+            {"component": "egress-proxy", "client": "10.0.0.5", "client_name": "all", "host": "new.example.org", "port": 443, "decision": "allow"},
+            {"component": "egress-proxy", "client": "10.0.0.9", "client_name": None, "host": "x.example.net", "port": 8443, "decision": "observe"},
+            {"component": "egress-proxy", "event": "listening"},
+        )] + ["not json"]
+        r = ep.report(lines)
+        self.assertEqual(r["all"]["suggest_allow"], ["new.example.org"])
+        self.assertEqual(r["all"]["targets"]["new.example.org:443"], {"observe": 1, "allow": 1})
+        self.assertEqual(r["client:10.0.0.9"]["suggest_ports"], [8443])
+
+    def test_mode_validated(self):
+        self.assertIn("mode must be one of enforce, observe", ep.validate_config(cfg([{"name": "a", "sources": ["10.0.0.0/8"], "allow": []}], mode="learn")))
+        self.assertEqual(ep.validate_config(cfg([{"name": "a", "sources": ["10.0.0.0/8"], "allow": []}], mode="observe")), [])
+
+    def test_report_cli(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+            fh.write(json.dumps({"component": "egress-proxy", "client": "1.2.3.4", "client_name": "c", "host": "h.example.com", "port": 443, "decision": "observe"}) + "\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ep.main(["--report", fh.name]), 0)
+        self.assertEqual(json.loads(out.getvalue())["c"]["suggest_allow"], ["h.example.com"])
+
+
 if __name__ == "__main__":
     unittest.main()

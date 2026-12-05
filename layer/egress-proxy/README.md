@@ -23,6 +23,19 @@ decision, reason`. With `audit_log` set, each decision is also appended to a has
 (`lib/audit.py`, `../audit`). Kill switch: `/etc/determinity/egress-proxy.disable` refuses everything (503), checked on
 every request. `SIGHUP` (`systemctl reload`) reloads the config; a bad config is reported and the old one kept.
 
+## Observe mode: build the allowlist from real traffic
+
+Set `"mode": "observe"` to roll out without breaking agents. Each request the allowlist would refuse is logged with
+decision `observe` and the reason (`would refuse: ...`), then let through. Private destinations (when
+`block_private_destinations` is on), the kill switch and malformed requests are still refused. After a few days:
+
+```
+egress_proxy.py --report /var/log/determinity/egress-proxy.jsonl   # per client: hosts, counts, suggest_allow
+```
+
+Add the `suggest_allow` entries you accept to the config, set `"mode": "enforce"` (or remove the key), and reload.
+Then apply the firewall so traffic cannot skip the proxy.
+
 ## Why
 
 The gateway removes credentials from agents, but an agent with open internet egress can still send what it reads
