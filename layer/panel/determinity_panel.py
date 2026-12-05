@@ -177,9 +177,10 @@ def panel_attestation(cfg):
     rows = [[r.get("control", ""), r.get("id", ""), r.get("target", ""), str(r.get("status", "")).upper(), short(r.get("evidence"))]
             for r in probes[:200]]
     hist = list(reversed(reps))
-    chart = {"type": "stacked_bar", "labels": [ts_label(r.get("generated_at"))[5:16] for r in hist],
-             "series": [{"name": k, "values": [r.get("counts", {}).get(k, 0) for r in hist]} for k in ("pass", "fail", "skip")]}
-    events = [{"time": r.get("generated_at"), "title": "%s on %s" % (str(r.get("result", "?")).upper(), r.get("host", "?")),
+    chart = {"type": "stacked_bar", "labels": [r.get("generated_at") for r in hist],
+             "series": [{"label": k, "color": c, "data": [r.get("counts", {}).get(k, 0) for r in hist]}
+                        for k, c in (("pass", "#16a34a"), ("fail", "#dc2626"), ("skip", "#9ca3af"))]}
+    events = [{"ts": r.get("generated_at"), "label": "%s on %s" % (str(r.get("result", "?")).upper(), r.get("host", "?")),
                "detail": "%(pass)d pass, %(fail)d fail, %(skip)d skip" % {"pass": r.get("counts", {}).get("pass", 0),
                                                                           "fail": r.get("counts", {}).get("fail", 0),
                                                                           "skip": r.get("counts", {}).get("skip", 0)}}

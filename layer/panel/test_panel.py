@@ -125,7 +125,7 @@ class Panels(unittest.TestCase):
         self.assertEqual(out["updated_at"], "2026-12-05T10:00:00Z")
         self.assertEqual(len(block(out, "history")["payload"]["events"]), 2)
         chart = block(out, "trend")["payload"]
-        self.assertEqual(chart["series"][1]["values"], [1, 0])  # fail counts, oldest first
+        self.assertEqual((chart["series"][1]["label"], chart["series"][1]["data"]), ("fail", [1, 0]))  # fail counts, oldest first
         rows = block(out, "probes")["payload"]["rows"]
         self.assertEqual(rows[0][1], "egress-deny")
 
