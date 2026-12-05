@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for egress_proxy.py: host matching, client selection, config validation (and agreement with
 config.schema.json), and a local socket test of CONNECT and forward requests. Run: python3 test_egress_proxy.py"""
+import contextlib
 import io
 import json
 import os
@@ -185,12 +186,15 @@ class Config(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
             json.dump(cfg([{"name": "a", "sources": ["172.28.0.0/16"], "allow": ["203.0.113.9"]}]), fh)
         self.addCleanup(os.remove, fh.name)
-        self.assertEqual(ep.main(["--config", fh.name, "--check"]), 0)
-        self.assertEqual(ep.main(["--config", fh.name, "--decide", "172.28.0.2", "203.0.113.9", "443"]), 0)
-        self.assertEqual(ep.main(["--config", fh.name, "--decide", "172.28.0.2", "203.0.113.10", "443"]), 1)
-        with open(fh.name, "w") as out:
-            out.write("{}")
-        self.assertEqual(ep.main(["--config", fh.name, "--check"]), 2)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            self.assertEqual(ep.main(["--config", fh.name, "--check"]), 0)
+            self.assertEqual(ep.main(["--config", fh.name, "--decide", "172.28.0.2", "203.0.113.9", "443"]), 0)
+            self.assertEqual(ep.main(["--config", fh.name, "--decide", "172.28.0.2", "203.0.113.10", "443"]), 1)
+            with open(fh.name, "w") as out:
+                out.write("{}")
+            self.assertEqual(ep.main(["--config", fh.name, "--check"]), 2)
+        self.assertIn('"decision": "refuse"', buf.getvalue())
 
 
 class Upstream(threading.Thread):
