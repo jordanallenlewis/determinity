@@ -161,6 +161,25 @@ class AuditTest(unittest.TestCase):
         h.spit(self.path, "not json\n")
         self.assertBroken(1, "not valid JSON")
 
+    def test_optional_detail_is_hashed_and_mixes_with_plain_events(self):
+        self.fill(1)
+        self.w.write(actor="agent:a", agent="a", action="invoke m", decision="allow", upstream_status=200,
+                     detail={"model": "m", "input_tokens": 12, "client_aborted": False, "reason": None})
+        self.fill(1)
+        evs = [json.loads(x) for x in self.lines()]
+        self.assertNotIn("detail", evs[0])
+        self.assertEqual(evs[1]["detail"]["input_tokens"], 12)
+        self.assertTrue(audit.verify([self.path])["ok"])
+        evs[1]["detail"]["input_tokens"] = 1          # editing a detail value breaks the chain
+        self.put([json.dumps(e) + "\n" for e in evs])
+        self.assertBroken(2, "hash does not match")
+
+    def test_bad_detail_is_refused(self):
+        for bad in ({"Bad-Key": 1}, {"k": [1]}, {"k": 1.5}, {"k%d" % i: i for i in range(40)}):
+            with self.assertRaises(audit.AuditError):
+                self.w.write(actor="a", action="x", decision="allow", detail=bad)
+        self.assertEqual(h.slurp(self.path) if os.path.exists(self.path) else "", "")
+
     def test_extra_field_detected(self):
         self.fill(1)
         ev = json.loads(self.lines()[0])

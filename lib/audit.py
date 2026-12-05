@@ -16,6 +16,13 @@ Event schema (one JSON object per line, UTF-8, keys exactly these):
   prev_hash        the previous event's hash; "0" * 64 for the first event of a chain
   hash             sha256 hex of the canonical JSON of every other field (prev_hash included)
 
+Optional field (absent unless the writer sets it, so events without it hash exactly as before):
+
+  detail           a flat JSON object of component-specific facts, for
+                   example the model gateway's mapped model, latency and token counts: integers, short strings,
+                   booleans or null (no floats, so the canonical JSON is stable). Keys match [a-z0-9_]{1,32},
+                   at most 32 of them. When present it is covered by hash like every other field.
+
 Canonical JSON: sort_keys, separators (",", ":"), ensure_ascii=False, UTF-8. Because each hash covers prev_hash,
 editing, deleting, inserting or reordering any line breaks the chain at that line; verify() names the first one.
 Truncating the tail cannot be seen from the file alone: compare the last hash with a copy shipped off the host
@@ -41,7 +48,10 @@ FIELDS = ("ts", "actor", "agent", "component", "action", "params_sha256", "decis
 GENESIS = "0" * 64
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
+OPTIONAL_FIELDS = ("detail",)
 MAX_FIELD = 1024  # characters per string field; longer values are cut with a marker
+DETAIL_KEY = re.compile(r"[a-z0-9_]{1,32}")
+MAX_DETAIL_KEYS = 32
 _SENTINEL = object()
 
 
@@ -61,7 +71,11 @@ def params_sha256(params):
 
 
 def event_hash(event):
-    return hashlib.sha256(canonical({k: event.get(k) for k in FIELDS if k != "hash"})).hexdigest()
+    body = {k: event.get(k) for k in FIELDS if k != "hash"}
+    for k in OPTIONAL_FIELDS:
+        if k in event:
+            body[k] = event[k]
+    return hashlib.sha256(canonical(body)).hexdigest()
 
 
 def now_ts(t=None):
@@ -80,7 +94,7 @@ def check_event(ev):
     """Return None if ev is a well-formed event (hash not checked here), else the reason."""
     if not isinstance(ev, dict):
         return "not a JSON object"
-    keys = set(ev)
+    keys = set(ev) - {k for k in OPTIONAL_FIELDS if k in ev}
     if keys != set(FIELDS):
         missing, extra = sorted(set(FIELDS) - keys), sorted(keys - set(FIELDS))
         return "fields differ from the schema (missing %s, extra %s)" % (missing or "none", extra or "none")
@@ -100,11 +114,31 @@ def check_event(ev):
     for k in ("prev_hash", "hash"):
         if not isinstance(ev[k], str) or not HEX64.fullmatch(ev[k]):
             return "%s must be 64 hex characters" % k
+    if "detail" in ev:
+        d = ev["detail"]
+        if not isinstance(d, dict) or len(d) > MAX_DETAIL_KEYS:
+            return "detail must be an object with at most %d keys" % MAX_DETAIL_KEYS
+        for k, v in d.items():
+            if not DETAIL_KEY.fullmatch(k):
+                return "detail key %r must match [a-z0-9_]{1,32}" % k[:40]
+            if v is not None and not isinstance(v, (str, int, bool)):
+                return "detail.%s must be an integer, string, boolean or null" % k
+            if isinstance(v, str) and len(v) > MAX_FIELD:
+                return "detail.%s is longer than %d characters" % (k, MAX_FIELD)
     return None
 
 
+def _clip_detail(detail):
+    if detail is None:
+        return None
+    out = {}
+    for k, v in detail.items():
+        out[k] = _clip(v) if isinstance(v, str) else v  # other types are checked, never coerced
+    return out
+
+
 def make_event(prev_hash, component, actor, action, decision, agent=None, params=_SENTINEL, params_hash=None,
-               ask_id=None, answerer=None, upstream_status=None, ts=None):
+               ask_id=None, answerer=None, upstream_status=None, ts=None, detail=None):
     ev = {
         "ts": ts or now_ts(), "actor": _clip(actor) or "-", "agent": _clip(agent), "component": _clip(component),
         "action": _clip(action) or "-", "decision": _clip(decision),
@@ -113,6 +147,8 @@ def make_event(prev_hash, component, actor, action, decision, agent=None, params
         "upstream_status": int(upstream_status) if upstream_status is not None else None,
         "prev_hash": prev_hash,
     }
+    if detail is not None:
+        ev["detail"] = _clip_detail(detail)
     ev["hash"] = event_hash(ev)
     bad = check_event(ev)
     if bad:

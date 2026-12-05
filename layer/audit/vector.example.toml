@@ -10,6 +10,8 @@ type = "file"
 include = [
   "/var/lib/determinity/gateway/audit.jsonl",
   "/var/lib/determinity/egress-proxy/audit.jsonl",
+  # the model gateway's state volume (docker volume inspect determinity-model-gateway-state for the path)
+  "/var/lib/docker/volumes/determinity-model-gateway-state/_data/audit.jsonl",
   "/var/lib/determinity-addon/panic-audit.jsonl",
 ]
 read_from = "beginning"
