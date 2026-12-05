@@ -288,6 +288,34 @@ exit 0''' % self.log)
         self.assertEqual(self.calls(), [])
         self.assertIn("+ docker build", r.stdout)
 
+    def test_browser_profile_bakes_chrome_libraries(self):
+        r = self.build("--profile", "browser")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        c = self.calls()[0]
+        self.assertIn("PROFILES=browser", c)
+        for lib in ("libnss3", "libglib2.0-0", "libgbm1", "libasound2"):
+            self.assertIn(lib, c)
+
+    def test_k8s_profile_sets_kubectl_unless_given(self):
+        r = self.build("--profile", "k8s")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("KUBECTL_VERSION=v1.30.5", self.calls()[0])
+        os.remove(self.log)
+        r = self.build("--profile", "k8s", "--build-arg", "KUBECTL_VERSION=v1.31.4")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("KUBECTL_VERSION=v1.31.4", self.calls()[0])
+        self.assertNotIn("v1.30.5", self.calls()[0])
+
+    def test_unknown_profile_refused_before_building(self):
+        r = self.build("--profile", "gpu")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("unknown --profile", r.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_profiles_never_replace_the_default_packages(self):
+        df = slurp(os.path.join(os.path.dirname(BUILD), "Dockerfile"))
+        self.assertIn("${EXTRA_APT_PACKAGES} ${PROFILE_APT_PACKAGES}", df)
+
     def test_record(self):
         rec = os.path.join(self.bin, "rec.json")
         r = self.build("--record", rec)

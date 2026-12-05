@@ -2,7 +2,7 @@
 # Build the determinity hardened agent image and print its digest.
 #
 #   ./build.sh [--base-tag TAG] [--base-image REF] [--tag NAME:TAG] [--as-latest] [--push REPO]
-#              [--build-arg KEY=VALUE]... [--record FILE] [--force] [--dry-run]
+#              [--profile NAME]... [--build-arg KEY=VALUE]... [--record FILE] [--force] [--dry-run]
 #
 #   --base-tag     upstream agent base tag (default: release.json tested_upstream.tag). A tag that is not in
 #                  release.json supported_upstream_tags is refused unless --force (same contract as install.sh).
@@ -13,6 +13,9 @@
 #                  The previous :latest is kept as trinity-agent-base:stock-<id12> first, unless it already is
 #                  a determinity image, so it can be restored (see README, Undo).
 #   --push REPO    also push to REPO:<base-tag>-determinity and print the registry digest
+#   --profile NAME bake a tool set in at build time (repeatable; agents cannot install packages at runtime):
+#                    browser  shared libraries headless Chrome/Chromium needs (puppeteer, playwright)
+#                    k8s      kubectl (KUBECTL_VERSION, default v1.30.5), verified against its published sha256
 #   --no-pull      do not pass --pull (implied when --base-image has no registry path, i.e. a local image)
 #   --record FILE  write a JSON build record (base, tags, image id, registry digest)
 #   --dry-run      print the docker commands, run nothing
@@ -44,6 +47,7 @@ force=0
 dry=0
 no_pull=0
 build_args=()
+profiles=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --base-tag) base_tag=$2; shift 2 ;;
@@ -56,6 +60,7 @@ while [ $# -gt 0 ]; do
     --force) force=1; shift ;;
     --dry-run) dry=1; shift ;;
     --no-pull) no_pull=1; shift ;;
+    --profile) profiles+=("$2"); shift 2 ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "build.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -74,6 +79,19 @@ case " $supported " in
      fi ;;
 esac
 [ -n "$tag" ] || tag="trinity-agent-base:${base_tag}-determinity"
+
+# Profiles: package sets for agents that need more than the base tools. Debian 12 (bookworm) names.
+profile_pkgs=""
+profile_names=""
+for p in ${profiles[@]+"${profiles[@]}"}; do
+  case "$p" in
+    browser) profile_pkgs="$profile_pkgs libglib2.0-0 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2 libx11-xcb1 libxshmfence1 fonts-liberation" ;;
+    k8s) case " ${build_args[*]-} " in *" KUBECTL_VERSION="*) ;; *) build_args+=(--build-arg "KUBECTL_VERSION=v1.30.5") ;; esac ;;
+    *) echo "build.sh: unknown --profile: '$p' (known: browser, k8s)" >&2; exit 2 ;;
+  esac
+  profile_names="${profile_names:+$profile_names,}$p"
+done
+[ -z "$profile_names" ] || build_args+=(--build-arg "PROFILE_APT_PACKAGES=${profile_pkgs# }" --build-arg "PROFILES=$profile_names")
 
 run() {
   printf '+'; printf ' %q' "$@"; printf '\n'
