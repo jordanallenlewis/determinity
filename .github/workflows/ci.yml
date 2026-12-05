@@ -29,5 +29,6 @@ jobs:
           bash -n layer/agent-image/build.sh
           sh -n layer/agent-image/determinity-selftest
           sh -n layer/agent-image/determinity-entry
+          bash -n tests/bypass/run-bypass.sh
       - name: Tests
         run: ci/run-tests.sh
