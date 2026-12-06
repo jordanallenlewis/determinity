@@ -58,7 +58,9 @@ Rules (each has a test in test_gw_kubectl.py; the ids are stable so a refusal na
   KR9  output formats in "refuse_formats" (default: none) are refused.
   KR10 describe prints rendered text the gateway cannot filter by structure (the env of every container of pods
        and of every pod template, annotations of every kind), so it is refused unless the policy lists the
-       resource type in "describe_resources" (default: none). Pods and every kind that carries a pod template
+       resource type in "describe_resources" (default: none). The whole type is compared: a group- or
+       version-qualified spelling (services.serving.knative.dev, services.v1) is refused even when its plural is
+       listed. Pods and every kind that carries a pod template
        (deployments, replicasets, statefulsets, daemonsets, jobs, cronjobs, replicationcontrollers, podtemplates),
        secrets and configmaps can never be listed. A listed kind still prints its annotations: list only kinds
        whose annotations hold nothing secret. Use get -o json (filtered) or events for pods.
@@ -465,7 +467,8 @@ def check_command(cmd, policy=None):
         if verb == "describe":
             allowed = {r.lower() for r in policy.get("describe_resources", DEFAULTS["describe_resources"])} - POD_KINDS
             # kubectl describe TYPE[,TYPE] NAME... or TYPE/NAME...: names after a bare type are not types
-            kinds = [base for _, base in _kinds(pos if any("/" in p for p in pos) else pos[:1])]
+            # the whole type, not the part before the first dot: services.serving.knative.dev is not services
+            kinds = [item.split("/", 1)[0] for item, _ in _kinds(pos if any("/" in p for p in pos) else pos[:1])]
             if not kinds:
                 raise _err("KR10", "describe needs a resource type")
             for base in kinds:

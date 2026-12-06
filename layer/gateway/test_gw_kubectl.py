@@ -247,6 +247,14 @@ class Policy(unittest.TestCase):
         self.ok(["describe", "nodes", "n1"], policy)
         self.ok(["describe", "svc/web"], policy)
         self.bad(["describe", "pods"], "KR10", policy)  # never, even when listed
+        # review r3 (principal, gw_kubectl.py:451): the whole type is compared, not the part before the first dot
+        policy = {"targets": TARGETS, "describe_resources": ["services"]}
+        self.ok(["describe", "services", "web"], policy)
+        self.ok(["describe", "services/web"], policy)
+        for cmd in (["describe", "services.serving.knative.dev", "hello"], ["describe", "services.v1.serving.knative.dev", "hello"],
+                    ["describe", "services.serving.knative.dev/hello"], ["describe", "services/web", "services.serving.knative.dev/hello"],
+                    ["describe", "services.v1", "web"], ["describe", "svc", "web"]):
+            self.bad(cmd, "KR10", policy)
         action = {"type": "exec", "argv": ["/k", "--kubeconfig={cred:k}", "--request-timeout=5s", "{cmd}"],
                   "params": {"cmd": {"type": "list"}}}
         self.assertTrue(K.validate_policy({"describe_resources": ["nodes", "services"]}, action))
