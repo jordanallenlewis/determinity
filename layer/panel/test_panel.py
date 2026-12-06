@@ -690,6 +690,34 @@ class TrinityCalls(unittest.TestCase):
         finally:
             fake.close()
 
+    def test_container_names_are_published_under_the_trinity_agent_name(self):
+        # determinity-attest records agents by container name (agent-<name>); Trinity knows them as <name>
+        rep = report("2026-12-06T11:00:00Z", "fail", 1)
+        for p in rep["probes"]:
+            if p["target"] == "ops-bot":
+                p["target"] = "agent-ops-bot"
+        rep["agents"][0]["name"] = "agent-ops-bot"
+        wjson(self.cfg["attest_dir"] + "/attest-20261206T110000Z.json", rep)
+        fake = FakeTrinity(answer={"id": "r1"})
+        try:
+            self.cfg["trinity_url"] = fake.url
+            self.assertEqual(dp.publish_attestation(self.cfg, "test-token")["published"], ["ops-bot"])
+            body = fake.calls[0]["body"]
+            self.assertEqual(body["agent_name"], "ops-bot")
+            self.assertEqual(body["payload"]["counts"], {"pass": 1, "fail": 1, "skip": 0})
+        finally:
+            fake.close()
+
+    def test_the_agent_panel_finds_an_agent_recorded_by_container_name(self):
+        rep = report("2026-12-06T11:00:00Z", "fail", 1)
+        for p in rep["probes"]:
+            if p["target"] == "ops-bot":
+                p["target"] = "agent-ops-bot"
+        rep["agents"][0]["name"] = "agent-ops-bot"
+        wjson(self.cfg["attest_dir"] + "/attest-20261206T110000Z.json", rep)
+        out = dp.panel_agent_attestation(self.cfg, "ops-bot")
+        self.assertIn("2 probe(s), 1 failing", out["summary"])
+
     def test_without_a_trinity_url_nothing_is_sent(self):
         self.assertIn("DP_TRINITY_URL", dp.publish_attestation(self.cfg, "test-token")["skipped"])
 

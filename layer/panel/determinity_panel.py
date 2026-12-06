@@ -726,8 +726,9 @@ def panel_agent_attestation(cfg, agent):
     if not reps:
         return {"blocks": [{"id": "none", "kind": "markdown", "payload": {"markdown": "No attestation report yet."}}]}
     rep = reps[0]
-    mine = [r for r in rep["probes"] if r.get("target") == agent]
-    info = next((a for a in rep.get("agents", []) if isinstance(a, dict) and a.get("name") == agent), None)
+    names = (agent, TRINITY_CONTAINER_PREFIX + agent)  # Trinity sends <name>; the attestation may record agent-<name>
+    mine = [r for r in rep["probes"] if r.get("target") in names]
+    info = next((a for a in rep.get("agents", []) if isinstance(a, dict) and a.get("name") in names), None)
     if not mine and info is None:
         return {"updated_at": rep.get("generated_at"), "summary": "%s was not in the latest attestation." % agent,
                 "blocks": []}
@@ -779,6 +780,15 @@ def trinity_post(cfg, token, path, body, timeout=5):
         return 0, None
 
 
+TRINITY_CONTAINER_PREFIX = "agent-"  # Trinity names an agent's container agent-<name>
+
+
+def trinity_agent_name(name):
+    """The Trinity agent name for an attested target: determinity-attest records containers (agent-<name>)."""
+    name = str(name or "")
+    return name[len(TRINITY_CONTAINER_PREFIX):] if name.startswith(TRINITY_CONTAINER_PREFIX) else name
+
+
 def attestation_reports_for_trinity(rep):
     """One Trinity report per attested agent: that agent's result and failures."""
     out = []
@@ -787,6 +797,7 @@ def attestation_reports_for_trinity(rep):
         if not name:
             continue
         mine = [r for r in rep.get("probes", []) if r.get("target") == name]
+        name = trinity_agent_name(name)
         counts = {k: sum(1 for r in mine if r.get("status") == k) for k in ("pass", "fail", "skip")}
         result = "fail" if counts["fail"] else "pass"
         out.append({"agent_name": str(name)[:64], "report_type": "attestation.summary",
