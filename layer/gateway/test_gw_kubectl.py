@@ -247,6 +247,7 @@ class Policy(unittest.TestCase):
         self.ok(["describe", "nodes", "n1"], policy)
         self.ok(["describe", "svc/web"], policy)
         self.bad(["describe", "pods"], "KR10", policy)  # never, even when listed
+        self.bad(["describe", "nodes/x", "pod/y"], "KR10", policy)  # review r3 (lead L1): every TYPE/NAME is checked
         # review r3 (principal, gw_kubectl.py:451): the whole type is compared, not the part before the first dot
         policy = {"targets": TARGETS, "describe_resources": ["services"]}
         self.ok(["describe", "services", "web"], policy)
