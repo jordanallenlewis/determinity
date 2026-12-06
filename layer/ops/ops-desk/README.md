@@ -12,7 +12,7 @@ matching rule in `rules.json`:
 | `route` | Moves the item with the admin readdress call (`POST .../readdress`, `to: "rule"` or `"admin"`) |
 | `keep-for-human` | Nothing. The item stays |
 
-Rules match on `type`, `priority`, `agent`, `title_regex` and `min_age_minutes`. No match
+Rules match on `type`, `priority`, `agent`, `title_regex` and `min_age_minutes`; any other key under `match` rejects the rules file at load (exit 1), so a typo never widens a rule. No match
 means `keep-for-human`. In code, and not only in config: any item of type `approval`, or
 carrying a gate or proposal, is always `keep-for-human`, and a verdict is applied only if it
 is in `allowed_verdicts` (default: only `auto-resolve`).

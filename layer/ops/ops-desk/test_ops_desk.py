@@ -40,6 +40,18 @@ class Tests(unittest.TestCase):
     def test_example_rules_valid(self):
         od.validate_rules(RULES)
 
+    def test_unknown_match_key_rejects_the_rules_file(self):
+        bad = [{"name": "typo", "match": {"prio": "low"}, "verdict": "auto-resolve"}]
+        with self.assertRaises(ValueError) as cm:
+            od.validate_rules(bad)
+        self.assertIn("unknown match key(s) ['prio']", str(cm.exception))
+        with tempfile.TemporaryDirectory() as d:
+            cfg, rules = os.path.join(d, "config.json"), os.path.join(d, "rules.json")
+            json.dump({}, open(cfg, "w"))
+            json.dump({"rules": bad}, open(rules, "w"))
+            os.environ.pop("TRINITY_TOKEN_FILE", None)
+            self.assertEqual(od.main(["--config", cfg, "--rules", rules]), 1)  # fails closed, nothing matched
+
     def test_old_low_alert_auto_resolves(self):
         v, rule, _ = od.classify(item(), RULES, ALLOW, NOW)
         self.assertEqual((v, rule["name"]), ("auto-resolve", "old-low-alerts"))
