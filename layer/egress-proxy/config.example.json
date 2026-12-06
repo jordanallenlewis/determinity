@@ -12,6 +12,7 @@
   "clients": [
     {
       "name": "all-agents",
+      "_routed_by_host_header": "pypi.org, files.pythonhosted.org and *.githubusercontent.com are served by Fastly, which routes by the encrypted HTTP Host header. The proxy checks the SNI, not the Host, so a tunnel to one of these names can reach other sites on Fastly (Host: www.reddit.com through pypi.org returns Reddit). Accept that, or serve them from an internal mirror and remove them here. See README, Limits.",
       "sources": [
         "172.28.0.0/16"
       ],

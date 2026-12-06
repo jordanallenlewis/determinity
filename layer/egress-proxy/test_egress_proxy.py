@@ -151,6 +151,17 @@ class Config(unittest.TestCase):
         with open(os.path.join(HERE, "config.example.json")) as fh:
             self.assertEqual(ep.validate_config(json.load(fh)), [])
 
+    def test_example_marks_names_a_cdn_routes_by_host(self):
+        # review r2 (principal egress_proxy.py:497): the SNI check binds the TLS name only; Fastly routes by the
+        # encrypted Host header, so these names reach other sites there. The example must say so where it lists them.
+        fronted = ("pypi.org", "files.pythonhosted.org", "*.githubusercontent.com")
+        with open(os.path.join(HERE, "config.example.json")) as fh:
+            cfg = json.load(fh)
+        for c in cfg["clients"]:
+            for name in fronted:
+                if name in c["allow"]:
+                    self.assertIn(name, c.get("_routed_by_host_header", ""), c["name"])
+
     def test_schema_agrees_with_validator(self):
         with open(os.path.join(HERE, "config.schema.json")) as fh:
             schema = json.load(fh)
@@ -199,15 +210,16 @@ class Config(unittest.TestCase):
         self.assertIn('"decision": "refuse"', buf.getvalue())
 
 
-def client_hello(sni=None, records=1, names=None):
-    """A minimal TLS 1.2/1.3-shaped ClientHello, optionally split over several records."""
+def client_hello(sni=None, records=1, names=None, extra=b""):
+    """A minimal TLS 1.2/1.3-shaped ClientHello, optionally split over several records; extra = raw extensions
+    appended after the others."""
     exts = b""
     entries = [b"\x00" + len(n.encode()).to_bytes(2, "big") + n.encode() for n in (names or ([sni] if sni else []))]
     if entries:
         lst = b"".join(entries)
         lst = len(lst).to_bytes(2, "big") + lst
         exts += b"\x00\x00" + len(lst).to_bytes(2, "big") + lst
-    exts += b"\x00\x0b\x00\x02\x01\x00"
+    exts += b"\x00\x0b\x00\x02\x01\x00" + extra
     body = b"\x03\x03" + bytes(32) + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + len(exts).to_bytes(2, "big") + exts
     hs = b"\x01" + len(body).to_bytes(3, "big") + body
     step = -(-len(hs) // records)
@@ -244,6 +256,19 @@ class ClientHello(unittest.TestCase):
                     b"\x16\x03\x01\x00\x00"):
             with self.assertRaises(ValueError):
                 ep.parse_client_hello(bad)
+
+    def test_duplicate_extension_refused(self):
+        # review r2 (lead N3): with two server_name extensions the proxy would read one name and the server another
+        def sni_ext(name):
+            entry = b"\x00" + len(name).to_bytes(2, "big") + name
+            lst = len(entry).to_bytes(2, "big") + entry
+            return b"\x00\x00" + len(lst).to_bytes(2, "big") + lst
+        for extra in (sni_ext(b"pastebin.com"), sni_ext(b"a.example.com"), b"\x00\x0b\x00\x02\x01\x00"):
+            with self.assertRaises(ValueError) as cm:
+                ep.parse_client_hello(client_hello("a.example.com", extra=extra))
+            self.assertIn("duplicate", str(cm.exception))
+        self.assertEqual(ep.parse_client_hello(client_hello("a.example.com", extra=b"\x00\x17\x00\x00"))[0],
+                         "a.example.com")
 
 
 class Upstream(threading.Thread):
