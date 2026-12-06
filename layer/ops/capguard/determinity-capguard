@@ -171,6 +171,8 @@ def run(cfg, api, state_path, now=None):
             try:
                 set_schedule(api, s, False)
                 ledger[s["id"]] = {"agent": s["agent_name"], "name": s["name"], "paused_at": now_iso}
+                # saved after every pause: a failure further on must not lose what is already paused
+                save_state(state_path, state)
                 log(f"paused {s['agent_name']}/{s['name']}")
             except urllib.error.HTTPError as exc:  # not recorded: we did not pause it
                 log(f"pause failed {s['agent_name']}/{s['name']}: HTTP {exc.code}")
@@ -188,6 +190,7 @@ def run(cfg, api, state_path, now=None):
             try:
                 set_schedule(api, by_id[sid], True)
                 ledger.pop(sid)
+                save_state(state_path, state)
                 log(f"restored {entry['agent']}/{entry['name']}")
             except urllib.error.HTTPError as exc:  # stays in the ledger, retried next run
                 log(f"restore failed {entry['agent']}/{entry['name']}: HTTP {exc.code}")
