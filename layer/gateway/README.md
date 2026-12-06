@@ -73,7 +73,7 @@ item must match `item_pattern` and no `deny_patterns`, and flags are refused in 
 ### kubectl read-only policy (an action-level validator)
 
 `"validate": {"kubectl": {"targets": [{"context": "example-context", "namespace": "example-app"}], "refuse_formats": ["yaml"]}}`
-next to `params` (`gw_kubectl.py`, rules KR1-KR9). The action passes the whole kubectl command, verb first, as one
+next to `params` (`gw_kubectl.py`, rules KR1-KR10). The action passes the whole kubectl command, verb first, as one
 list param (`cmd`) and fixes `--kubeconfig={cred:...}`, `--context={context}`, `--namespace={namespace}` and
 `--request-timeout` in `argv`. The gateway then refuses: a (context, namespace) pair not in `targets` (KR1); any
 verb but get, describe, logs, top, events, explain, api-resources, version and `auth can-i`, so exec, cp,
@@ -81,10 +81,16 @@ port-forward, proxy, every write verb and every plugin name (KR2); retargeting, 
 flags in every spelling, including `--raw`, `--as`/`--as-group`, `--kubeconfig`/`--server`/`--token`/`--context`
 and a value flag that would swallow one (KR3); secrets, `all` and wildcards in get/describe (KR4); describe of
 configmaps and any output of them but a table, `-o wide` or `-o name` (KR5); follow and watch (KR6); logs past
-`max_tail`/`max_since` (defaults appended) (KR7); any output format but name, wide, json, yaml and inline
-`jsonpath=`, `jsonpath-as-json=` and `custom-columns=` (so no go-template, template, templatefile, `*-file` or
-`--template`), and inline projections that reach env, data, args, annotations and other value-carrying fields,
-recursive descent or member wildcards (KR8); formats in `refuse_formats` (KR9). `--check` refuses a kubectl
+`max_tail`/`max_since` (defaults appended) (KR7); any output format but name, wide, json and inline
+`jsonpath=`, `jsonpath-as-json=` and `custom-columns=` (so no yaml, go-template, template, templatefile, `*-file`
+or `--template`), inline projections that name env, data, args, annotations and other value-carrying fields,
+recursive descent or member wildcards, and any projected or `--sort-by` path that does not end on a scalar leaf
+from the gateway's list (`metadata.name`, `status.phase`, `spec.containers.image`, ...): a path that stops at an
+object (`custom-columns=X:.spec`, `jsonpath={.items[0].spec}`, `{@}`) would print everything under it, env
+included, in a form no redaction pattern matches, so read whole objects with `-o json`, which `drop_fields` and
+redaction filter (KR8); formats in `refuse_formats` (KR9); describe of any kind not listed in the policy's
+`describe_resources` (default: none), and of pods and every kind with a pod template even when listed, because
+describe prints container env and annotations as text (KR10). `--check` refuses a kubectl
 policy that adds a verb, lacks `--request-timeout` or does not use a gateway-held kubeconfig. Keep the RBAC of that
 kubeconfig read-only anyway: this policy narrows what the agent can ask, not what the credential can do.
 

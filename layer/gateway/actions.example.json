@@ -4,7 +4,7 @@
     "kind": "read",
     "type": "exec",
     "data_class": "internal",
-    "describe": "Read Kubernetes objects in the example-app namespaces (kubectl read-only policy, rules KR1-KR9)",
+    "describe": "Read Kubernetes objects in the example-app namespaces (kubectl read-only policy, rules KR1-KR10)",
     "argv": [
       "/usr/local/bin/kubectl",
       "--kubeconfig={cred:kubeconfig}",

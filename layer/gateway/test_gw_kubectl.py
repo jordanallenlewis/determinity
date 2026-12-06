@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kubectl read-only policy (gw_kubectl.py, rules KR1-KR9): the pure policy, then the same refusals end to end
+"""kubectl read-only policy (gw_kubectl.py, rules KR1-KR10): the pure policy, then the same refusals end to end
 through Gateway.process with a fake kubectl that records its argv. Run: python3 test_gw_kubectl.py"""
 import json
 import os
@@ -27,7 +27,7 @@ class Policy(unittest.TestCase):
     def test_allowed_reads(self):
         for cmd in (["get", "pods", "-o", "wide"], ["get", "pods", "-o", "json"], ["get", "jobs,cronjobs"],
                     ["get", "events", "--field-selector", "type=Warning", "--sort-by", ".lastTimestamp"],
-                    ["describe", "pod", "app-0"], ["top", "pods", "--containers"], ["events", "--types=Warning"],
+                    ["top", "pods", "--containers"], ["events", "--types=Warning"],
                     ["explain", "pods.spec"], ["api-resources"], ["version"], ["auth", "can-i", "--list"],
                     ["get", "pods", "-o",
                      'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.containerStatuses[0].restartCount}{end}'],
@@ -177,7 +177,75 @@ class Policy(unittest.TestCase):
     def test_refused_formats(self):
         self.bad(["get", "pods", "-o", "yaml"], "KR9")
         self.bad(["get", "pods", "-oyaml"], "KR9")
-        self.ok(["get", "pods", "-o", "yaml"], {"targets": TARGETS})
+        self.bad(["get", "pods", "-o", "json"], "KR9", {"targets": TARGETS, "refuse_formats": ["json"]})
+        self.ok(["get", "pods", "-o", "json"], {"targets": TARGETS})
+
+    def test_yaml_refused_even_when_the_policy_does_not_list_it(self):
+        # review r2 (C2 class): drop_fields filters json by structure; yaml of a pod prints env as text
+        for cmd in (["get", "pods", "-o", "yaml"], ["get", "pods", "-oyaml"], ["get", "deploy", "--output=yaml"],
+                    ["get", "pod", "p", "-o", "YAML"]):
+            self.bad(cmd, "KR8", {"targets": TARGETS})
+
+    def test_projection_of_a_parent_object_refused(self):
+        # review r2 (principal gw_kubectl.py:210, lead M8): a path that stops at an object prints everything under
+        # it, env included, in Go's map format that no redaction pattern matches; only scalar leaves may be printed
+        for tpl in ("custom-columns=X:.spec", "custom-columns=X:.spec.containers[*]", "custom-columns=X:.metadata",
+                    "custom-columns=X:.spec.containers", "custom-columns=X:spec", "custom-columns=X:{.spec}",
+                    "custom-columns=N:.metadata.name,X:.spec.template", "custom-columns=X:.status",
+                    "custom-columns=X:.spec.containers[0]", "custom-columns=X:.spec.initContainers[*]",
+                    "custom-columns=X:.metadata.ownerReferences", "custom-columns=X:.spec.containers[*].ports",
+                    "custom-columns=X:.items[*].spec", "custom-columns=X:@", "custom-columns=X:.",
+                    "custom-columns=X:$.spec", "custom-columns=X:.spec['containers']", "custom-columns=X",
+                    "jsonpath={.items[0].spec}", "jsonpath={@}", "jsonpath={$}", "jsonpath={.items[*].spec.containers}",
+                    "jsonpath={.items[*].spec.containers[*]}", "jsonpath={.items}", "jsonpath={.items[*]}",
+                    "jsonpath={.spec}", "jsonpath={.metadata}", "jsonpath={.items[*].metadata}",
+                    "jsonpath={range .items[*]}{@}{end}", "jsonpath={range .items[*]}{.spec}{end}",
+                    "jsonpath={range .items[*].spec.containers[*]}{.ports}{end}",
+                    "jsonpath={range .items[*]}{range .spec.containers[*]}{.resources}{end}{end}",
+                    "jsonpath={range .items[*]}{.metadata.name}", "jsonpath={.metadata.name}{end}",
+                    "jsonpath={.items[*].spec.containers[?(@.name==\"web\")]}",
+                    "jsonpath={.items[*].status.conditions[?(@.message==\"x\")].type}",
+                    "jsonpath={.items[*].spec.containers[0,1].image}", "jsonpath={.items[*].metadata.name",
+                    "jsonpath={.items[*].metadata.name}}", "jsonpath={.items[*].spec.volumes}",
+                    "jsonpath-as-json={.items[*].spec}", "jsonpath-as-json={.items[*].status.containerStatuses}",
+                    "jsonpath={.items[*].metadata.labels.app.x}", "jsonpath={.items[*].status.capacity}"):
+            self.bad(["get", "pods", "-o", tpl], "KR8")
+            self.bad(["get", "pods", "--output=" + tpl], "KR8")
+        for path in (".spec", ".spec.containers[*]", "{.metadata}", ".status.containerStatuses", "@"):
+            self.bad(["get", "pods", "--sort-by", path], "KR8")
+            self.bad(["get", "pods", "--sort-by=" + path], "KR8")
+
+    def test_projection_of_scalar_leaves_allowed(self):
+        for tpl in ("custom-columns=NAME:.metadata.name,PHASE:.status.phase,IMG:.spec.containers[*].image",
+                    "custom-columns=NAME:metadata.name,NODE:{.spec.nodeName}",
+                    "custom-columns=R:.status.containerStatuses[0].restartCount,L:.metadata.labels.app",
+                    "jsonpath={.items[*].metadata.name}", "jsonpath={.metadata.name}",
+                    'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.phase}{"\\n"}{end}',
+                    "jsonpath={range .items[*]}{range .spec.containers[*]}{.name}={.image} {end}{end}",
+                    'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
+                    "jsonpath={.items[0:2].metadata.name}", "jsonpath-as-json={.items[*].metadata.labels}",
+                    "jsonpath=names: { .items[*].metadata.name }"):
+            self.ok(["get", "pods", "-o", tpl])
+        self.ok(["get", "nodes", "-o", "custom-columns=N:.metadata.name,CPU:.status.capacity.cpu"])
+        self.ok(["get", "pods", "--sort-by", "{.metadata.creationTimestamp}"])
+
+    def test_describe_only_listed_kinds(self):
+        # review r2 (lead M8): describe pods prints Environment as text; the gateway cannot filter it by structure
+        for res in ("pod", "pods", "po", "pod/app-0", "deployments.apps", "deploy/x", "sts", "ds", "rs", "job",
+                    "cronjob", "rc", "podtemplates", "nodes", "svc", "widgets.example.com"):
+            self.bad(["describe", res], "KR10")
+        self.bad(["describe", "-l", "app=x"], "KR10")
+        policy = {"targets": TARGETS, "describe_resources": ["nodes", "svc", "pods"]}
+        self.ok(["describe", "nodes", "n1"], policy)
+        self.ok(["describe", "svc/web"], policy)
+        self.bad(["describe", "pods"], "KR10", policy)  # never, even when listed
+        action = {"type": "exec", "argv": ["/k", "--kubeconfig={cred:k}", "--request-timeout=5s", "{cmd}"],
+                  "params": {"cmd": {"type": "list"}}}
+        self.assertTrue(K.validate_policy({"describe_resources": ["nodes", "services"]}, action))
+        for bad in (["pods"], ["Deployments"], ["deploy"], ["cronjobs"], ["secrets"], ["cm"], ["all"], ["*"],
+                    "nodes", [""], [3], ["nodes.v1/x"]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                K.validate_policy({"describe_resources": bad}, action)
 
     def test_targets(self):
         good = K.check_params({"context": "ctx-dev", "namespace": "app-dev", "cmd": ["get", "pods"]}, POLICY)
@@ -254,6 +322,13 @@ class EndToEnd(unittest.TestCase):
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "secrets"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "--raw=/api"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o=jsonpath={.data}"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "custom-columns=X:.spec"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "custom-columns=X:.spec.containers[*]"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "custom-columns=X:.metadata"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "jsonpath={.items[0].spec}"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "jsonpath={@}"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "yaml"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["describe", "pods"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "--as=admin"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "--as-group=system:masters"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "--kubeconfig=/tmp/k"]},

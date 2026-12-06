@@ -16,7 +16,7 @@ audit file). Each verb becomes one gateway action; each rule maps to a field bel
 | forced context / namespace / host | fixed elements of `argv` (exec) or the fixed `url` (http) |
 | verb allowlist | a param with `pattern` (`get|describe|logs`), or one action per verb |
 | refused flags in every spelling | list param `refuse_long`, `refuse_long_prefixes`, `refuse_short`, `value_short`, `allow_long` |
-| a kubectl read-only guard (verbs, targets, secrets, projections, log caps) | action-level `"validate": {"kubectl": {...}}` (rules KR1-KR9) |
+| a kubectl read-only guard (verbs, targets, secrets, projections, log caps) | action-level `"validate": {"kubectl": {...}}` (rules KR1-KR10) |
 | one token per project / account | `credential.by_param` |
 | an owner switch for a low-impact write that needs no approval | `approvals_required: 0` with `once_per`, `precheck`, `max_per_hour`, `enabled` |
 | redact a body before posting it | param `"redact": true` |
