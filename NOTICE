@@ -7,3 +7,8 @@ It is an add-on for Trinity by Ability AI (https://github.com/abilityai/trinity)
 which is licensed under the Apache License, Version 2.0. Trinity is not included in
 this repository; the compose override runs Trinity's own published images, and
 upstream-preview/ fetches Trinity's source at build time.
+
+tests/fixtures/upstream/ holds unmodified copies of Trinity's
+src/backend/services/monitoring_service.py at tags v1.0.5 and v1.1.0-rc1, and the same two
+files with upstream-preview/patches/0010 applied. They are test fixtures for the
+stuck-threshold patch, Copyright Ability AI, Apache License 2.0.

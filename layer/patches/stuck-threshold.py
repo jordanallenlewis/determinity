@@ -12,6 +12,9 @@ Rules:
     otherwise nothing is written;
   - idempotent: when all three patched lines are already there (and none of the
     original lines), it prints "already applied" and exits 0;
+  - upstream-preview images already carry the same fix as patch 0010 (its own wording
+    of the three places). When all three 0010 forms are there and none of the original
+    lines, it prints "already applied (upstream-preview patch 0010)" and exits 0;
   - loud: if the target cannot be read, a target line is missing, or the result does
     not compile, it prints one line to stderr, writes nothing and exits 1, so the
     backend does not start on unpatched code;
@@ -53,8 +56,16 @@ def whole_lines(template):
     return re.compile("^" + rx + "$", re.M)
 
 
+# The same three places as upstream-preview/patches/0010-s1-stuck-threshold.patch writes them.
+PREVIEW_0010 = [
+    "{ind}timeout: float = 10.0,\n{ind}stuck_threshold_s: int = 1800,\n) -> BusinessHealthCheck:",
+    "{ind}stuck_threshold = datetime.utcnow() - timedelta(seconds=stuck_threshold_s)",
+    "{ind}check_business_health(\n{ind}    agent_name, config.http_timeout, config.stuck_execution_threshold\n{ind})",
+]
+
 OLD = [whole_lines(old) for old, _ in REPLACEMENTS]
 NEW = [whole_lines(new) for _, new in REPLACEMENTS]
+P0010 = [whole_lines(t) for t in PREVIEW_0010]
 
 
 def fail(msg):
@@ -75,6 +86,9 @@ def main() -> int:
     old_counts = [len(p.findall(src)) for p in OLD]
     if new_counts == [1, 1, 1] and old_counts == [0, 0, 0]:
         print("%s already applied" % TAG)
+        return 0
+    if [len(p.findall(src)) for p in P0010] == [1, 1, 1] and old_counts == [0, 0, 0]:
+        print("%s already applied (upstream-preview patch 0010)" % TAG)
         return 0
     bad = [REPLACEMENTS[i][0].split("\n")[0].replace("{ind}", "")
            for i, n in enumerate(old_counts) if n != 1]

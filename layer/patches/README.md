@@ -14,7 +14,7 @@ Three replacements, each of which must match exactly once as whole lines (any in
 
 The short `timeout: float = 10.0` text also occurs at line 230, so the first snippet includes the following `) -> BusinessHealthCheck:` line; the full text occurs once. The config field is declared at `src/backend/db_models.py:1374`.
 
-The patch is all or nothing, checks that the result compiles, and is idempotent: when all three patched lines are already there as whole lines (and none of the original ones), it prints `already applied` and exits 0. A substring is not enough, so a comment or a longer line that happens to contain the text does not count.
+The patch is all or nothing, checks that the result compiles, and is idempotent: when all three patched lines are already there as whole lines (and none of the original ones), it prints `already applied` and exits 0. On upstream-preview images, which already carry the same fix as patch 0010 (in that patch's own wording), it prints `already applied (upstream-preview patch 0010)` and exits 0. A substring is not enough, so a comment or a longer line that happens to contain the text does not count.
 
 It fails loudly. If the target cannot be read, a target line is missing (upstream code changed, or a half-patched file), or the result does not compile, it prints one line to stderr (`stuck-threshold patch: target line missing, NOT applied (...)`, `... cannot read ...; NOT applied`, `... does not compile (...), NOT applied`), writes nothing and exits 1. The compose hook runs the backend only when the patch exits 0, so the backend does not start on unpatched code.
 
@@ -26,7 +26,7 @@ Long agent runs (for example a 60-minute execution timeout) are flagged "stuck" 
 
 1. Copy `stuck-threshold.py` to `$TRINITY_DIR/patches/`.
 2. Use `../compose/docker-compose.determinity.yml`, which mounts that directory read-only at `/patches` and runs the patch before the backend command.
-3. `determinity-trinity up -d backend`, then `determinity-trinity logs backend | grep "stuck-threshold patch"`. Expect `applied`. `determinity-addon-check` reads the last such line and passes only on exactly `stuck-threshold patch: applied` or `stuck-threshold patch: already applied`.
+3. `determinity-trinity up -d backend`, then `determinity-trinity logs backend | grep "stuck-threshold patch"`. Expect `applied`. `determinity-addon-check` reads the last such line and passes only on exactly `stuck-threshold patch: applied`, `stuck-threshold patch: already applied` or `stuck-threshold patch: already applied (upstream-preview patch 0010)`.
 
 The patched file lives in the container layer, so the patch runs again on every container recreate; a second run in the same container prints `already applied`.
 

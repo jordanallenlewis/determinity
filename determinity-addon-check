@@ -7,7 +7,7 @@
    Files the operator is expected to edit (config seeds) are listed as notes, not drift.
 2. The stuck-threshold patch: the backend log must contain a line that, after the compose prefix
    "<container> | " is removed, is exactly "stuck-threshold patch: applied" or
-   "stuck-threshold patch: already applied". Substring matching is wrong: the failure lines
+   "stuck-threshold patch: already applied" (or "... already applied (upstream-preview patch 0010)"). Substring matching is wrong: the failure lines
    ("... NOT applied ...") also contain the word "applied". The last status line in the log decides, so
    a failure after an earlier success is reported.
 3. ui-mark (when installed): the stock UI's index page must carry the mark's stylesheet link exactly as the
@@ -30,7 +30,8 @@ import sys
 import urllib.request
 
 RECORD = "/var/lib/determinity-addon/install-record.json"
-OK_LINES = ("stuck-threshold patch: applied", "stuck-threshold patch: already applied")
+OK_LINES = ("stuck-threshold patch: applied", "stuck-threshold patch: already applied",
+            "stuck-threshold patch: already applied (upstream-preview patch 0010)")
 PREFIX = re.compile(r"^\S+\s+\|\s?")  # "trinity-backend  | " or "backend-1  | "
 
 

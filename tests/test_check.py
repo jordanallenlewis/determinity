@@ -42,6 +42,13 @@ class CheckTests(unittest.TestCase):
         r = h.check(self.root, "--log", self.log("stuck-threshold patch: already applied"))
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def test_already_applied_by_preview_0010(self):
+        line = "stuck-threshold patch: already applied (upstream-preview patch 0010)"
+        self.assertIn("already applied (upstream-preview patch 0010)", h.slurp(PATCH))  # what the patch prints
+        r = h.check(self.root, "--log", self.log("trinity-backend  | " + line))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("PASS (%s)" % line, r.stdout)
+
     def test_compose_prefixed_line(self):
         r = h.check(self.root, "--log", self.log("trinity-backend  | stuck-threshold patch: already applied"))
         self.assertEqual(r.returncode, 0, r.stdout)

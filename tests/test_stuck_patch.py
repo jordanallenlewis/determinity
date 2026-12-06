@@ -129,6 +129,41 @@ class StuckPatchTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(h.slurp(self.target), half)
 
+    # Real upstream monitoring_service.py at each tag, and the same file with upstream-preview patch 0010 applied
+    # (git apply, monitoring_service.py part only): tests/fixtures/upstream/.
+    FIXTURES = os.path.join(h.REPO, "tests", "fixtures", "upstream")
+
+    def fixture(self, name):
+        return h.slurp(os.path.join(self.FIXTURES, "monitoring_service-%s.py" % name))
+
+    def test_real_upstream_stock_files_are_applied(self):
+        for tag in ("v1.0.5", "v1.1.0-rc1"):
+            with self.subTest(tag=tag):
+                r = self.run_patch(self.fixture(tag))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), "stuck-threshold patch: applied")
+                self.assertNotIn("timedelta(minutes=30)", h.slurp(self.target))
+                compile(h.slurp(self.target), self.target, "exec")
+
+    def test_upstream_preview_0010_is_already_applied(self):
+        for tag in ("v1.0.5-plus-0010", "v1.1.0-rc1-plus-0010"):
+            with self.subTest(tag=tag):
+                src = self.fixture(tag)
+                r = self.run_patch(src)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), "stuck-threshold patch: already applied (upstream-preview patch 0010)")
+                self.assertEqual(r.stderr, "")
+                self.assertEqual(h.slurp(self.target), src)  # nothing written
+
+    def test_neither_form_still_exits_nonzero(self):
+        src = self.fixture("v1.1.0-rc1-plus-0010").replace(
+            "timedelta(seconds=stuck_threshold_s)", "timedelta(minutes=45)")
+        r = self.run_patch(src)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.stdout, "")
+        self.assertTrue(r.stderr.startswith("stuck-threshold patch: target line missing, NOT applied"), r.stderr)
+        self.assertEqual(h.slurp(self.target), src)
+
     def test_compose_hook_stops_on_failure(self):
         src = h.slurp(COMPOSE)
         hook = re.search(r'^\s*entrypoint: (\[.*\])$', src, re.M).group(1)
