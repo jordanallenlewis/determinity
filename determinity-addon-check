@@ -9,7 +9,8 @@
    "<container> | " is removed, is exactly "stuck-threshold patch: applied" or
    "stuck-threshold patch: already applied" (or "... already applied (upstream-preview patch 0010)"). Substring matching is wrong: the failure lines
    ("... NOT applied ...") also contain the word "applied". The last status line in the log decides, so
-   a failure after an earlier success is reported.
+   a failure after an earlier success is reported. The compose hook prints "stuck-threshold patch: start" before
+   each run; a start with no status line after it is a failure, never an earlier start's line.
 3. ui-mark (when installed): the stock UI's index page must carry the mark's stylesheet link exactly as the
    installed nginx config writes it (same ?v=), and the stylesheet it links must be byte-identical to the
    installed one. The UI is read at --ui-url, default http://<FRONTEND_BIND_ADDRESS or 127.0.0.1>:<FRONTEND_PORT
@@ -19,8 +20,12 @@
    which the check prints:
      pin       none set: each running image must be the release.json digest, and TRINITY_IMAGE_TAG, when set,
                must equal the pinned upstream tag;
-     override  all four set (upstream-preview sets them): each running image must be the variable's image;
+     override  all four set (upstream-preview sets them): each running image must be the variable's image. The
+               version gate (release.json on_unknown_version) does not cover this mode: the check prints the
+               running backend's /app/VERSION beside the mode, or "unknown" with a WARN line, and never passes
+               a version;
      mixed     some set: a failure ("mixed images: <vars> unset"), never a pass.
+   TRINITY_IMAGE_TAG `1.1.0-rc1` and `v1.1.0-rc1` are the same version. A .env line may start with `export `.
    It only reports; it never pulls, recreates or changes a pin.
 Exit 0 clean, 1 drift or alert, 2 usage error.
 """
@@ -36,6 +41,7 @@ import urllib.request
 RECORD = "/var/lib/determinity-addon/install-record.json"
 OK_LINES = ("stuck-threshold patch: applied", "stuck-threshold patch: already applied",
             "stuck-threshold patch: already applied (upstream-preview patch 0010)")
+START_LINE = "stuck-threshold patch: start"  # the compose hook prints it before each run of the patch
 PREFIX = re.compile(r"^\S+\s+\|\s?")  # "trinity-backend  | " or "backend-1  | "
 
 
@@ -52,6 +58,9 @@ def patch_state(text):
             last = line
     if not last:
         return "missing", ""
+    if last == START_LINE:
+        # the latest start printed no status (the script died, e.g. a traceback): an older line does not count
+        return "failed", "no status line after the latest start (%s)" % START_LINE
     return ("ok" if last in OK_LINES else "failed"), last
 
 
@@ -89,7 +98,7 @@ def env_value(path, key):
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                m = re.match(r"\s*%s\s*=\s*['\"]?([^'\"\s#]*)" % key, line)
+                m = re.match(r"\s*(?:export\s+)?%s\s*=\s*['\"]?([^'\"\s#]*)" % re.escape(key), line)
                 if m:
                     val = m.group(1)
     except OSError:
@@ -147,6 +156,11 @@ def docker(a, *args):
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
+def same_version(a, b):
+    """Upstream publishes each release as both `v1.1.0-rc1` and `1.1.0-rc1` (one digest): the same version."""
+    return bool(a) and bool(b) and re.sub(r"^v", "", a) == re.sub(r"^v", "", b)
+
+
 def image_mode(a, tdir, rel):
     """Return (mode, want {svc: (image, source)}, problems). Modes: pin (no TRINITY_<SVC>_IMAGE set: the
     release.json digests), override (all four set: their values, as upstream-preview sets them), mixed (some set:
@@ -163,10 +177,27 @@ def image_mode(a, tdir, rel):
     want = {s: (services[s]["image"], "release.json") for s in services}
     pinned = rel.get("tested_upstream", {}).get("tag", "")
     tag = os.environ.get("TRINITY_IMAGE_TAG") or env_value(env, "TRINITY_IMAGE_TAG")
-    if tag and tag != pinned:
+    if tag and not same_version(tag, pinned):
         return "pin", want, ["images: TRINITY_IMAGE_TAG=%s but the pins are for %s (set TRINITY_IMAGE_TAG=%s, "
                              "or set all four TRINITY_<SVC>_IMAGE)" % (tag, pinned, pinned)]
     return "pin", want, []
+
+
+def backend_version(a):
+    """Return (version or None, why). Reads /app/VERSION from the running backend container (read only)."""
+    try:
+        rc, cid, err = docker(a, "ps", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT,
+                              "--filter", "label=com.docker.compose.service=backend")
+    except OSError as exc:
+        return None, "cannot run %s: %s" % (a.docker, exc)
+    cid = cid.split()[0] if cid else ""
+    if rc != 0 or not cid:
+        return None, "no running backend container"
+    rc, out, err = docker(a, "exec", cid, "cat", "/app/VERSION")
+    ver = out.strip().splitlines()[0].strip() if out.strip() else ""
+    if rc != 0 or not re.match(r"^v?\d+\.\d+[0-9A-Za-z.+-]*$", ver):
+        return None, "/app/VERSION not readable in the backend container" + (" (%s)" % err[:120] if err else "")
+    return ver, ""
 
 
 def image_pins(a, tdir):
@@ -182,6 +213,14 @@ def image_pins(a, tdir):
     lines = ["images: mode %s" % mode]
     if mode == "mixed":
         return problems, lines
+    if mode == "override":
+        # release.json on_unknown_version covers pin mode only: say which version actually runs, never PASS on it
+        ver, why = backend_version(a)
+        if ver:
+            lines[0] += " (backend version %s, outside the version gate)" % ver
+        else:
+            lines[0] += " (backend version unknown, outside the version gate)"
+            lines.append("WARN: images: backend version unknown (%s); override mode is outside the version gate" % why)
     for svc in sorted(wants):
         want, src = wants[svc]
         try:

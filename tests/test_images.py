@@ -26,6 +26,11 @@ if a[:2] == ["ps", "-q"]:
     print(c["id"] if c else "")
 elif a[0] == "inspect":
     print([c["image"] for c in st["containers"].values() if c["id"] == a[-1]][0])
+elif a[0] == "exec" and a[2:] == ["cat", "/app/VERSION"]:
+    if "version" not in st:
+        sys.stderr.write("cat: /app/VERSION: No such file or directory\\n")
+        sys.exit(1)
+    print(st["version"])
 elif a[:2] == ["image", "inspect"]:
     if a[-1] not in st["images"]:
         sys.stderr.write("Error: No such image: %%s\\n" %% a[-1])
@@ -152,6 +157,34 @@ class ImageCheckTests(unittest.TestCase):
         vals["TRINITY_IMAGE_TAG"] = "v1.0.5"
         self.assertEqual(self.check(env=vals).returncode, 0)
 
+    def test_override_mode_prints_the_running_backend_version(self):
+        self.st["version"] = "1.0.6"
+        r = self.check(env=self.preview())
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("images: mode override (backend version 1.0.6, outside the version gate)", r.stdout)
+        self.assertNotIn("WARN", r.stdout)
+
+    def test_override_mode_unknown_version_warns_never_passes(self):
+        r = self.check(env=self.preview())  # no /app/VERSION in the container
+        self.assertIn("images: mode override (backend version unknown, outside the version gate)", r.stdout)
+        self.assertIn("WARN: images: backend version unknown (/app/VERSION not readable in the backend container",
+                      r.stdout)
+        self.assertNotIn("version PASS", r.stdout)
+        self.assertNotIn("PASS (backend version", r.stdout)
+
+    def test_pin_mode_tag_without_v_is_the_same_version(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=1.1.0-rc1\n", "a")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("TRINITY_IMAGE_TAG=", r.stdout)
+
+    def test_export_lines_are_read(self):
+        vals = self.preview()
+        h.spit(self.root + h.TDIR + "/.env", "".join("export %s=%s\n" % kv for kv in vals.items()), "a")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("images: mode override", r.stdout)
+
     def test_no_container_is_reported(self):
         del self.st["containers"]["mcp-server"]
         r = self.check()
@@ -164,6 +197,12 @@ class ImageCheckTests(unittest.TestCase):
         calls = h.slurp(self.state + ".calls").split("\n")
         verbs = {" ".join(c.split()[:2]) for c in calls if c}
         self.assertTrue(verbs <= {"ps -q", "inspect --format", "image inspect"}, verbs)
+        # override mode adds one read of the backend's /app/VERSION
+        self.check(env=self.preview())
+        calls = [c for c in h.slurp(self.state + ".calls").split("\n") if c]
+        verbs = {" ".join(c.split()[:2]) for c in calls}
+        self.assertTrue(verbs <= {"ps -q", "inspect --format", "image inspect", "exec c-backend"}, verbs)
+        self.assertEqual([c for c in calls if c.startswith("exec")], ["exec c-backend cat /app/VERSION"])
 
     def test_missing_docker_is_an_alert_and_no_images_skips(self):
         r = h.run([sys.executable, "-I", h.CHECK, "--root", self.root, "--no-log", "--docker",

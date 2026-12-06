@@ -15,9 +15,9 @@ Rules:
   - upstream-preview images already carry the same fix as patch 0010 (its own wording
     of the three places). When all three 0010 forms are there and none of the original
     lines, it prints "already applied (upstream-preview patch 0010)" and exits 0;
-  - loud: if the target cannot be read, a target line is missing, or the result does
-    not compile, it prints one line to stderr, writes nothing and exits 1, so the
-    backend does not start on unpatched code;
+  - loud: if the target cannot be read or written, a target line is missing, or the
+    result does not compile, it prints one line to stderr and exits 1, so the backend
+    does not start on unpatched code;
   - the patched source must compile before it is written.
 
 Environment:
@@ -101,8 +101,11 @@ def main() -> int:
         compile(src, TARGET, "exec")
     except SyntaxError as exc:
         return fail("patched source does not compile (%s), NOT applied" % exc)
-    with open(TARGET, "w", encoding="utf-8") as fh:
-        fh.write(src)
+    try:
+        with open(TARGET, "w", encoding="utf-8") as fh:
+            fh.write(src)
+    except OSError as exc:
+        return fail("cannot write %s: %s; NOT applied" % (TARGET, exc))
     print("%s applied" % TAG)
     return 0
 

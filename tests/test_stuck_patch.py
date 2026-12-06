@@ -164,6 +164,31 @@ class StuckPatchTests(unittest.TestCase):
         self.assertTrue(r.stderr.startswith("stuck-threshold patch: target line missing, NOT applied"), r.stderr)
         self.assertEqual(h.slurp(self.target), src)
 
+    def test_0010_forms_with_an_original_line_left_are_not_already_applied(self):
+        # all three 0010 forms present, but one original line is still there too (old_counts != [0, 0, 0]):
+        # a half-patched tree, never "already applied"
+        src = self.fixture("v1.1.0-rc1-plus-0010").replace(
+            "timedelta(seconds=stuck_threshold_s)",
+            "timedelta(seconds=stuck_threshold_s)\n        stuck_threshold = datetime.utcnow() - timedelta(minutes=30)", 1)
+        r = self.run_patch(src)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("already applied", r.stdout + r.stderr)
+        self.assertEqual(h.slurp(self.target), src)
+
+    def test_unwritable_target_prints_a_status_line_and_exits_1(self):
+        h.spit(self.target, UPSTREAM)
+        os.chmod(self.target, 0o444)
+        self.addCleanup(os.chmod, self.target, 0o644)
+        if os.access(self.target, os.W_OK):
+            self.skipTest("this user can write a mode 0444 file")
+        r = self.run_patch()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertTrue(r.stderr.startswith("stuck-threshold patch: cannot write %s: " % self.target), r.stderr)
+        self.assertTrue(r.stderr.strip().endswith("; NOT applied"), r.stderr)
+        self.assertEqual(h.slurp(self.target), UPSTREAM)
+
     def run_hook(self, script):
         """Run the compose entrypoint hook with /patches pointing at a temp dir; the command is `echo started`."""
         import json
@@ -193,6 +218,8 @@ class StuckPatchTests(unittest.TestCase):
         r = self.run_hook("print('stuck-threshold patch: applied')\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.split(), ["stuck-threshold", "patch:", "applied", "started"])
+        # each run starts with one marker line, so the drift check reads only this start's status
+        self.assertEqual(r.stderr.strip(), "stuck-threshold patch: start")
 
     def test_compose_hook_skips_when_script_absent(self):
         # after uninstall the patch file is gone but the container keeps the hook until it is recreated

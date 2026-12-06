@@ -91,6 +91,20 @@ class CheckTests(unittest.TestCase):
         self.assertIn("ALERT: stuck-threshold patch: backend reports: stuck-threshold patch: target line missing",
                       r.stdout)
 
+    def test_traceback_after_the_latest_start_is_not_a_pass(self):
+        # an earlier start applied; the latest start died with a traceback and no status line
+        r = h.check(self.root, "--log", self.log("backend-1  | stuck-threshold patch: start",
+                                                 "backend-1  | stuck-threshold patch: applied",
+                                                 "backend-1  | stuck-threshold patch: start",
+                                                 "backend-1  | Traceback (most recent call last):",
+                                                 "backend-1  | PermissionError: [Errno 13] Permission denied"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertNotIn("PASS", r.stdout)
+        self.assertIn("ALERT: stuck-threshold patch: backend reports: no status line after the latest start", r.stdout)
+        # the same start with its status line passes
+        r = h.check(self.root, "--log", self.log("stuck-threshold patch: start", "stuck-threshold patch: applied"))
+        self.assertEqual(r.returncode, 0, r.stdout)
+
     def test_missing_line_and_missing_log(self):
         self.assertEqual(h.check(self.root, "--log", self.log("nothing here")).returncode, 1)
         r = h.check(self.root, "--log", os.path.join(self.tmp, "absent.log"))
