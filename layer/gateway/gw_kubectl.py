@@ -38,7 +38,8 @@ Rules (each has a test in test_gw_kubectl.py; the ids are stable so a refusal na
        jsonpath-as-json= and custom-columns=. Everything else is refused: go-template and template (Go templates
        can build a field name at run time, e.g. index . "\x65nv" or printf, so no scan of the text can bound
        them), templatefile, every *-file form (kubectl would print any file the gateway can read), unknown
-       formats and the --template flag. The inline projections may not reach value-carrying fields (env, envFrom, value, valueFrom, data, stringData, binaryData, args,
+       formats, the --template flag and --allow-missing-template-keys. The inline projections may not reach
+       value-carrying fields (env, envFrom, value, valueFrom, data, stringData, binaryData, args,
        command, annotations, secretKeyRef, configMapKeyRef, token, password, last-applied-configuration, plus
        "projection_deny"), may not use recursive descent (..) or member wildcards (.* or [*] applied to an object),
        A value-only projection strips the key names that redaction relies on.
@@ -51,7 +52,9 @@ Rules (each has a test in test_gw_kubectl.py; the ids are stable so a refusal na
        items[...] and inside every range, to a scalar leaf on PROJECTION_LEAVES (metadata.name, status.phase,
        spec.containers.image, ...). A path that stops at an object, uses @ or $ on its own, quotes a key or does
        not parse is refused. -o json, which the gateway filters structurally (drop_fields, redaction), is the way
-       to read anything else. -o yaml is refused: drop_fields never sees it.
+       to read anything else. -o yaml is refused: drop_fields never sees it. A projection that fails at run time
+       (an index past the end, a missing key) makes kubectl print the whole object on stderr, so the gateway never
+       returns kubectl's stderr when it exits non-zero: the reply carries FAILED_STDERR instead (gateway.run_exec).
   KR9  output formats in "refuse_formats" (default: none) are refused.
   KR10 describe prints rendered text the gateway cannot filter by structure (the env of every container of pods
        and of every pod template, annotations of every kind), so it is refused unless the policy lists the
@@ -134,6 +137,18 @@ _STRING_BLOCK = re.compile(r"\"[^\"{}]*\"|'[^'{}]*'")
 
 class KubectlPolicyError(ValueError):
     pass
+
+
+# A k8s.read call whose kubectl exits non-zero answers with this text instead of kubectl's stderr (gateway.run_exec).
+FAILED_STDERR = ("kubectl failed; its error text is withheld because it can carry object contents. Check the "
+                 "command (a projection path that does not resolve on every object fails), or read with -o json.")
+TEMPLATE_DUMP_MARK = "Printing more information for debugging the template"
+
+
+def cut_template_dump(text):
+    """kubectl's stderr up to its template-debug dump (the full object given to the jsonpath engine)."""
+    i = text.find(TEMPLATE_DUMP_MARK)
+    return text if i < 0 else text[:i]
 
 
 def _err(rule, msg):
@@ -248,6 +263,8 @@ def check_projection(flags, extra_deny=()):
     exprs = []
     if any(f == "--template" for f, _ in flags):
         raise _err("KR8", "--template is not allowed; use -o jsonpath=<expr> or -o custom-columns=<spec>")
+    if any(f == "--allow-missing-template-keys" for f, _ in flags):
+        raise _err("KR8", "--allow-missing-template-keys is not allowed; a missing key prints empty by default")
     for v in _outputs(flags):
         fmt, eq, rest = v.partition("=")
         f = fmt.lower()

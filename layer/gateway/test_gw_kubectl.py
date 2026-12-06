@@ -136,6 +136,14 @@ class Policy(unittest.TestCase):
         self.bad(["get", "pods", "-o", "jsonpath={.items[*].x}", "-o", "jsonpath={.data}"], "KR8")
         self.bad(["get", "pods", "-o", "jsonpath={.x}", "--x", "-o=jsonpath={.data}"], "KR8")
 
+    def test_allow_missing_template_keys_refused(self):
+        # review r3 (principal C2): =false turns any missing leaf into a run-time failure, and kubectl then prints
+        # the whole object on stderr. The gateway withholds that stderr (EndToEnd); the flag is refused as well.
+        for tok in ("--allow-missing-template-keys=false", "--allow-missing-template-keys",
+                    "--Allow-Missing-Template-Keys=true"):
+            self.bad(["get", "pods", "-o", "jsonpath={.items[*].status.reason}", tok], "KR8")
+            self.bad(["get", "pods", tok], "KR8")
+
     def test_template_file_forms_refused(self):
         # review (principal, gw_kubectl.py:190): templatefile has no hyphen, so the old "-file" suffix rule let it
         # through and kubectl printed any file the gateway uid can read
@@ -262,6 +270,20 @@ class Policy(unittest.TestCase):
 
 FAKE = r'''#!%s
 import json, sys
+DUMP = ("error: error executing jsonpath %%r: Error executing template: array index out of bounds: index 3, length 1. "
+        "Printing more information for debugging the template:\n\ttemplate was:\n\t\t{.items[3].metadata.name}\n"
+        "\tobject given to jsonpath engine was:\n\t\tmap[string]interface {}{\"metadata\":map[string]interface {}"
+        "{\"annotations\":map[string]interface {}{\"kubectl.kubernetes.io/last-applied-configuration\":"
+        "\"{\\\"env\\\":[{\\\"name\\\":\\\"DB_PASSWORD\\\",\\\"value\\\":\\\"LASTAPPLIED-PW-8080\\\"}]}\", "
+        "\"note\":\"ANNOT-SECRET-31\"}}, \"spec\":map[string]interface {}{\"args\":[]interface {}{\"--db-pass=argsecret123\"}}}\n")
+args = sys.argv[1:]
+jp = [a for a in args if "jsonpath=" in a]
+if any(t in a for a in jp for t in ("items[3]", "name[0]", "phase>1")):
+    sys.stderr.write(DUMP %% jp[0]); sys.exit(1)
+if "boom" in args:  # any other failure: kubectl's stderr is never returned, whatever produced it
+    sys.stderr.write("Error from server (NotFound): pods \"boom\" not found ANNOT-SECRET-31\n"); sys.exit(1)
+if "dump-on-success" in args:  # defence in depth: a template dump on stderr is cut even when kubectl exits 0
+    sys.stderr.write(DUMP %% "x"); print("p1"); sys.exit(0)
 print(json.dumps({"argv": sys.argv[1:], "items": [{"metadata": {"name": "p1", "managedFields": [1]},
       "spec": {"containers": [{"env": [{"name": "DB_PASSWORD", "value": "hunter2-value"}], "image": "img"}]}}]}))
 '''
@@ -315,6 +337,29 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("managedFields", text)
         self.assertNotIn("ClusterTokenValueThatMustNeverLeak0123", text)
 
+    def test_failed_kubectl_returns_a_fixed_error_not_its_stderr(self):
+        # review r3 (principal C2): an accepted projection that fails at run time makes kubectl print the whole
+        # object (last-applied-configuration, annotations, args) on stderr; the reply must carry none of it.
+        secrets = ("LASTAPPLIED-PW-8080", "ANNOT-SECRET-31", "argsecret123", "DB_PASSWORD", "last-applied", "map[string]")
+        for cmd in (["get", "pods", "-o", "jsonpath={.items[3].metadata.name}"],
+                    ["get", "pods", "-o", "jsonpath={.items[*].metadata.name[0]}"],
+                    ["get", "pods", "-o", "jsonpath={.items[?(@.status.phase>1)].metadata.name}"],
+                    ["get", "pods", "boom"], ["get", "pods", "boom", "-o", "json"], ["logs", "boom"]):
+            st, out = self.call({"context": "ctx-dev", "namespace": "app-dev", "cmd": cmd})
+            self.assertEqual(st, 502, (cmd, out))
+            self.assertEqual(out["exit_code"], 1, cmd)
+            self.assertEqual(out["stderr"], K.FAILED_STDERR, cmd)
+            text = json.dumps(out)
+            for s in secrets:
+                self.assertNotIn(s, text, cmd)
+
+    def test_template_dump_is_cut_on_success_too(self):
+        st, out = self.call({"context": "ctx-dev", "namespace": "app-dev", "cmd": ["get", "pods", "dump-on-success"]})
+        self.assertEqual(st, 200, out)
+        self.assertIn("error executing jsonpath", out["stderr"])
+        self.assertNotIn("LASTAPPLIED-PW-8080", json.dumps(out))
+        self.assertNotIn("ANNOT-SECRET-31", json.dumps(out))
+
     def test_refusals_never_run_kubectl(self):
         for params in ({"context": "ctx-prod", "namespace": "app-dev", "cmd": ["get", "pods"]},
                        {"context": "ctx-dev", "namespace": "kube-system", "cmd": ["get", "pods"]},
@@ -328,6 +373,8 @@ class EndToEnd(unittest.TestCase):
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "jsonpath={.items[0].spec}"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "jsonpath={@}"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "yaml"]},
+                       {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "-o", "jsonpath={.items[*].status.reason}",
+                                                                       "--allow-missing-template-keys=false"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["describe", "pods"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "--as=admin"]},
                        {"context": "ctx-dev", "namespace": "app", "cmd": ["get", "pods", "--as-group=system:masters"]},

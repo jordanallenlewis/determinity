@@ -1077,8 +1077,19 @@ class Gateway:
         except OSError as exc:
             raise Unavailable(503, "cannot start the command (%s)" % type(exc).__name__)
         lits, spec = self.literals(action), action.get("response") or {}
+        err = se.decode("utf-8", "replace")
+        if "kubectl" in (action.get("validate") or {}):
+            # kubectl's stderr can carry a whole object: a projection that fails at run time prints the object it
+            # was given (annotations, last-applied-configuration, env) in Go syntax, which neither drop_fields nor
+            # text redaction can filter. A failed kubectl call returns a fixed error; the host log keeps only the exit
+            # code and the stderr size.
+            if code != 0:
+                print("exec: kubectl exited %d; %d bytes of stderr withheld from the reply" % (code, len(se)), flush=True)
+                err = None
+            else:
+                err = gw_kubectl.cut_template_dump(err)
         out = {"exit_code": code, "truncated": truncated,
-               "stderr": gw_filters.filter_text(se.decode("utf-8", "replace")[:8192], spec, lits)}
+               "stderr": gw_kubectl.FAILED_STDERR if err is None else gw_filters.filter_text(err[:8192], spec, lits)}
         text = so.decode("utf-8", "replace")
         parsed = None
         if text.lstrip()[:1] in ("{", "["):
