@@ -76,7 +76,42 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(os.stat(wrapper).st_mode & 0o7777, 0o750)
         self.assertEqual(h.slurp(acl), '{"mine": []}\n')
         self.assertEqual(h.slurp(self.root + "/srv/trinity/.env", "rb"), stock_env)
-        self.assertEqual(h.snapshot(self.root), before)
+        # everything is back except the comments-only agents.nft (M4) and the folders that hold it
+        after = h.snapshot(self.root)
+        left = {"etc/determinity/firewall", "etc/determinity/firewall/agents.nft"}  # /etc/determinity was there
+        self.assertEqual({k: v for k, v in after.items() if k not in left}, before)
+        self.assertEqual(set(after) - set(before), left)
+        self.assertIn("next: recreate the backend without the add-on's override: cd /srv/trinity && docker compose "
+                      "-p trinity -f docker-compose.hosted.yml up -d --force-recreate backend", u.stdout)
+
+    def test_uninstall_leaves_a_loadable_firewall_file(self):
+        self.assertEqual(h.install(self.root).returncode, 0)
+        nft = self.root + "/etc/determinity/firewall/agents.nft"
+        u = h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"])
+        self.assertEqual(u.returncode, 0, u.stdout)
+        text = h.slurp(nft)
+        # the documented empty form: comments only, so `include` of it loads and defines nothing
+        self.assertTrue(text.strip(), text)
+        self.assertTrue(all(ln.startswith("#") for ln in text.splitlines()), text)
+        self.assertIn('next: if /etc/nftables.conf has the line include "/etc/determinity/firewall/agents.nft", '
+                      'delete that line, then delete the file', u.stdout)
+        # a later install seeds the real file again
+        self.assertEqual(h.install(self.root).returncode, 0)
+        self.assertEqual(h.slurp(nft), h.slurp(os.path.join(h.REPO, "layer", "firewall", "agents.nft.example")))
+
+    def test_uninstall_keeps_an_edited_config_as_bak(self):
+        self.assertEqual(h.install(self.root).returncode, 0)
+        cfg = self.root + "/etc/determinity/gateway/actions.json"
+        nft = self.root + "/etc/determinity/firewall/agents.nft"
+        h.spit(cfg, '{"edited": true}\n')
+        h.spit(nft, "# edited\n")
+        clean = self.root + "/etc/determinity/gateway/acl.json"
+        u = h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"])
+        self.assertEqual(u.returncode, 0, u.stdout)
+        self.assertFalse(os.path.exists(cfg))
+        self.assertEqual(h.slurp(cfg + ".bak"), '{"edited": true}\n')
+        self.assertEqual(h.slurp(nft + ".bak"), "# edited\n")
+        self.assertFalse(os.path.exists(clean + ".bak"))  # unedited: no copy
 
     def test_uninstall_without_record_is_a_noop(self):
         before = h.snapshot(self.root)

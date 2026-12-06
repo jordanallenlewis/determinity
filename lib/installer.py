@@ -28,6 +28,12 @@ UNITS = {  # units enabled with --enable
     "ops": ["determinity-caretaker.timer", "determinity-ops-desk.timer", "determinity-capguard.timer"],
 }
 FIREWALL_TABLE = ("inet", "determinity_agents")
+FIREWALL_FILE = ETC + "/firewall/agents.nft"
+# Left in place of agents.nft on uninstall: the firewall README tells people to include that file from
+# /etc/nftables.conf, and a missing include stops the host's own rules from loading at boot. Comments only, so it
+# loads as an empty file and creates nothing.
+FIREWALL_STUB = ("# determinity add-on uninstalled. This file is left so that an include of it in /etc/nftables.conf\n"
+                 "# still loads; it defines nothing. Remove the include line from /etc/nftables.conf, then delete it.\n")
 
 # An older layer of the same kind (systemd units hs-*, config under /etc/homeserver, nft tables homeserver*) runs the
 # same jobs on the same ports. The add-on never removes it: moving over is a cut-over (layer/ops/README.md).
@@ -281,6 +287,8 @@ class Installer:
             data = read_bytes(it.src)
             want = sha256(data)
             have = sha256(read_bytes(real)) if os.path.isfile(real) else None
+            if it.dst == FIREWALL_FILE and have == sha256(FIREWALL_STUB.encode()):
+                have = None  # the comments-only file an earlier uninstall left: seed it again
             known = rec["entries"].get(it.dst)
             if have is None:
                 action = "new"
@@ -390,6 +398,12 @@ class Installer:
         write_atomic(self.rec_path, (json.dumps(rec, indent=1, sort_keys=True) + "\n").encode(), 0o600)
 
     # ------------------------------------------------------------------ uninstall
+    def keep_edited(self, dst, ent, real):
+        """A config seed the operator edited is kept as <path>.bak before the add-on removes it."""
+        if ent.get("config") and os.path.isfile(real) and sha256(read_bytes(real)) != ent["sha256"]:
+            shutil.copy2(real, real + ".bak")
+            self.say("keep", dst + ".bak", "edited config saved")
+
     def uninstall(self):
         if not os.path.isfile(self.rec_path):
             print("uninstall: no install record at %s: nothing to do" % RECORD)
@@ -403,11 +417,19 @@ class Installer:
             self.say("unload", "nft table %s %s" % FIREWALL_TABLE, "" if self.root == "" else "skipped: --root is not /")
             if self.systemctl_ok():
                 self.run(["nft", "delete", "table"] + list(FIREWALL_TABLE))
+        stub = False
         for dst, ent in sorted(rec["entries"].items()):
             real = self.real(dst)
-            if ent["kind"] == "new":
+            if ent["kind"] == "new" and dst == FIREWALL_FILE:
+                stub = True
+                self.say("empty", dst, "left in place, comments only, so an include of it still loads")
+                if not self.dry:
+                    self.keep_edited(dst, ent, real)
+                    write_atomic(real, FIREWALL_STUB.encode(), 0o644)
+            elif ent["kind"] == "new":
                 self.say("remove", dst)
                 if not self.dry and os.path.lexists(real):
+                    self.keep_edited(dst, ent, real)
                     os.remove(real)
             else:
                 bp = self.real(STATE + "/backups/" + ent["orig_sha256"])
@@ -427,6 +449,14 @@ class Installer:
                     pass
         if not self.dry and self.systemctl_ok():
             self.run(["systemctl", "daemon-reload"])
+        if stub:
+            print('next: if /etc/nftables.conf has the line include "%s", delete that line, then delete the file'
+                  % FIREWALL_FILE)
+        comp = [d for d in rec["entries"] if d.endswith("/docker-compose.determinity.yml")]
+        if comp:
+            # the running backend still has the add-on's patch hook until it is recreated without the override
+            print("next: recreate the backend without the add-on's override: cd %s && docker compose -p trinity "
+                  "-f docker-compose.hosted.yml up -d --force-recreate backend" % os.path.dirname(comp[0]))
         print("summary: uninstall done%s" % ("  [dry run: nothing changed]" if self.dry else ""))
         return 0
 

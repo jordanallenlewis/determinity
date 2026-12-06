@@ -71,7 +71,12 @@ Remove the table (no other table was edited, so this restores the host's previou
 
     sudo nft delete table inet determinity_agents
 
-To make it permanent, delete the `include` line from `/etc/nftables.conf` and the copied file.
+To make it permanent, delete the `include` line from `/etc/nftables.conf`, then the copied file.
+
+`install.sh --uninstall` removes the table it loaded but does not edit `/etc/nftables.conf`. So that an
+`include` of the file still loads at the next boot, it leaves `/etc/determinity/firewall/agents.nft` in place
+with comments only (it defines nothing), keeps an edited copy as `agents.nft.bak`, and prints the line to
+delete. Delete the `include` line, then the file.
 
 ## Notes
 
