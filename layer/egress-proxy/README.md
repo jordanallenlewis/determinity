@@ -74,8 +74,11 @@ one, use a single bridge-wide entry and keep per-agent differences in the gatewa
 
 ## Limits
 
-- It sees host names, not content: TLS is tunnelled, not inspected. An allowed host that relays arbitrary data
-  (a paste site, a generic object store) is an exfiltration path; keep such hosts off the list.
+- It sees host names, not content: TLS is tunnelled, not decrypted. A CONNECT tunnel must open with a TLS
+  ClientHello whose SNI is the CONNECT host, so a tunnel for an allowed name on a shared CDN address cannot carry a
+  session for another site there; anything else over CONNECT (plain TCP, SSH, a ClientHello without SNI, or with
+  Encrypted Client Hello's outer name) is refused. An allowed host that relays arbitrary data (a paste site, a
+  generic object store) is still an exfiltration path; keep such hosts off the list.
 - A tool that ignores `HTTPS_PROXY` simply fails (the firewall drops direct connections); that is the intent.
 
 ## Undo

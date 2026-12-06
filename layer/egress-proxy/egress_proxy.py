@@ -14,7 +14,13 @@ Each request is decided from the client's source address and the requested host 
              link-local, CGNAT, multicast or reserved address is refused unless it matches "private_ok".
              The proxy connects to the address it checked; it never resolves twice.
 
-  CONNECT host:port            tunnel (HTTPS and anything else over TLS)
+  CONNECT host:port            tunnel (TLS only). After "200 Connection established" the proxy reads the
+                               client's TLS ClientHello before relaying anything: it must carry a server name
+                               (SNI) equal to the CONNECT host, so a tunnel opened for an allowed name cannot carry
+                               a TLS session for another site served from the same addresses. Not a ClientHello,
+                               no SNI, or another name: the tunnel is closed and the decision logged as refuse
+                               (observe mode logs "would refuse" and relays). A CONNECT to an allowed IP literal
+                               needs a ClientHello but no particular SNI: the destination is the address itself.
   GET http://host[:port]/path  forward a plain-HTTP request (any method; sent upstream with Connection: close)
 
 Every request is logged to stdout as one JSON line: ts, client, client_name, method, host, port, decision,
@@ -40,6 +46,7 @@ import time
 DEFAULT_CONFIG = "/etc/determinity/egress-proxy/config.json"
 DEFAULT_DISABLE = "/etc/determinity/egress-proxy.disable"
 MAX_HEAD = 16 * 1024
+MAX_HELLO = 64 * 1024  # a ClientHello larger than this (all records together) is refused
 LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 TOP_KEYS = {"listen", "clients", "audit_log", "block_private_destinations", "connect_timeout", "idle_timeout",
             "max_connections", "disable_file", "mode"}
@@ -285,6 +292,94 @@ def load_audit_writer(path):
 
 
 # ---- the server ----------------------------------------------------------------------------------------------
+class _Short(Exception):
+    pass
+
+
+def parse_client_hello(data):
+    """The server name in the TLS ClientHello at the start of data. Returns (sni or None, bytes consumed by the
+    records holding the ClientHello). Raises _Short when more bytes are needed and ValueError when data is not a
+    well-formed ClientHello. The handshake message may span several records; nothing is decrypted."""
+    hs, off = b"", 0
+    while True:
+        if len(data) < off + 5:
+            raise _Short()
+        if data[off] != 0x16 or data[off + 1] != 3:
+            raise ValueError("not a TLS handshake")
+        ln = int.from_bytes(data[off + 3:off + 5], "big")
+        if ln == 0 or ln > 16384:
+            raise ValueError("bad TLS record length")
+        if len(data) < off + 5 + ln:
+            raise _Short()
+        hs += data[off + 5:off + 5 + ln]
+        off += 5 + ln
+        if len(hs) >= 4:
+            if hs[0] != 1:
+                raise ValueError("not a ClientHello")
+            hlen = int.from_bytes(hs[1:4], "big")
+            if hlen > MAX_HELLO:
+                raise ValueError("ClientHello too large")
+            if len(hs) >= 4 + hlen:
+                body = hs[4:4 + hlen]
+                break
+        if off > MAX_HELLO:
+            raise ValueError("ClientHello too large")
+
+    def take(p, n):
+        if p + n > len(body):
+            raise ValueError("truncated ClientHello")
+        return body[p:p + n], p + n
+
+    def num(p, n):
+        b, p = take(p, n)
+        return int.from_bytes(b, "big"), p
+
+    p = 34  # legacy_version, random
+    take(0, 34)
+    n, p = num(p, 1)
+    _, p = take(p, n)  # session id
+    n, p = num(p, 2)
+    _, p = take(p, n)  # cipher suites
+    n, p = num(p, 1)
+    _, p = take(p, n)  # compression methods
+    if p == len(body):
+        return None, off
+    n, p = num(p, 2)
+    end = p + n
+    if end != len(body):
+        raise ValueError("bad extensions length")
+    sni, seen = None, set()
+    while p < end:
+        etype, p = num(p, 2)
+        elen, p = num(p, 2)
+        ext, p = take(p, elen)
+        if etype in seen:
+            raise ValueError("duplicate TLS extension")
+        seen.add(etype)
+        if etype != 0:
+            continue
+        if len(ext) < 2 or int.from_bytes(ext[:2], "big") != len(ext) - 2:
+            raise ValueError("bad server_name extension")
+        q, names = 2, []
+        while q < len(ext):
+            if q + 3 > len(ext):
+                raise ValueError("bad server_name extension")
+            ntype, nlen = ext[q], int.from_bytes(ext[q + 1:q + 3], "big")
+            name = ext[q + 3:q + 3 + nlen]
+            if len(name) != nlen:
+                raise ValueError("bad server_name extension")
+            q += 3 + nlen
+            if ntype == 0:
+                names.append(name)
+        if len(names) != 1:
+            raise ValueError("server_name must hold exactly one host name")
+        try:
+            sni = names[0].decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("server name is not ASCII")
+    return sni, off
+
+
 def parse_target(method, target):
     """(host, port, origin-form path or None). CONNECT takes host:port; others take http://host[:port]/path."""
     if method == "CONNECT":
@@ -397,7 +492,16 @@ class Proxy:
         try:
             if method == "CONNECT":
                 sock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                self.log(client, name, method, host, port, "allow", "allowlisted", 200)
+                try:
+                    rest, sni = self._client_hello(sock, host, rest)
+                    reason = "allowlisted, sni %s" % sni if sni else "allowlisted, no sni (IP literal)"
+                except Refused as r:
+                    if not (r.policy and self.cfg.get("mode") == "observe"):
+                        self.log(client, name, method, host, port, "refuse", r.reason)
+                        return
+                    self.log(client, name, method, host, port, "observe", "would refuse: " + r.reason)
+                    rest, reason = r.data, "observe"
+                self.log(client, name, method, host, port, "allow", reason, 200)
             else:
                 out = ["%s %s %s" % (method, path, version)]
                 for h in lines[1:]:
@@ -413,6 +517,38 @@ class Proxy:
             pass
         finally:
             upstream.close()
+
+    def _client_hello(self, sock, host, buf):
+        """Read the client's ClientHello (buf: bytes already read after the request head) and check its SNI against
+        the CONNECT host. Returns (all bytes read, sni). Raises Refused(policy=True) with .data = the bytes read."""
+        sock.settimeout(self.connect_timeout)
+        want = normalize_name(host) if parse_ip(host) is None else None
+
+        def refuse(reason):
+            r = Refused(403, reason, policy=True)
+            r.data = buf
+            return r
+        while True:
+            try:
+                sni, _ = parse_client_hello(buf)
+                break
+            except _Short:
+                pass
+            except ValueError as exc:
+                raise refuse("tunnel to %s did not start with a TLS ClientHello with SNI (%s)" % (host, exc))
+            try:
+                chunk = sock.recv(16384)
+            except socket.timeout:
+                chunk = b""
+            if not chunk:
+                raise refuse("tunnel to %s closed or idle before a TLS ClientHello" % host)
+            buf += chunk
+        if want is not None:
+            if not sni:
+                raise refuse("TLS ClientHello for %s carries no SNI" % host)
+            if normalize_name(sni) != want:
+                raise refuse("TLS ClientHello SNI %r does not match the CONNECT host %s" % (sni[:255], host))
+        return buf, sni
 
     def _observe_addrs(self, host, port):
         """Observe mode lets a request the allowlist would refuse through, but never to a private address
