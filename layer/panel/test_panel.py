@@ -531,6 +531,14 @@ class RootlessApply(RootlessBase):
         self.assertFalse(out[0]["ok"])
         self.assertEqual(self.spawned, [])
 
+    def test_idle_cron_run_prints_nothing(self):
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = apply_mod.main(["--rootless", "--base", self.base])
+        self.assertEqual((rc, buf.getvalue()), (0, ""))
+
     def test_missing_profile_refuses_to_run(self):
         os.remove(os.path.join(self.base, "state", "profile.json"))
         self.request("apply", {"nav_subtitle": "x"})
@@ -593,6 +601,12 @@ class RootlessPanel(unittest.TestCase):
         self.assertTrue(all("root" in r[1].lower() for r in rows))
         tiles = {t["label"]: t for t in block(out, "status")["payload"]["tiles"]}
         self.assertEqual(tiles["Panic"]["value"], "unavailable")
+
+    def test_absent_egress_config_reads_not_installed(self):
+        os.remove(self.cfg["egress_config"])
+        tiles = {t["label"]: t for t in block(dp.panel_overview(self.cfg), "status")["payload"]["tiles"]}
+        self.assertEqual(tiles["Egress"]["value"], "not installed")
+        self.assertEqual(block(dp.panel_egress(self.cfg), "mode")["payload"]["tiles"][0]["value"], "not installed")
 
     def test_settings_note_says_rootless(self):
         self.assertIn("rootless", dp.current_settings(self.cfg)["note"].lower())

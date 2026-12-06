@@ -164,6 +164,9 @@ def profile(cfg):
 
 
 def egress_mode(cfg):
+    """The egress proxy's mode, or None when no egress-proxy config exists on this host (not installed)."""
+    if not os.path.exists(cfg["egress_config"]):
+        return None
     c = read_json(cfg["egress_config"], {}) or {}
     return c.get("mode", "enforce") if isinstance(c, dict) else "enforce"
 
@@ -203,8 +206,12 @@ def panel_overview(cfg, now=None):
         tiles.append({"label": "Gateway writes", "value": "OFF" if ks["gateway"] else "on",
                       "status": "warn" if ks["gateway"] else "good", "hint": "kill switch file present" if ks["gateway"] else "kill switch clear"})
     mode = egress_mode(cfg)
-    tiles.append({"label": "Egress", "value": mode, "status": "good" if mode == "enforce" else "warn",
-                  "hint": "allowlist enforced" if mode == "enforce" else "logging what it would refuse"})
+    if mode is None:
+        tiles.append({"label": "Egress", "value": "not installed", "status": "warn",
+                      "hint": "no egress-proxy config on this host"})
+    else:
+        tiles.append({"label": "Egress", "value": mode, "status": "good" if mode == "enforce" else "warn",
+                      "hint": "allowlist enforced" if mode == "enforce" else "logging what it would refuse"})
     if "panic" in prof["unavailable"] and not panicked:
         tiles.append({"label": "Panic", "value": "unavailable", "status": "warn", "hint": "needs root (rootless profile)"})
     else:
@@ -289,7 +296,7 @@ def panel_gateway(cfg):
 
 def panel_egress(cfg):
     c = read_json(cfg["egress_config"], {}) or {}
-    mode = c.get("mode", "enforce") if isinstance(c, dict) else "enforce"
+    mode = egress_mode(cfg) or "not installed"
     clients = c.get("clients", []) if isinstance(c, dict) else []
     allow = [[cl.get("name", ""), ", ".join(cl.get("sources", [])), ", ".join(cl.get("allow", [])),
               ", ".join(str(p) for p in cl.get("ports", []))] for cl in clients if isinstance(cl, dict)]
@@ -394,7 +401,7 @@ def current_settings(cfg):
     values = {
         # live state where the control itself says it; the desired value otherwise
         "gateway_writes": "off" if kill_switches(cfg["etc"])["gateway"] else "on",
-        "egress_mode": egress_mode(cfg),
+        "egress_mode": egress_mode(cfg) or "enforce",  # the schema default; Overview says "not installed"
         "attest_every_minutes": int(dv.get("attest_every_minutes", applied.get("values", {}).get("attest_every_minutes", 60))),
         "nav_subtitle": str(dv.get("nav_subtitle", applied.get("values", {}).get("nav_subtitle", "with Determinity"))),
         "host": reps[0].get("host", "") if reps else "",
