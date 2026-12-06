@@ -16,8 +16,9 @@ Each request is decided from the client's source address and the requested host 
 
   CONNECT host:port            tunnel (TLS only). After "200 Connection established" the proxy reads the
                                client's TLS ClientHello before relaying anything: it must carry a server name
-                               (SNI) equal to the CONNECT host, so a tunnel opened for an allowed name cannot carry
-                               a TLS session for another site served from the same addresses. Not a ClientHello,
+                               (SNI) equal to the CONNECT host. That binds the TLS name, not the site behind it: a
+                               CDN that routes by the encrypted Host header (Fastly) still serves its other
+                               customers through a tunnel opened for an allowed name (README, Limits). Not a ClientHello,
                                no SNI, or another name: the tunnel is closed and the decision logged as refuse
                                (observe mode logs "would refuse" and relays). A CONNECT to an allowed IP literal
                                needs a ClientHello but no particular SNI: the destination is the address itself.
