@@ -22,12 +22,13 @@ services:
     memswap_limit: 5g      # example: 1g of swap on top of the memory limit
     cpu_shares: 4096       # default is 1024: the platform wins CPU contention against agent workloads
     # Patch hook: runs patches/stuck-threshold.py, then starts the original command.
-    # `|| true` keeps a failed patch from blocking startup. The doubled $$ stops
-    # compose from expanding it. Undo: delete these two keys and the mount, then
-    # `trinity up -d backend`.
+    # A failed patch stops the backend from starting (the patch prints one
+    # "stuck-threshold patch: ..." line to stderr and exits 1), so unpatched code never
+    # runs unnoticed. The doubled $$ stops compose from expanding it. Undo: delete these
+    # two keys and the mount, then `trinity up -d backend`.
     volumes:
       - ${BOX_PATCHES_DIR:-./patches}:/patches:ro
-    entrypoint: ["sh", "-c", "python /patches/stuck-threshold.py || true; exec \"$$@\"", "--"]
+    entrypoint: ["sh", "-c", "python /patches/stuck-threshold.py && exec \"$$@\"", "--"]
     depends_on:
       postgres:
         condition: service_healthy

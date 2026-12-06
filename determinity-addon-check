@@ -8,7 +8,8 @@
 2. The stuck-threshold patch: the backend log must contain a line that, after the compose prefix
    "<container> | " is removed, is exactly "stuck-threshold patch: applied" or
    "stuck-threshold patch: already applied". Substring matching is wrong: the failure lines
-   ("... NOT applied ...") also contain the word "applied".
+   ("... NOT applied ...") also contain the word "applied". The last status line in the log decides, so
+   a failure after an earlier success is reported.
 3. ui-mark (when installed): the stock UI's index page must carry the mark's stylesheet link exactly as the
    installed nginx config writes it (same ?v=), and the stylesheet it links must be byte-identical to the
    installed one. The UI is read at --ui-url, default http://<FRONTEND_BIND_ADDRESS or 127.0.0.1>:<FRONTEND_PORT
@@ -30,19 +31,19 @@ PREFIX = re.compile(r"^\S+\s+\|\s?")  # "trinity-backend  | " or "backend-1  | "
 
 
 def patch_state(text):
-    """Return ('ok', line) | ('failed', line) | ('missing', '')."""
-    failed = ""
+    """Return ('ok', line) | ('failed', line) | ('missing', ''). The last status line wins."""
+    last = ""
     for raw in text.splitlines():
         line = raw.rstrip("\r")
         m = PREFIX.match(line)
         if m:
             line = line[m.end():]
         line = line.strip()
-        if line in OK_LINES:
-            return "ok", line
-        if line.startswith("stuck-threshold patch:") and not failed:
-            failed = line
-    return ("failed", failed) if failed else ("missing", "")
+        if line.startswith("stuck-threshold patch:"):
+            last = line
+    if not last:
+        return "missing", ""
+    return ("ok" if last in OK_LINES else "failed"), last
 
 
 def sha(path):
