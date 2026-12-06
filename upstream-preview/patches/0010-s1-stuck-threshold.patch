@@ -9,10 +9,11 @@ check_business_health compared execution start times against a hard-coded
 It now takes stuck_threshold_s (default 1800, unchanged) and perform_health_check
 passes config.stuck_execution_threshold. Adds a regression test.
 ---
- src/backend/services/monitoring_service.py   |  13 +-
- tests/unit/test_monitoring_dormant_skip.py   |   2 +-
- tests/unit/test_stuck_execution_threshold.py | 211 +++++++++++++++++++
- 3 files changed, 220 insertions(+), 6 deletions(-)
+ src/backend/services/monitoring_service.py    |  13 +-
+ .../test_4702_perform_health_check_zero.py    |   2 +-
+ tests/unit/test_monitoring_dormant_skip.py    |   2 +-
+ tests/unit/test_stuck_execution_threshold.py  | 211 ++++++++++++++++++
+ 4 files changed, 221 insertions(+), 7 deletions(-)
  create mode 100644 tests/unit/test_stuck_execution_threshold.py
 
 diff --git a/src/backend/services/monitoring_service.py b/src/backend/services/monitoring_service.py
@@ -60,6 +61,19 @@ index 0121cad75..3d70ebc3a 100644
      )
  
      # Aggregate results
+diff --git a/tests/unit/test_4702_perform_health_check_zero.py b/tests/unit/test_4702_perform_health_check_zero.py
+index 3ad16cc22..140d53470 100644
+--- a/tests/unit/test_4702_perform_health_check_zero.py
++++ b/tests/unit/test_4702_perform_health_check_zero.py
+@@ -94,7 +94,7 @@ def monitoring_service(monkeypatch):
+             agent_name=name, reachable=False, latency_ms=0.0, checked_at=now
+         )
+ 
+-    async def fake_business(name, _timeout):
++    async def fake_business(name, _timeout, _stuck_threshold_s=1800):
+         return BusinessHealthCheck(agent_name=name, status="unknown", checked_at=now)
+ 
+     def fake_docker_check(name):
 diff --git a/tests/unit/test_monitoring_dormant_skip.py b/tests/unit/test_monitoring_dormant_skip.py
 index 9b3d4b63c..8ed4a68d3 100644
 --- a/tests/unit/test_monitoring_dormant_skip.py

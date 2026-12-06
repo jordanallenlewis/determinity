@@ -27,25 +27,25 @@ Codex cannot enforce.
  docker/base-image/Dockerfile                  |   1 +
  .../agent_server/services/codex_guardrails.py | 213 +++++
  .../agent_server/services/codex_runtime.py    | 116 ++-
- docker/base-image/hooks/codex-shim.py         | 233 +++++
+ docker/base-image/hooks/codex-shim.py         | 236 +++++
  docker/base-image/startup.sh                  |  22 +
  docs/memory/architecture/api-endpoints.md     |   1 +
  docs/memory/feature-flows/codex-runtime.md    |   3 +-
  docs/memory/requirements/runtimes.md          |  78 +-
  src/backend/models.py                         |  13 +
- src/backend/routers/agent_config.py           | 234 ++++-
+ src/backend/routers/agent_config.py           | 235 ++++-
  src/backend/services/agent_route_tiers.json   |   6 +
  src/backend/services/agent_service/helpers.py |  12 +
- .../services/agent_service/lifecycle.py       |  82 ++
+ .../services/agent_service/lifecycle.py       |  83 ++
  .../services/subscription_auto_switch.py      |  52 ++
  .../test_2186_start_stopped_agent_recreate.py |   1 +
  .../test_2996_owner_config_person_only.py     |   5 +-
- tests/unit/test_codex_guardrails.py           | 503 +++++++++++
+ tests/unit/test_codex_guardrails.py           | 518 +++++++++++
  tests/unit/test_codex_model.py                | 123 +++
  tests/unit/test_codex_subscription_gate.py    | 172 ++++
  .../test_ent819_no_platform_links_in_home.py  |  52 +-
  tests/unit/test_runtime_switch.py             | 835 ++++++++++++++++++
- 21 files changed, 2741 insertions(+), 16 deletions(-)
+ 21 files changed, 2761 insertions(+), 16 deletions(-)
  create mode 100644 docker/base-image/agent_server/services/codex_guardrails.py
  create mode 100644 docker/base-image/hooks/codex-shim.py
  create mode 100644 tests/unit/test_codex_guardrails.py
@@ -535,10 +535,10 @@ index a9d5e597a..d3581d848 100644
              raise
 diff --git a/docker/base-image/hooks/codex-shim.py b/docker/base-image/hooks/codex-shim.py
 new file mode 100644
-index 000000000..5d4cf1d67
+index 000000000..4775fb929
 --- /dev/null
 +++ b/docker/base-image/hooks/codex-shim.py
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,236 @@
 +#!/usr/bin/env python3
 +"""PATH-front command shim for the Codex runtime.
 +
@@ -587,6 +587,9 @@ index 000000000..5d4cf1d67
 +DEFAULT_LOG = "/logs/guardrails.jsonl"
 +DEFAULT_MARKER = "/opt/trinity/skill-gates-active"
 +HOME = "/home/developer"
++# A logged path keeps its tail (the file name is the part that matters) and is
++# bounded by PATH_MAX, as the Claude-side file guardrail logs the full path.
++PATH_LOG_MAX = 4096
 +
 +SHELLS = frozenset({"bash", "sh", "dash"})
 +READERS = frozenset({
@@ -759,7 +762,7 @@ index 000000000..5d4cf1d67
 +            hit = _protected(arg, deny, allow)
 +            if hit:
 +                _refuse(log, f"protected path ({hit})", tool="Read", command=name,
-+                        path=_normalise(arg)[:120])
++                        path=_normalise(arg)[-PATH_LOG_MAX:])
 +
 +    real_path = opts["--real-path"] or os.environ.get("PATH", "")
 +    real = shutil.which(name, path=real_path)
@@ -944,7 +947,7 @@ index 3ff982298..35c4c948d 100644
      """Body for POST /api/agents/{name}/executions/{id}/result (#1083).
  
 diff --git a/src/backend/routers/agent_config.py b/src/backend/routers/agent_config.py
-index 2539540ce..b141bf891 100644
+index 2539540ce..f9ad2ec52 100644
 --- a/src/backend/routers/agent_config.py
 +++ b/src/backend/routers/agent_config.py
 @@ -1,12 +1,15 @@
@@ -990,7 +993,7 @@ index 2539540ce..b141bf891 100644
      # trinity-enterprise#341: the stored tool-access profile is kept (never
      # taken from the body), and once one is stored the tool list belongs to it.
      from services.agent_service.tool_access import apply_guardrails_put
-@@ -905,3 +927,213 @@ async def set_agent_capability_grant(
+@@ -905,3 +927,214 @@ async def set_agent_capability_grant(
              agent_name, capability, body.granted, admin_user, request=request,
              log=platform_audit_service.log)
      return SkillManagerGrantResult(**result)
@@ -1084,7 +1087,8 @@ index 2539540ce..b141bf891 100644
 +    if runtime == "codex":
 +        # The Claude hooks and `disallowed_tools` do not run under Codex: an
 +        # agent whose deny list cannot be enforced there stays where it is.
-+        disallowed = (db.get_guardrails_config(agent_name) or {}).get("disallowed_tools") or []
++        guardrails = await asyncio.to_thread(db.get_guardrails_config, agent_name)
++        disallowed = (guardrails or {}).get("disallowed_tools") or []
 +        unenforceable = [t for t in disallowed if t not in _CODEX_ENFORCED_DISALLOWED]
 +        if unenforceable:
 +            raise HTTPException(
@@ -1107,7 +1111,7 @@ index 2539540ce..b141bf891 100644
 +            )
 +        binds = {auth_dir: {"bind": CODEX_AUTH_MOUNT, "mode": "rw"}}
 +
-+    container = get_agent_container(agent_name)
++    container = await asyncio.to_thread(get_agent_container, agent_name)
 +    if not container:
 +        raise HTTPException(status_code=404, detail="Agent not found")
 +    if binds and getattr(container, "status", None) != "running":
@@ -1124,7 +1128,7 @@ index 2539540ce..b141bf891 100644
 +        # Read again under the lock: a credential restart that held it may
 +        # have replaced the container, and the recreate must start from the
 +        # one that runs now.
-+        container = get_agent_container(agent_name)
++        container = await asyncio.to_thread(get_agent_container, agent_name)
 +        if not container:
 +            raise HTTPException(status_code=404, detail="Agent not found")
 +        if binds and getattr(container, "status", None) != "running":
@@ -1132,14 +1136,14 @@ index 2539540ce..b141bf891 100644
 +                status_code=409,
 +                detail="start the agent first: the shared Codex auth check runs inside it",
 +            )
-+        if db.agent_has_running_execution(agent_name):
++        if await asyncio.to_thread(db.agent_has_running_execution, agent_name):
 +            raise HTTPException(
 +                status_code=409,
 +                detail="agent has a running execution; retry when it is idle",
 +            )
 +        previous = get_agent_runtime(agent_name)
 +        previous_model = await asyncio.to_thread(read_runtime_model, agent_name)
-+        owner = db.get_agent_owner(agent_name)
++        owner = await asyncio.to_thread(db.get_agent_owner, agent_name)
 +        owner_username = (owner or {}).get("owner_username") or "system"
 +        await recreate_container_with_updated_config(
 +            agent_name, container, owner_username,
@@ -1151,7 +1155,7 @@ index 2539540ce..b141bf891 100644
 +            preserve_run_state=True,
 +        )
 +        if binds:
-+            switched = get_agent_container(agent_name)
++            switched = await asyncio.to_thread(get_agent_container, agent_name)
 +            probe = await execute_command_in_container(
 +                switched.name, _SHARED_AUTH_PROBE, timeout=20, user="developer",
 +            ) if switched else {"exit_code": 1}
@@ -1245,7 +1249,7 @@ index e8efdc31f..ebfa129b3 100644
      subscription_id = db.get_agent_subscription_id(agent_name)
      if subscription_id is not None:
 diff --git a/src/backend/services/agent_service/lifecycle.py b/src/backend/services/agent_service/lifecycle.py
-index ea15579a3..1a1a21ea2 100644
+index ea15579a3..24f4ca47b 100644
 --- a/src/backend/services/agent_service/lifecycle.py
 +++ b/src/backend/services/agent_service/lifecycle.py
 @@ -1068,6 +1068,9 @@ async def recreate_container_with_updated_config(
@@ -1302,7 +1306,7 @@ index ea15579a3..1a1a21ea2 100644
  
      try:
          new_container = await _provision_folders_and_run_agent_container(
-@@ -1755,6 +1781,62 @@ async def _read_template_yaml_from_volume(agent_name: str) -> dict:
+@@ -1755,6 +1781,63 @@ async def _read_template_yaml_from_volume(agent_name: str) -> dict:
          return {}
  
  
@@ -1345,11 +1349,12 @@ index ea15579a3..1a1a21ea2 100644
 +    repeating the switch with `shared_codex_auth`.
 +    """
 +    try:
++        volume = await asyncio.to_thread(_workspace_volume_name, agent_name)
 +        await containers_run(
 +            "trinity-agent-base:latest",
 +            command=["python3", "-c", _PERSIST_RUNTIME_SCRIPT,
 +                     runtime, model or ""],
-+            volumes={_workspace_volume_name(agent_name): {"bind": "/home/developer", "mode": "rw"}},
++            volumes={volume: {"bind": "/home/developer", "mode": "rw"}},
 +            remove=True,
 +            network_disabled=True,
 +        )
@@ -1366,7 +1371,7 @@ index ea15579a3..1a1a21ea2 100644
  async def recreate_missing_container(agent_name: str):
      """Rebuild a container for an existing agent that has **no** container —
 diff --git a/src/backend/services/subscription_auto_switch.py b/src/backend/services/subscription_auto_switch.py
-index 2f4fdde65..8d4c93b00 100644
+index 2f4fdde65..de9ca38f7 100644
 --- a/src/backend/services/subscription_auto_switch.py
 +++ b/src/backend/services/subscription_auto_switch.py
 @@ -370,6 +370,34 @@ def select_best_alternative_subscription(
@@ -1410,7 +1415,7 @@ index 2f4fdde65..8d4c93b00 100644
  
 +    # A container switched to codex must not be moved between Claude
 +    # subscriptions: the switch would push a Claude token into it.
-+    if _container_takes_no_claude_token(agent_name):
++    if await asyncio.to_thread(_container_takes_no_claude_token, agent_name):
 +        return None
 +
      # #799: serialize the read→decide→assign→restart window per agent so two
@@ -1420,7 +1425,7 @@ index 2f4fdde65..8d4c93b00 100644
          sub_at_entry = db.get_agent_subscription_id(agent_name)
          if not sub_at_entry:
              return None
-+        if _container_takes_no_claude_token(agent_name):
++        if await asyncio.to_thread(_container_takes_no_claude_token, agent_name):
 +            return None
          evidence = await asyncio.to_thread(_assigned_subscription_is_refused, sub_at_entry)
          if not evidence:
@@ -1429,7 +1434,7 @@ index 2f4fdde65..8d4c93b00 100644
          # is recorded, so the caller's wording falls through to its own.
          walk.stop_reason = "no_subscription"
          return None
-+    if _container_takes_no_claude_token(agent_name):
++    if await asyncio.to_thread(_container_takes_no_claude_token, agent_name):
 +        # A container switched to codex keeps its Claude subscription row, but
 +        # its refusals are not that subscription's: recording one would mark
 +        # the subscription limited for every agent sharing it, and the next
@@ -1491,10 +1496,10 @@ index 2f5c361d4..c023bb6ff 100644
  
 diff --git a/tests/unit/test_codex_guardrails.py b/tests/unit/test_codex_guardrails.py
 new file mode 100644
-index 000000000..347e4b97b
+index 000000000..2130f4bc6
 --- /dev/null
 +++ b/tests/unit/test_codex_guardrails.py
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,518 @@
 +"""The guardrails the Codex runtime has in place of Claude's hooks.
 +
 +One selftest per guardrail, each against the real code:
@@ -1890,6 +1895,21 @@ index 000000000..347e4b97b
 +        assert r.returncode == 126, (reader, args)
 +        assert "KEY=value" not in r.stdout
 +    (event, *_) = shims.events()
++    assert event["path"] == str(sub / ".env")
++
++
++def test_a_long_refused_path_is_logged_whole(shims):
++    """The audit line keeps the whole path, file name included, however deep
++    the working directory is (a 120-character cut dropped the file name)."""
++    sub = shims.tmp / ("d" * 60) / ("e" * 60) / "project"
++    sub.mkdir(parents=True)
++    (sub / ".env").write_text("KEY=value\n")
++    r = subprocess.run([os.path.join(shims.dir, "cat"), ".env"], capture_output=True,
++                       text=True, cwd=str(sub),
++                       env=dict(os.environ, PATH=shims.dir + os.pathsep + os.environ["PATH"]))
++    assert r.returncode == 126
++    (event,) = shims.events()
++    assert len(event["path"]) > 120
 +    assert event["path"] == str(sub / ".env")
 +
 +
