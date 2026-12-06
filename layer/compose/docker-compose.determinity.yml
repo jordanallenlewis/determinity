@@ -30,11 +30,14 @@ services:
     # Patch hook: runs patches/stuck-threshold.py, then starts the original command.
     # A failed patch stops the backend from starting (the patch prints one
     # "stuck-threshold patch: ..." line to stderr and exits 1), so unpatched code never
-    # runs unnoticed. The doubled $$ stops compose from expanding it. Undo: delete these
-    # two keys and the mount, then `trinity up -d backend`.
+    # runs unnoticed. When the script is absent (the add-on was uninstalled but this
+    # container was not recreated yet) the hook prints one line and starts the backend
+    # unpatched; determinity-addon-check reports that line. The doubled $$ stops compose
+    # from expanding it. Undo: delete these two keys and the mount, then
+    # `trinity up -d backend`.
     volumes:
       - ${BOX_PATCHES_DIR:-./patches}:/patches:ro
-    entrypoint: ["sh", "-c", "python /patches/stuck-threshold.py && exec \"$$@\"", "--"]
+    entrypoint: ["sh", "-c", "if [ -e /patches/stuck-threshold.py ]; then python /patches/stuck-threshold.py || exit 1; else echo 'stuck-threshold patch: script absent, NOT applied' >&2; fi; exec \"$$@\"", "--"]
     depends_on:
       postgres:
         condition: service_healthy

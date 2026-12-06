@@ -164,11 +164,42 @@ class StuckPatchTests(unittest.TestCase):
         self.assertTrue(r.stderr.startswith("stuck-threshold patch: target line missing, NOT applied"), r.stderr)
         self.assertEqual(h.slurp(self.target), src)
 
-    def test_compose_hook_stops_on_failure(self):
+    def run_hook(self, script):
+        """Run the compose entrypoint hook with /patches pointing at a temp dir; the command is `echo started`."""
+        import json
         src = h.slurp(COMPOSE)
-        hook = re.search(r'^\s*entrypoint: (\[.*\])$', src, re.M).group(1)
-        self.assertNotIn("|| true", src)
-        self.assertIn('python /patches/stuck-threshold.py && exec', hook)
+        hook = json.loads(re.search(r'^\s*entrypoint: (\[.*\])$', src, re.M).group(1))
+        self.assertEqual(hook[:2], ["sh", "-c"])
+        pdir = os.path.join(self.tmp, "patches")
+        os.makedirs(pdir, exist_ok=True)
+        if script is not None:
+            h.spit(os.path.join(pdir, "stuck-threshold.py"), script)
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        if not os.path.exists(os.path.join(bindir, "python")):
+            os.symlink(sys.executable, os.path.join(bindir, "python"))
+        body = hook[2].replace("$$", "$").replace("/patches/", pdir + "/")
+        env = dict(os.environ, PATH=bindir + os.pathsep + os.environ.get("PATH", ""))
+        return subprocess.run(["sh", "-c", body] + hook[3:] + ["echo", "started"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env=env)
+
+    def test_compose_hook_stops_on_failure(self):
+        self.assertNotIn("|| true", h.slurp(COMPOSE))
+        r = self.run_hook("import sys\nprint('stuck-threshold patch: x', file=sys.stderr)\nsys.exit(1)\n")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.stdout, "")  # the backend command did not start
+
+    def test_compose_hook_starts_after_success(self):
+        r = self.run_hook("print('stuck-threshold patch: applied')\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["stuck-threshold", "patch:", "applied", "started"])
+
+    def test_compose_hook_skips_when_script_absent(self):
+        # after uninstall the patch file is gone but the container keeps the hook until it is recreated
+        r = self.run_hook(None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "started")
+        self.assertEqual(r.stderr.strip(), "stuck-threshold patch: script absent, NOT applied")
 
 
 if __name__ == "__main__":
