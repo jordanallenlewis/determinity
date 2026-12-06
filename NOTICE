@@ -1,0 +1,9 @@
+determinity
+Copyright 2026 Jordan Allen Lewis
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is an add-on for Trinity by Ability AI (https://github.com/abilityai/trinity),
+which is licensed under the Apache License, Version 2.0. Trinity is not included in
+this repository; the compose override runs Trinity's own published images, and
+upstream-preview/ fetches Trinity's source at build time.

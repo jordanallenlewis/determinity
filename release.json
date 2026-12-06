@@ -1,6 +1,6 @@
 {
   "name": "determinity",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "tested_upstream": {
     "repo": "abilityai/trinity",
     "tag": "v1.0.5",
