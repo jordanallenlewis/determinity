@@ -201,6 +201,115 @@ class CollisionTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("warning: nft tables not checked (Operation not permitted)", r.stdout)
 
+    def test_own_table_loaded_by_hand_is_not_a_collision(self):
+        # firewall README steps 3 and 5 load and persist the table by hand: the record holds agents.nft, and
+        # firewall_loaded stays false. --enable is the re-run the installer asks for.
+        self.assertEqual(h.install(self.root).returncode, 0)
+        nft = self.fake_nft("table inet determinity_agents\n")
+        r = h.install(self.root, "--enable", "--nft", nft)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("collision:", r.stdout)
+        # without the add-on's record the same table is someone else's
+        other = h.make_root()
+        self.addCleanup(shutil.rmtree, other, True)
+        self.assertEqual(h.install(other, "--dry-run", "--nft", nft).returncode, 3)
+
+    def test_old_table_collides_even_without_load_firewall(self):
+        nft = self.fake_nft("table inet homeserver_agents\n")
+        r = h.install(self.root, "--dry-run", "--nft", nft)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("collision: nft-table inet homeserver_agents", r.stdout)
+
+    def test_old_units_not_named_hs(self):
+        # the older layer's broker, merge gate, signer and gateway units (unit text as the older layer ships it)
+        sd = self.root + "/etc/systemd/system"
+        os.makedirs(sd)
+        h.spit(sd + "/ghbroker.service", "[Service]\nExecStart=/usr/bin/python3 -I /usr/local/sbin/hs-ghbroker\n")
+        h.spit(sd + "/merge-gate.service", "[Service]\nExecStart=/usr/local/sbin/hs-merge-gate --once\n")
+        h.spit(sd + "/merge-gate.timer", "[Timer]\nOnUnitActiveSec=1min\nUnit=merge-gate.service\n")
+        h.spit(sd + "/review-signer.socket", "[Unit]\nConditionPathExists=!/etc/homeserver/review-signer.disable\n")
+        h.spit(sd + "/review-signer@.service", "[Service]\nExecStart=/usr/bin/python3 -I /usr/local/sbin/hs-review-signer\n")
+        h.spit(sd + "/gateway.service", "[Service]\nEnvironment=GATEWAY_ACL=/etc/homeserver/gateway/acl.json\n")
+        h.spit(sd + "/unrelated.service", "[Service]\nExecStart=/usr/bin/true\n")
+        h.spit(sd + "/unrelated.timer", "[Timer]\nOnCalendar=daily\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        for u in ("ghbroker.service", "merge-gate.service", "merge-gate.timer", "review-signer.socket",
+                  "review-signer@.service", "gateway.service"):
+            self.assertIn("collision: unit %s  (/etc/systemd/system, reads the older layer: " % u, r.stdout)
+        self.assertIn("merge-gate.timer  (/etc/systemd/system, reads the older layer: starts merge-gate.service)",
+                      r.stdout)
+        self.assertNotIn("unrelated", r.stdout)
+
+    def test_add_on_units_are_not_old_units(self):
+        self.assertEqual(h.install(self.root).returncode, 0)
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("collision:", r.stdout)
+
+    def test_leftover_old_compose_files(self):
+        for n in ("docker-compose.box.yml", "release.env"):
+            h.spit(self.root + h.TDIR + "/" + n, "x\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("collision: file /srv/trinity/docker-compose.box.yml  (older compose layer", r.stdout)
+        self.assertIn("collision: file /srv/trinity/release.env  (older compose layer", r.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read a mode 000 directory")
+    def test_unreadable_spool_warns(self):
+        spool = self.root + "/var/spool/cron/crontabs"
+        os.makedirs(spool)
+        h.spit(spool + "/ops", "@reboot hs-desk --once\n")
+        os.chmod(spool, 0)
+        self.addCleanup(os.chmod, spool, 0o700)
+        r = h.install(self.root, "--dry-run")
+        self.assertIn("warning: /var/spool/cron/crontabs is not readable (run as root): user crontabs not checked",
+                      r.stdout)
+
+    def test_cron_d_any_name_and_periodic_dirs(self):
+        os.makedirs(self.root + "/etc/cron.d")
+        h.spit(self.root + "/etc/cron.d/backups", "SHELL=/bin/sh\n0 3 * * * root /usr/local/sbin/hs-backup\n"
+                                                  "@daily root /usr/bin/true\n")
+        for d in ("hourly", "daily", "weekly", "monthly"):
+            os.makedirs(self.root + "/etc/cron." + d)
+            h.spit(self.root + "/etc/cron.%s/hs-%s" % (d, d), "#!/bin/sh\n")
+            h.spit(self.root + "/etc/cron.%s/logrotate" % d, "#!/bin/sh\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("collision: cron /etc/cron.d/backups:2  (runs an hs-* command)", r.stdout)
+        self.assertNotIn("/etc/cron.d/backups:1", r.stdout)
+        self.assertNotIn("/etc/cron.d/backups:3", r.stdout)
+        for d in ("hourly", "daily", "weekly", "monthly"):
+            self.assertIn("collision: cron /etc/cron.%s/hs-%s" % (d, d), r.stdout)
+        self.assertNotIn("logrotate", r.stdout)
+
+    def test_cron_matches_commands_not_any_hs_word(self):
+        os.makedirs(self.root + "/etc")
+        h.spit(self.root + "/etc/crontab", "0 4 * * * root rsync -a /srv/photos /mnt/hs-archive\n"
+                                           "0 5 * * * root cd / && hs-nightly --quiet\n"
+                                           "0 6 * * * root echo hs-not-a-command\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertNotIn("/etc/crontab:1", r.stdout)
+        self.assertIn("collision: cron /etc/crontab:2  (runs an hs-* command)", r.stdout)
+        self.assertNotIn("/etc/crontab:3", r.stdout)
+
+    def test_own_trinity_wrapper_is_not_an_old_wrapper(self):
+        os.makedirs(self.root + "/usr/local/sbin")
+        own = self.root + "/usr/local/sbin/trinity"
+        # the compose README's wrapper, copied as `trinity`
+        shutil.copy(os.path.join(h.REPO, "layer", "compose", "trinity"), own)
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("older compose wrapper", r.stdout)
+        # a link to the installed determinity-trinity, on a re-install
+        os.remove(own)
+        self.assertEqual(h.install(self.root).returncode, 0)
+        os.symlink("determinity-trinity", own)
+        r = h.install(self.root)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("older compose wrapper", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
