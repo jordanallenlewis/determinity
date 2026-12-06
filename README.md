@@ -14,6 +14,10 @@ sudo ./install.sh --trinity-dir /srv/trinity
 
 Check it later with `determinity-addon-check`. Remove it with `sudo ./install.sh --uninstall`.
 
+Exit codes: 0 done (or a clean dry run); 2 usage error or refused (unknown component, not a stock Trinity
+directory, unsupported `TRINITY_IMAGE_TAG`); 3 collisions with an older layer, in a dry run and a real run
+(a real run writes nothing). `--force` overrides collisions only, never the version check.
+
 Docs: <docs-link>. Issues: <issues-link>. License: Apache-2.0.
 
 ## upstream-preview (optional)

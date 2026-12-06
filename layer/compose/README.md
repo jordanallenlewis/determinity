@@ -9,7 +9,7 @@
 - sets example memory limits and `cpu_shares`;
 - makes the backend and scheduler wait for a healthy postgres;
 - puts the OpenTelemetry collector behind an `otel` profile, loopback only;
-- mounts `../patches` and runs `patches/stuck-threshold.py` before the backend starts (`python /patches/stuck-threshold.py && exec "$@"`). If the patch cannot be applied, it prints one `stuck-threshold patch: ...` line to stderr and exits 1, and the backend does not start: `determinity-trinity logs backend` shows why. See `../patches/README.md` for what to do then.
+- mounts `../patches` and runs `patches/stuck-threshold.py` before the backend starts . If the patch cannot be applied, it prints one `stuck-threshold patch: ...` line to stderr and exits 1, and the backend does not start: `determinity-trinity logs backend` shows why. If the script is absent (the add-on was uninstalled and this container not yet recreated), the hook prints `stuck-threshold patch: script absent, NOT applied` and starts the backend unpatched; `install.sh --uninstall` prints the command that recreates the backend without the override. On upstream-preview images, which carry the same fix as patch 0010, the patch prints `already applied (upstream-preview patch 0010)`. See `../patches/README.md` for what to do then.
 
 `trinity` is a wrapper that runs `docker compose -p trinity -f docker-compose.hosted.yml -f docker-compose.determinity.yml "$@"` from `$TRINITY_DIR`. Run compose through it, never bare. `install.sh` installs it as `determinity-trinity`.
 

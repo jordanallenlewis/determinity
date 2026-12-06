@@ -15,6 +15,11 @@ import shutil
 import subprocess
 import sys
 
+# Exit codes: 0 done (or a clean dry run), 2 usage error or refused (unknown component, not a stock Trinity
+# directory, unsupported version), 3 collisions with an older layer (real run: nothing written; dry run: a real
+# run would refuse). --force overrides collisions only.
+EXIT_COLLISION = 3
+
 STATE = "/var/lib/determinity-addon"
 RECORD = STATE + "/install-record.json"
 SBIN = "/usr/local/sbin"
@@ -38,6 +43,15 @@ FIREWALL_STUB = ("# determinity add-on uninstalled. This file is left so that an
 # An older layer of the same kind (systemd units hs-*, config under /etc/homeserver, nft tables homeserver*) runs the
 # same jobs on the same ports. The add-on never removes it: moving over is a cut-over (layer/ops/README.md).
 OLD_UNIT_GLOB = "hs-*"
+# every systemd unit path an older layer may have used (system units; /etc/systemd/system first)
+UNIT_DIRS = [SYSTEMD, "/usr/local/lib/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system",
+             "/run/systemd/system"]
+CRON_DIRS = ["/etc/cron.d"]
+CRONTABS = ["/etc/crontab"]
+CRON_SPOOL = "/var/spool/cron/crontabs"
+OLD_CRON_LINE = re.compile(r"(^|[\s/])hs-[A-Za-z0-9_.-]+")
+# the older layer's own commands, and its compose wrapper (the add-on ships the same wrapper as determinity-trinity)
+OLD_WRAPPER = SBIN + "/trinity"
 OLD_ETC = "/etc/homeserver"
 OLD_TABLE_PREFIX = "homeserver"
 
@@ -202,10 +216,29 @@ class Installer:
     def collisions(self, rec, comps):
         """[(kind, name, note)] for an existing older layer this install would run next to."""
         found = []
-        units = set()
-        for p in glob.glob(self.real(SYSTEMD) + "/" + OLD_UNIT_GLOB) + glob.glob(self.real(SYSTEMD) + "/*.wants/" + OLD_UNIT_GLOB):
-            units.add(os.path.basename(p))
-        found += [("unit", u, SYSTEMD) for u in sorted(units)]
+        for d in UNIT_DIRS:
+            units = set()
+            for p in glob.glob(self.real(d) + "/" + OLD_UNIT_GLOB) + glob.glob(self.real(d) + "/*.wants/" + OLD_UNIT_GLOB):
+                units.add(os.path.basename(p))
+            found += [("unit", u, d) for u in sorted(units)]
+        for d in CRON_DIRS:
+            found += [("cron", d + "/" + os.path.basename(p), "") for p in sorted(glob.glob(self.real(d) + "/hs-*"))]
+        tabs = CRONTABS + [CRON_SPOOL + "/" + os.path.basename(p) for p in sorted(glob.glob(self.real(CRON_SPOOL) + "/*"))]
+        for tab in tabs:
+            try:
+                lines = read_bytes(self.real(tab)).decode("utf-8", "replace").splitlines()
+            except OSError:
+                continue
+            for n, line in enumerate(lines, 1):
+                if not line.lstrip().startswith("#") and OLD_CRON_LINE.search(line):
+                    found.append(("cron", "%s:%d" % (tab, n), "runs an hs-* command"))
+        for p in sorted(glob.glob(self.real(SBIN) + "/" + OLD_UNIT_GLOB)):
+            found.append(("command", SBIN + "/" + os.path.basename(p), ""))
+        try:
+            if b"docker-compose.hosted.yml" in read_bytes(self.real(OLD_WRAPPER)):
+                found.append(("command", OLD_WRAPPER, "older compose wrapper"))
+        except OSError:
+            pass
         if os.path.lexists(self.real(OLD_ETC)):
             found.append(("dir", OLD_ETC, ""))
         if self.root == "" or self.a.nft != "nft":
@@ -273,10 +306,10 @@ class Installer:
             self.say("collision:", "%s %s" % (kind, name), note)
         refuse = bool(found) and not a.force
         if refuse and not self.dry:
-            print("install: %d collision(s) with an existing layer; nothing written. Stop and disable the old units "
-                  "first (layer/ops/README.md, \"Moving from an older hs-* layer\"), or re-run with --force."
+            print("install: %d collision(s) with an existing layer; nothing written. Clear them first "
+                  "(layer/ops/README.md, \"Moving from an older hs-* layer\"), or re-run with --force."
                   % len(found), file=sys.stderr)
-            return 2
+            return EXIT_COLLISION
         if found and a.force:
             print("warning: %d collision(s); --force given, installing anyway" % len(found))
         items = plan_items(a.repo, comps, tdir)
@@ -313,7 +346,7 @@ class Installer:
         if refuse:
             print("install: a real install would refuse: %d collision(s) (see above); --force overrides" % len(found),
                   file=sys.stderr)
-            return 2
+            return EXIT_COLLISION
         return 0
 
     def ensure_dirs(self, rec, logical_dir):
@@ -462,7 +495,10 @@ class Installer:
 
 
 def main(argv):
-    p = argparse.ArgumentParser(prog="install.sh", description=__doc__)
+    p = argparse.ArgumentParser(prog="install.sh", description=__doc__,
+                                epilog="exit codes: 0 done or clean dry run; 2 usage error or refused (unknown "
+                                       "component, not a stock Trinity dir, unsupported version); 3 collisions with "
+                                       "an older layer (dry and real run; --force overrides collisions only)")
     p.add_argument("--repo", required=True, help=argparse.SUPPRESS)
     p.add_argument("--trinity-dir")
     p.add_argument("--root", default="/")

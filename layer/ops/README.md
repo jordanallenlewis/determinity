@@ -59,19 +59,39 @@ not side by side: two caretakers or two ops desks would act on the same agents a
 twice.
 
 1. `./install.sh --trinity-dir DIR --dry-run` lists what it finds as
-   `collision: <kind> <name>` (units, `/etc/homeserver`, nft tables, listeners on the
-   gateway and sign-in gate ports read from `../gateway/gateway.service` and
-   `../caddy/determinity-trinity-gate`). A real install with any collision refuses and
-   writes nothing.
-2. Stop and disable the old units first (`systemctl disable --now hs-<name>` for each one
-   listed), and delete the old nft table (`nft delete table <family> <name>`) if you load
-   the add-on's firewall. Move `/etc/homeserver/` aside (for example to
-   `/etc/homeserver.old/`) rather than deleting it: it is your rollback.
-3. Run the dry run again; it should list no collisions. Then install.
+   `collision: <kind> <name>`: `hs-*` units in every systemd unit path (`/etc/systemd/system`,
+   `/usr/local/lib/systemd/system`, `/lib/systemd/system`, `/usr/lib/systemd/system`,
+   `/run/systemd/system`), `hs-*` cron jobs (`/etc/cron.d/hs-*`, `hs-` lines in `/etc/crontab` and
+   `/var/spool/cron/crontabs/*`), `hs-*` commands and an older `trinity` compose wrapper in
+   `/usr/local/sbin`, `/etc/homeserver`, nft tables, and listeners on the gateway and sign-in gate
+   ports read from `../gateway/gateway.service` and `../caddy/determinity-trinity-gate`. With any
+   collision it exits 3, and a real install writes nothing.
+2. Clear each one, keeping a copy as your rollback. Disabling a unit is not enough: its file stays,
+   and so does the collision. For the units (repeat for each directory listed):
+
+   ```
+   B=/root/hs-layer-backup-$(date +%Y%m%d)
+   sudo mkdir -p "$B/units" "$B/cron" "$B/sbin"
+   for u in $(systemctl list-unit-files 'hs-*' --no-legend | awk '{print $1}'); do
+     sudo systemctl disable --now "$u"                     # stop, disable, remove its .wants links
+   done
+   sudo mv /etc/systemd/system/hs-* "$B/units/"            # then each other unit directory listed
+   sudo systemctl daemon-reload
+   sudo systemctl reset-failed 'hs-*'
+   ```
+
+   Move `/etc/cron.d/hs-*` to `"$B/cron/"` and comment out the `hs-` lines in a crontab
+   (`sudo crontab -e -u <user>` for a spool file). Move the `hs-*` commands and the old wrapper from
+   `/usr/local/sbin` to `"$B/sbin/"`. Move `/etc/homeserver/` to `/etc/homeserver.old/`. If you load the
+   add-on's firewall, delete the old nft table (`sudo nft delete table <family> <name>`) and its
+   `include` line in `/etc/nftables.conf`. `/run/systemd/system` is cleared at reboot; files there come
+   from a running tool, so stop that first. To roll back, move the files back and `daemon-reload`.
+3. Run the dry run again; it should list no collisions and exit 0. Then install.
 
 The add-on never stops, disables or removes the old layer's units, files or tables.
 `--force` installs next to them anyway and still prints every collision; use it only when
-you know why each one is safe.
+you know why each one is safe. It overrides collisions only: an unsupported Trinity version is
+refused with or without it.
 
 ## Status
 

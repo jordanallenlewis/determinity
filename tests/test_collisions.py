@@ -54,7 +54,7 @@ class CollisionTests(unittest.TestCase):
         self.old_layer()
         before = h.snapshot(self.root)
         r = h.install(self.root, "--dry-run")
-        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("collision: unit hs-caretaker.timer", r.stdout)
         self.assertIn("collision: dir /etc/homeserver", r.stdout)
         self.assertEqual(r.stdout.count("collision: unit hs-gateway.service"), 1, r.stdout)  # unit + wants link
@@ -67,7 +67,7 @@ class CollisionTests(unittest.TestCase):
         self.old_layer()
         before = h.snapshot(self.root)
         r = h.install(self.root)
-        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("collision: unit hs-gateway.service", r.stdout)
         self.assertIn("nothing written", r.stdout)
         self.assertEqual(h.actions(r.stdout), {}, r.stdout)
@@ -85,13 +85,69 @@ class CollisionTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.root + "/etc/systemd/system/hs-gateway.service"))
         self.assertTrue(os.path.isfile(self.root + "/etc/homeserver/x"))
 
+    def test_units_in_every_systemd_path(self):
+        for d in ("/usr/local/lib/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system",
+                  "/run/systemd/system"):
+            os.makedirs(self.root + d, exist_ok=True)
+            name = "hs-%s.service" % d.strip("/").split("/")[0]
+            h.spit(self.root + d + "/" + name, "[Service]\n")
+            h.spit(self.root + d + "/plain.service", "[Service]\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("collision: unit hs-usr.service  (/usr/local/lib/systemd/system)", r.stdout)
+        self.assertIn("collision: unit hs-lib.service  (/lib/systemd/system)", r.stdout)
+        self.assertIn("collision: unit hs-usr.service  (/usr/lib/systemd/system)", r.stdout)
+        self.assertIn("collision: unit hs-run.service  (/run/systemd/system)", r.stdout)
+        self.assertNotIn("plain.service", r.stdout)
+
+    def test_cron_jobs(self):
+        os.makedirs(self.root + "/etc/cron.d")
+        h.spit(self.root + "/etc/cron.d/hs-backup", "0 3 * * * root /usr/local/sbin/hs-backup\n")
+        h.spit(self.root + "/etc/cron.d/other", "0 3 * * * root /usr/bin/true\n")
+        h.spit(self.root + "/etc/crontab", "# m h dom mon dow user command\n# 5 * * * * root hs-old\n"
+                                           "17 * * * * root cd / && run-parts --report /etc/cron.hourly\n"
+                                           "*/5 * * * * root /usr/local/sbin/hs-caretaker run\n")
+        os.makedirs(self.root + "/var/spool/cron/crontabs")
+        h.spit(self.root + "/var/spool/cron/crontabs/ops", "@reboot hs-desk --once\n0 1 * * * echo ths-x\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("collision: cron /etc/cron.d/hs-backup", r.stdout)
+        self.assertNotIn("/etc/cron.d/other", r.stdout)
+        self.assertIn("collision: cron /etc/crontab:4  (runs an hs-* command)", r.stdout)
+        self.assertNotIn("/etc/crontab:2", r.stdout)  # a commented line
+        self.assertNotIn("/etc/crontab:3", r.stdout)
+        self.assertIn("collision: cron /var/spool/cron/crontabs/ops:1", r.stdout)
+        self.assertNotIn("crontabs/ops:2", r.stdout)  # "ths-x" is not an hs- command
+
+    def test_old_commands_in_sbin(self):
+        os.makedirs(self.root + "/usr/local/sbin")
+        h.spit(self.root + "/usr/local/sbin/hs-capguard", "#!/bin/sh\n")
+        h.spit(self.root + "/usr/local/sbin/trinity",
+               "#!/bin/sh\nexec docker compose -p trinity -f docker-compose.hosted.yml \"$@\"\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("collision: command /usr/local/sbin/hs-capguard", r.stdout)
+        self.assertIn("collision: command /usr/local/sbin/trinity  (older compose wrapper)", r.stdout)
+        # a different program that happens to be called trinity is not the old wrapper
+        h.spit(self.root + "/usr/local/sbin/trinity", "#!/bin/sh\necho unrelated\n")
+        self.assertNotIn("/usr/local/sbin/trinity", h.install(self.root, "--dry-run").stdout)
+
+    def test_collision_exit_code_differs_from_usage_error(self):
+        self.old_layer()
+        self.assertEqual(h.install(self.root, "--dry-run").returncode, 3)
+        self.assertEqual(h.install(self.root).returncode, 3)
+        self.assertEqual(h.install(self.root, "--components", "nope").returncode, 2)
+        usage = h.run(["bash", h.INSTALL, "--help"]).stdout
+        self.assertIn("3 collisions", usage)
+        self.assertIn("3 collisions", h.slurp(os.path.join(h.REPO, "README.md")))
+
     def test_listener_on_gateway_or_gate_port(self):
         self.listeners(tcp_line(0, "010200C0", GATEWAY_PORT),        # 192.0.2.1:8780 LISTEN (documentation range)
                        tcp_line(1, "0100007F", GATE_PORT),           # 127.0.0.1:8783 LISTEN
                        tcp_line(2, "0100007F", 8000),                # Trinity backend: not ours
                        tcp_line(3, "0100007F", GATEWAY_PORT, "01"))  # ESTABLISHED: not a listener
         r = h.install(self.root, "--dry-run")
-        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("collision: listener 192.0.2.1:%d" % GATEWAY_PORT, r.stdout)
         self.assertIn("gateway port, layer/gateway/gateway.service", r.stdout)
         self.assertIn("collision: listener 127.0.0.1:%d" % GATE_PORT, r.stdout)
@@ -121,7 +177,7 @@ class CollisionTests(unittest.TestCase):
         nft = self.fake_nft("table inet filter\ntable inet homeserver_agents\ntable ip nat\n"
                             "table inet determinity_agents\n")
         r = h.install(self.root, "--dry-run", "--nft", nft)
-        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("collision: nft-table inet homeserver_agents", r.stdout)
         self.assertIn("collision: nft-table inet determinity_agents", r.stdout)
         self.assertIn("did not load it", r.stdout)
