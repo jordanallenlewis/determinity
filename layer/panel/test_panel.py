@@ -300,6 +300,64 @@ class Apply(unittest.TestCase):
         self.assertTrue(self.calls[0][0].endswith("determinity-panic"))
         self.assertEqual(self.calls[1][:2], ["systemctl", "start"])
 
+    def test_apply_never_writes_through_a_link_in_the_state_dir(self):
+        # review H1: the state dir is the panel uid's; a link planted under the old temp name, or in place of
+        # applied.json, must not make root write (or chmod) the link's target
+        state = self.root + "/var/lib/determinity-panel"
+        victim = self.root + "/victim"
+        with open(victim, "w") as fh:
+            fh.write("SECRET")
+        os.chmod(victim, 0o600)
+        os.symlink(victim, state + "/applied.json.panel-tmp")
+        wjson(state + "/applied.json", {"values": {}, "results": {"a /var/lib/determinity-panel/evil.so b": 1}})
+        self.request("apply", {"gateway_writes": "off"}, keys=[])
+        out = self.applier().process()
+        self.assertTrue(all(o["ok"] for o in out), out)
+        self.assertEqual(open(victim).read(), "SECRET")
+        self.assertEqual(os.stat(victim).st_mode & 0o777, 0o600)
+        applied = json.load(open(state + "/applied.json"))
+        self.assertNotIn("a /var/lib/determinity-panel/evil.so b", applied["results"])  # unknown keys are dropped
+        # a link in place of applied.json is replaced, not followed
+        os.symlink(victim, state + "/applied.json.new")
+        os.replace(state + "/applied.json.new", state + "/applied.json")
+        self.request("apply", {"gateway_writes": "off"}, keys=[])
+        self.applier().process()
+        self.assertEqual(open(victim).read(), "SECRET")
+        self.assertFalse(os.path.islink(state + "/applied.json"))
+        self.assertEqual([n for n in os.listdir(state) if n.endswith(".panel-tmp") and not os.path.islink(state + "/" + n)], [])
+
+    def test_apply_does_not_read_desired_through_a_link(self):
+        state = self.root + "/var/lib/determinity-panel"
+        wjson(self.root + "/host-file.json", {"values": {"gateway_writes": "off"}})
+        os.symlink(self.root + "/host-file.json", state + "/desired.json")
+        self.request("apply")
+        self.assertEqual(self.applier().process(), [])
+        self.assertFalse(os.path.exists(self.root + "/etc/determinity/gateway.disable"))
+
+    def test_apply_rechecks_values_against_the_panel_schema(self):
+        # review M4: desired.json is panel-writable, so the root applier checks each value itself
+        self.request("apply", {"egress_mode": "bogus", "attest_every_minutes": -5, "gateway_writes": "maybe",
+                               "nav_subtitle": "x" * 41})
+        out = self.applier().process()
+        self.assertEqual(len(out), 4)
+        self.assertFalse(any(o["ok"] for o in out), out)
+        self.assertEqual(json.load(open(self.root + "/etc/determinity/egress-proxy/config.json"))["mode"], "observe")
+        self.assertFalse(os.path.exists(self.root + apply_mod.TIMER_DROPIN))
+        self.assertEqual(self.calls, [])
+        for k, rule in dp.SCHEMA.items():  # the applier's copy matches the panel's schema at the edges
+            if rule["type"] == "integer":
+                for v, want in ((rule["minimum"], True), (rule["maximum"], True), (rule["minimum"] - 1, False),
+                                (rule["maximum"] + 1, False), (True, False), ("30", False)):
+                    self.assertEqual(apply_mod.Applier.check_value(k, v), want, (k, v))
+            elif "enum" in rule:
+                for v in rule["enum"]:
+                    self.assertTrue(apply_mod.Applier.check_value(k, v), (k, v))
+                self.assertFalse(apply_mod.Applier.check_value(k, "other"))
+            else:
+                self.assertTrue(apply_mod.Applier.check_value(k, "a" * rule["maxLength"]))
+                self.assertFalse(apply_mod.Applier.check_value(k, "a" * (rule["maxLength"] + 1)))
+                self.assertFalse(apply_mod.Applier.check_value(k, "a\nb"))
+
     def test_init_creates_token_and_trinity_copy(self):
         manifest = os.path.join(HERE, "addon-manifest.json")
         steps = self.applier().init("/etc/trinity/addons.d", manifest)
@@ -308,6 +366,7 @@ class Apply(unittest.TestCase):
         self.assertEqual(open(self.root + "/etc/trinity/addons.d/determinity.token").read().strip(), tok)
         self.assertEqual(oct(os.stat(self.root + apply_mod.TOKEN).st_mode & 0o777), "0o600")
         self.assertTrue(os.path.exists(self.root + "/etc/trinity/addons.d/determinity.json"))
+        self.assertEqual(oct(os.stat(self.root + "/etc/trinity/addons.d/determinity.token").st_mode & 0o777), "0o400")
         self.applier().init("/etc/trinity/addons.d", manifest)  # a second run keeps the token
         self.assertEqual(open(self.root + apply_mod.TOKEN).read().strip(), tok)
         self.assertTrue(any("token created" in s for s in steps))
