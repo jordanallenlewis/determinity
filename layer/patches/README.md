@@ -4,19 +4,19 @@
 
 `stuck-threshold.py` patches `services/monitoring_service.py` inside the backend container when it starts, so the business health check uses `MonitoringConfig.stuck_execution_threshold` instead of a fixed 30 minutes.
 
-Three replacements, each of which must match exactly once as whole lines (any indentation, nothing else on the line; line numbers are from upstream `src/backend/services/monitoring_service.py` at Trinity v1.0.5, commit 87e21ffa):
+Three replacements, each of which must match exactly once as whole lines (any indentation, nothing else on the line; line numbers are from upstream `src/backend/services/monitoring_service.py` at Trinity v1.1.0-rc1, commit bd8b76c1, blob 0121cad7):
 
 | Line | Snippet | Change |
 |---|---|---|
-| 428-431 | `timeout: float = 10.0` + `) -> BusinessHealthCheck:` in `check_business_health` | adds a `stuck_threshold_s: int = 1800` parameter |
-| 496 | `stuck_threshold = datetime.utcnow() - timedelta(minutes=30)` | uses `timedelta(seconds=stuck_threshold_s)` |
-| 678 | `check_business_health(agent_name, config.http_timeout)` | passes `stuck_threshold_s=config.stuck_execution_threshold` |
+| 477-480 | `timeout: float = 10.0` + `) -> BusinessHealthCheck:` in `check_business_health` | adds a `stuck_threshold_s: int = 1800` parameter |
+| 545 | `stuck_threshold = datetime.utcnow() - timedelta(minutes=30)` | uses `timedelta(seconds=stuck_threshold_s)` |
+| 773 | `check_business_health(agent_name, config.http_timeout)` | passes `stuck_threshold_s=config.stuck_execution_threshold` |
 
-The short `timeout: float = 10.0` text also occurs at line 230, so the first snippet includes the following `) -> BusinessHealthCheck:` line; the full text occurs once. The config field is declared at `src/backend/db_models.py:1374`.
+The short `timeout: float = 10.0` text also occurs at line 279, so the first snippet includes the following `) -> BusinessHealthCheck:` line; the full text occurs once. The config field is declared at `src/backend/db_models.py:1391`.
 
 The patch is all or nothing, checks that the result compiles, and is idempotent: when all three patched lines are already there as whole lines (and none of the original ones), it prints `already applied` and exits 0. On upstream-preview images, which already carry the same fix as patch 0010 (in that patch's own wording), it prints `already applied (upstream-preview patch 0010)` and exits 0. A substring is not enough, so a comment or a longer line that happens to contain the text does not count.
 
-It fails loudly. If the target cannot be read, a target line is missing (upstream code changed, or a half-patched file), or the result does not compile, it prints one line to stderr (`stuck-threshold patch: target line missing, NOT applied (...)`, `... cannot read ...; NOT applied`, `... does not compile (...), NOT applied`), writes nothing and exits 1. The compose hook runs the backend only when the patch exits 0, so the backend does not start on unpatched code.
+It fails loudly. If the target cannot be read or written, a target line is missing (upstream code changed, or a half-patched file), or the result does not compile, it prints one line to stderr (`stuck-threshold patch: target line missing, NOT applied (...)`, `... cannot read ...; NOT applied`, `... cannot write ...; NOT applied`, `... does not compile (...), NOT applied`) and exits 1. The compose hook prints `stuck-threshold patch: start` before each run, and `determinity-addon-check` fails a start that has no status line after it (a script that died), so an earlier start's `applied` never counts. The compose hook runs the backend only when the patch exits 0, so the backend does not start on unpatched code.
 
 ## Why
 

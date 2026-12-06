@@ -9,7 +9,9 @@
   "supported_upstream_tags": [
     "v1.1.0-rc1"
   ],
-  "on_unknown_version": "refuse (--force does not override it); warn only when the version cannot be read or is not a version (latest)",
+  "on_unknown_version": "refuse (--force does not override it). In pin mode (no TRINITY_<SVC>_IMAGE set) a TRINITY_IMAGE_TAG that is latest, empty, not set, or in a missing or unreadable .env is refused too; 1.1.0-rc1 and v1.1.0-rc1 are the same version",
+  "on_unknown_version_note": "The gate covers pin mode only. In override mode (all four TRINITY_<SVC>_IMAGE set) the variables choose the images, whatever their version, and only an explicit unsupported TRINITY_IMAGE_TAG is still refused; install says so, and determinity-addon-check prints the running backend's /app/VERSION beside 'mode override' (or 'unknown' with a WARN), never a version PASS. A partial set (mixed) is refused at install and fails the check.",
+  "database_note": "Moving a box to the pins runs v1.1.0-rc1's database migrations at the first backend start. That is one-way for the database: a v1.0.x backend cannot boot on it afterwards. Take a database backup before the first up -d; rolling back needs it.",
   "images": {
     "source": "ghcr.io manifests for tag v1.1.0-rc1 (OCI image index digest, Docker-Content-Digest header), read anonymously",
     "read_at": "2026-12-06T12:17:42Z",
