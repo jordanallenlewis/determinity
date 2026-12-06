@@ -6,6 +6,7 @@ exists is overwritten, a copy is saved under <root>/var/lib/determinity-addon/ba
 sha256 is written to the install record. Paths that did not exist are recorded as new.
 """
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -27,6 +28,70 @@ UNITS = {  # units enabled with --enable
     "ops": ["determinity-caretaker.timer", "determinity-ops-desk.timer", "determinity-capguard.timer"],
 }
 FIREWALL_TABLE = ("inet", "determinity_agents")
+
+# An older layer of the same kind (systemd units hs-*, config under /etc/homeserver, nft tables homeserver*) runs the
+# same jobs on the same ports. The add-on never removes it: moving over is a cut-over (layer/ops/README.md).
+OLD_UNIT_GLOB = "hs-*"
+OLD_ETC = "/etc/homeserver"
+OLD_TABLE_PREFIX = "homeserver"
+
+
+def layer_port(repo, rel, pattern, what):
+    """Read a listen port from a layer file (so the check follows the file, not a copy of its number)."""
+    m = re.search(pattern, read_bytes(os.path.join(repo, "layer", rel)).decode("utf-8", "replace"), re.M)
+    if not m:
+        raise RuntimeError("cannot read the %s port from layer/%s" % (what, rel))
+    return int(m.group(1))
+
+
+def addon_ports(repo, comps):
+    """{port: (what, source)} for the listeners the chosen components bring up."""
+    ports = {}
+    if "gateway" in comps:
+        rel = "gateway/gateway.service"
+        ports[layer_port(repo, rel, r"^Environment=GATEWAY_PORT=(\d+)\s*$", "gateway")] = ("gateway", rel)
+    if "caddy" in comps:
+        rel = "caddy/determinity-trinity-gate"
+        ports[layer_port(repo, rel, r"^GATE_ADDR=\$\{HS_GATE_ADDR:-[^:}]*:(\d+)\}", "sign-in gate")] = ("sign-in gate", rel)
+    return ports
+
+
+def tcp_listeners(root):
+    """[(address, port)] from <root>/proc/net/tcp and tcp6 (state 0A = LISTEN), or None if neither is readable."""
+    out, seen = [], False
+    for name, v6 in (("tcp", False), ("tcp6", True)):
+        try:
+            lines = read_bytes(root + "/proc/net/" + name).decode("ascii", "replace").splitlines()[1:]
+        except OSError:
+            continue
+        seen = True
+        for line in lines:
+            f = line.split()
+            if len(f) < 4 or f[3] != "0A":
+                continue
+            addr, port = f[1].rsplit(":", 1)
+            if v6:
+                host = "[::]" if set(addr) == {"0"} else "[%s]" % addr.lower()
+            else:  # little-endian hex
+                host = ".".join(str(int(addr[i:i + 2], 16)) for i in (6, 4, 2, 0))
+            out.append((host, int(port, 16)))
+    return out if seen else None
+
+
+def nft_tables(nft):
+    """[(family, name)] from `nft list tables`, or (None, reason) when it cannot be read."""
+    try:
+        r = subprocess.run([nft, "list", "tables"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    except OSError as exc:
+        return None, str(exc)
+    if r.returncode != 0:
+        return None, r.stdout.strip()[:200] or "rc %d" % r.returncode
+    tables = []
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) == 3 and f[0] == "table":
+            tables.append((f[1], f[2]))
+    return tables, ""
 
 
 def sha256(data):
@@ -126,6 +191,45 @@ class Installer:
     def systemctl_ok(self):
         return self.root == "" and not self.dry and shutil.which("systemctl")
 
+    # ------------------------------------------------------------------ collisions
+    def collisions(self, rec, comps):
+        """[(kind, name, note)] for an existing older layer this install would run next to."""
+        found = []
+        units = set()
+        for p in glob.glob(self.real(SYSTEMD) + "/" + OLD_UNIT_GLOB) + glob.glob(self.real(SYSTEMD) + "/*.wants/" + OLD_UNIT_GLOB):
+            units.add(os.path.basename(p))
+        found += [("unit", u, SYSTEMD) for u in sorted(units)]
+        if os.path.lexists(self.real(OLD_ETC)):
+            found.append(("dir", OLD_ETC, ""))
+        if self.root == "" or self.a.nft != "nft":
+            tables, why = nft_tables(self.a.nft)
+            if tables is None:
+                print("warning: nft tables not checked (%s)" % why)
+            else:
+                for fam, name in tables:
+                    if name.startswith(OLD_TABLE_PREFIX):
+                        found.append(("nft-table", "%s %s" % (fam, name), ""))
+                    elif (fam, name) == FIREWALL_TABLE and not rec.get("firewall_loaded"):
+                        found.append(("nft-table", "%s %s" % (fam, name), "exists but this add-on did not load it"))
+        ports = addon_ports(self.a.repo, comps)
+        if ports:
+            listeners = tcp_listeners(self.root)
+            if listeners is None:
+                print("warning: listeners not checked (no readable %s/proc/net/tcp)" % self.root)
+            else:
+                ours = set(rec["entries"])
+                for host, port in sorted(set(listeners)):
+                    if port not in ports:
+                        continue
+                    what, src = ports[port]
+                    # an upgrade: the add-on's own service already holds the port
+                    if what == "gateway" and SYSTEMD + "/determinity-gateway.service" in ours:
+                        continue
+                    if what == "sign-in gate" and SBIN + "/determinity-trinity-gate" in ours:
+                        continue
+                    found.append(("listener", "%s:%d" % (host, port), "%s port, layer/%s" % (what, src)))
+        return found
+
     # ------------------------------------------------------------------ install
     def install(self):
         a = self.a
@@ -156,6 +260,17 @@ class Installer:
             elif tag not in rel.get("supported_upstream_tags", [want]):
                 print("warning: stock version %s is not tested (%s); --force given" % (tag, want))
         rec = self.load_record()
+        found = self.collisions(rec, comps)
+        for kind, name, note in found:
+            self.say("collision:", "%s %s" % (kind, name), note)
+        refuse = bool(found) and not a.force
+        if refuse and not self.dry:
+            print("install: %d collision(s) with an existing layer; nothing written. Stop and disable the old units "
+                  "first (layer/ops/README.md, \"Moving from an older hs-* layer\"), or re-run with --force."
+                  % len(found), file=sys.stderr)
+            return 2
+        if found and a.force:
+            print("warning: %d collision(s); --force given, installing anyway" % len(found))
         items = plan_items(a.repo, comps, tdir)
         counts = {"new": 0, "replace": 0, "same": 0, "keep": 0}
         planned_dirs = []
@@ -185,6 +300,10 @@ class Installer:
         if self.a.load_firewall and "firewall-file" in comps:
             self.firewall(rec)
         print("summary: %s%s" % (", ".join("%d %s" % (v, k) for k, v in counts.items() if v), "  [dry run: nothing changed]" if self.dry else ""))
+        if refuse:
+            print("install: a real install would refuse: %d collision(s) (see above); --force overrides" % len(found),
+                  file=sys.stderr)
+            return 2
         return 0
 
     def ensure_dirs(self, rec, logical_dir):
@@ -319,7 +438,9 @@ def main(argv):
     p.add_argument("--components", default=",".join(DEFAULT_COMPONENTS))
     p.add_argument("--load-firewall", action="store_true")
     p.add_argument("--enable", action="store_true", help="enable and start the gateway service and the ops timers")
-    p.add_argument("--force", action="store_true", help="install on a Trinity version that is not listed as tested")
+    p.add_argument("--force", action="store_true",
+                   help="install on a Trinity version that is not listed as tested, or next to an existing older layer")
+    p.add_argument("--nft", default="nft", help=argparse.SUPPRESS)  # tests: a fake `nft list tables`
     p.add_argument("--uninstall", action="store_true")
     a = p.parse_args(argv)
     inst = Installer(a)

@@ -50,6 +50,29 @@ Each folder has an offline `test_*.py` (no network, no Trinity needed):
     python3 ops-desk/test_ops_desk.py
     python3 capguard/test_capguard.py
 
+## Moving from an older hs-* layer
+
+An older layer of the same kind (systemd units named `hs-*`, configuration under
+`/etc/homeserver/`, nft tables named `homeserver*`) runs the same jobs against the same
+Trinity, and its gateway may already hold the add-on's ports. Moving over is a cut-over,
+not side by side: two caretakers or two ops desks would act on the same agents and queue
+twice.
+
+1. `./install.sh --trinity-dir DIR --dry-run` lists what it finds as
+   `collision: <kind> <name>` (units, `/etc/homeserver`, nft tables, listeners on the
+   gateway and sign-in gate ports read from `../gateway/gateway.service` and
+   `../caddy/determinity-trinity-gate`). A real install with any collision refuses and
+   writes nothing.
+2. Stop and disable the old units first (`systemctl disable --now hs-<name>` for each one
+   listed), and delete the old nft table (`nft delete table <family> <name>`) if you load
+   the add-on's firewall. Move `/etc/homeserver/` aside (for example to
+   `/etc/homeserver.old/`) rather than deleting it: it is your rollback.
+3. Run the dry run again; it should list no collisions. Then install.
+
+The add-on never stops, disables or removes the old layer's units, files or tables.
+`--force` installs next to them anyway and still prints every collision; use it only when
+you know why each one is safe.
+
 ## Status
 
 Written against the Trinity source tree in `src/backend/routers/`; not yet run against a

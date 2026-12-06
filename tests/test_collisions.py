@@ -1,0 +1,148 @@
+"""install.sh refuses to install next to an older hs-* layer unless --force, and --dry-run lists what it found."""
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+import helpers as h
+
+GATEWAY_PORT = 8780  # Environment=GATEWAY_PORT= in layer/gateway/gateway.service
+GATE_PORT = 8783     # HS_GATE_ADDR default in layer/caddy/determinity-trinity-gate
+
+TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+
+def tcp_line(n, ip_hex, port, state="0A"):
+    return "%4d: %s:%04X 00000000:0000 %s 00000000:00000000 00:00000000 00000000     0        0 1%04d 1\n" % (
+        n, ip_hex, port, state, n)
+
+
+class CollisionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = h.make_root()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.bin = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.bin, True)
+
+    def old_layer(self):
+        sd = self.root + "/etc/systemd/system"
+        os.makedirs(sd + "/multi-user.target.wants")
+        h.spit(sd + "/hs-gateway.service", "[Service]\nExecStart=/bin/true\n")
+        os.symlink("../hs-gateway.service", sd + "/multi-user.target.wants/hs-gateway.service")
+        h.spit(sd + "/hs-caretaker.timer", "[Timer]\n")
+        h.spit(sd + "/other.service", "[Service]\n")
+        os.makedirs(self.root + "/etc/homeserver")
+        h.spit(self.root + "/etc/homeserver/x", "x\n")
+
+    def fake_nft(self, out, rc=0):
+        p = os.path.join(self.bin, "nft")
+        h.spit(p, "#!%s\nimport sys\nsys.stdout.write(%r)\nsys.exit(%d)\n" % (sys.executable, out, rc))
+        os.chmod(p, 0o755)
+        return p
+
+    def listeners(self, *lines):
+        os.makedirs(self.root + "/proc/net", exist_ok=True)
+        h.spit(self.root + "/proc/net/tcp", TCP_HEADER + "".join(lines))
+
+    def test_clean_root_has_no_collisions(self):
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("collision:", r.stdout)
+
+    def test_dry_run_lists_old_layer_and_writes_nothing(self):
+        self.old_layer()
+        before = h.snapshot(self.root)
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("collision: unit hs-caretaker.timer", r.stdout)
+        self.assertIn("collision: dir /etc/homeserver", r.stdout)
+        self.assertEqual(r.stdout.count("collision: unit hs-gateway.service"), 1, r.stdout)  # unit + wants link
+        self.assertNotIn("other.service", r.stdout)
+        self.assertIn("a real install would refuse", r.stdout)
+        self.assertGreater(h.actions(r.stdout).get("new", 0), 10)  # the plan is still shown
+        self.assertEqual(h.snapshot(self.root), before)
+
+    def test_real_install_refuses_and_writes_nothing(self):
+        self.old_layer()
+        before = h.snapshot(self.root)
+        r = h.install(self.root)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("collision: unit hs-gateway.service", r.stdout)
+        self.assertIn("nothing written", r.stdout)
+        self.assertEqual(h.actions(r.stdout), {}, r.stdout)
+        self.assertEqual(h.snapshot(self.root), before)
+
+    def test_force_installs_and_still_prints(self):
+        self.old_layer()
+        r = h.install(self.root, "--force")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("collision: unit hs-gateway.service", r.stdout)
+        self.assertIn("collision: dir /etc/homeserver", r.stdout)
+        self.assertIn("--force given", r.stdout)
+        self.assertTrue(os.path.isfile(self.root + "/usr/local/sbin/determinity-gateway"))
+        # the old layer is never touched
+        self.assertTrue(os.path.isfile(self.root + "/etc/systemd/system/hs-gateway.service"))
+        self.assertTrue(os.path.isfile(self.root + "/etc/homeserver/x"))
+
+    def test_listener_on_gateway_or_gate_port(self):
+        self.listeners(tcp_line(0, "010200C0", GATEWAY_PORT),        # 192.0.2.1:8780 LISTEN (documentation range)
+                       tcp_line(1, "0100007F", GATE_PORT),           # 127.0.0.1:8783 LISTEN
+                       tcp_line(2, "0100007F", 8000),                # Trinity backend: not ours
+                       tcp_line(3, "0100007F", GATEWAY_PORT, "01"))  # ESTABLISHED: not a listener
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("collision: listener 192.0.2.1:%d" % GATEWAY_PORT, r.stdout)
+        self.assertIn("gateway port, layer/gateway/gateway.service", r.stdout)
+        self.assertIn("collision: listener 127.0.0.1:%d" % GATE_PORT, r.stdout)
+        self.assertNotIn(":8000", r.stdout)
+        self.assertEqual(r.stdout.count("collision: listener"), 2, r.stdout)
+        # only the components that bring a listener up are checked
+        r = h.install(self.root, "--dry-run", "--components", "ops")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_own_gateway_on_upgrade_is_not_a_collision(self):
+        self.assertEqual(h.install(self.root).returncode, 0)
+        self.listeners(tcp_line(0, "010200C0", GATEWAY_PORT), tcp_line(1, "0100007F", GATE_PORT))
+        r = h.install(self.root)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("collision:", r.stdout)
+
+    def test_ports_follow_the_layer_files(self):
+        sys.path.insert(0, os.path.join(h.REPO, "lib"))
+        try:
+            import installer
+        finally:
+            sys.path.pop(0)
+        ports = installer.addon_ports(h.REPO, ["gateway", "caddy"])
+        self.assertEqual(sorted(ports), [GATEWAY_PORT, GATE_PORT])
+
+    def test_nft_tables(self):
+        nft = self.fake_nft("table inet filter\ntable inet homeserver_agents\ntable ip nat\n"
+                            "table inet determinity_agents\n")
+        r = h.install(self.root, "--dry-run", "--nft", nft)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("collision: nft-table inet homeserver_agents", r.stdout)
+        self.assertIn("collision: nft-table inet determinity_agents", r.stdout)
+        self.assertIn("did not load it", r.stdout)
+        self.assertNotIn("inet filter", r.stdout)
+        self.assertNotIn("ip nat", r.stdout)
+
+    def test_own_firewall_table_is_not_a_collision(self):
+        self.assertEqual(h.install(self.root).returncode, 0)
+        rec_path = self.root + "/var/lib/determinity-addon/install-record.json"
+        h.spit(rec_path, h.slurp(rec_path).replace('"firewall_loaded": false', '"firewall_loaded": true'))
+        nft = self.fake_nft("table inet determinity_agents\n")
+        r = h.install(self.root, "--dry-run", "--nft", nft)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("collision:", r.stdout)
+
+    def test_unreadable_nft_warns(self):
+        nft = self.fake_nft("Operation not permitted\n", rc=1)
+        r = h.install(self.root, "--dry-run", "--nft", nft)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("warning: nft tables not checked (Operation not permitted)", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
