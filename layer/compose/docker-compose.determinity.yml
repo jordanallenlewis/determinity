@@ -6,18 +6,20 @@
 #   docker compose -p trinity -f docker-compose.hosted.yml -f docker-compose.determinity.yml <args>
 #
 # Images: backend, frontend, scheduler and mcp-server are pinned by digest to the tested upstream
-# release (release.json `images`), so TRINITY_IMAGE_TAG in .env no longer moves them. Each pin reads
-# one variable first (TRINITY_<SVC>_IMAGE, the same names upstream-preview uses); set it in .env to run
-# another image. The image contents are not changed. This file also adds loopback-only ports, memory
+# release (release.json `images`, Trinity v1.1.0-rc1), so TRINITY_IMAGE_TAG in .env no longer moves them;
+# keep it at the pinned tag (determinity-addon-check reports any other value). Each pin reads one variable
+# first (TRINITY_<SVC>_IMAGE, the same names upstream-preview uses). Set all four or none: a partial set
+# runs some services at the pinned digest and the check reports "mixed images". The image contents are
+# not changed. This file also adds loopback-only ports, memory
 # limits and the stuck-threshold patch hook.
 #
 # Needs Docker Compose 2.24 or newer (for the `!override` tag).
 # The memory numbers are examples for a 16 GB machine. Size them for yours.
-# Every service name below exists in upstream docker-compose.hosted.yml (Trinity v1.0.5).
+# Every service name below exists in upstream docker-compose.hosted.yml (Trinity v1.1.0-rc1).
 
 services:
   backend:
-    image: ${TRINITY_BACKEND_IMAGE:-ghcr.io/abilityai/trinity-backend@sha256:6a258e564d238579875316626c2cd3f290fa298386a6f13d4a184708fd0fcc42}
+    image: ${TRINITY_BACKEND_IMAGE:-ghcr.io/abilityai/trinity-backend@sha256:59ebabd1df37028f9bfa2c946e11f36d2a06246c8a069dc7af4baebc37c00e98}
     # Loopback only: a reverse proxy on the same host is the one way in.
     # Upstream publishes 0.0.0.0:8000.
     ports: !override
@@ -38,7 +40,7 @@ services:
         condition: service_healthy
 
   frontend:
-    image: ${TRINITY_FRONTEND_IMAGE:-ghcr.io/abilityai/trinity-frontend@sha256:a2e89acf91b40f2fb569a4abfa5833163054f623089bbc680df817388b408b19}
+    image: ${TRINITY_FRONTEND_IMAGE:-ghcr.io/abilityai/trinity-frontend@sha256:ca6e61f528c44ddf66aa7bfaafb548f21441dd2ed2fecf3e2d849981708bf1c9}
     mem_limit: 256m        # example
     # Its published ports are controlled by FRONTEND_BIND_ADDRESS in .env
     # (set it to 127.0.0.1); see README.
@@ -47,14 +49,14 @@ services:
     mem_limit: 512m        # example
 
   scheduler:
-    image: ${TRINITY_SCHEDULER_IMAGE:-ghcr.io/abilityai/trinity-scheduler@sha256:74135d5f9e057329e14f9edafa134e8e41fecf3c171f13ff6de1ecf2c28ce58e}
+    image: ${TRINITY_SCHEDULER_IMAGE:-ghcr.io/abilityai/trinity-scheduler@sha256:5debe5bba152665684a529bf72744ecacfef6b70904e348a2d1ee73968196a97}
     mem_limit: 512m        # example
     depends_on:
       postgres:
         condition: service_healthy
 
   mcp-server:
-    image: ${TRINITY_MCP_SERVER_IMAGE:-ghcr.io/abilityai/trinity-mcp-server@sha256:0381a90127176ee8e414a8b1d755b3954a5c7cda03a48df3daee14adf5d5dfef}
+    image: ${TRINITY_MCP_SERVER_IMAGE:-ghcr.io/abilityai/trinity-mcp-server@sha256:85995ecbdb366ef75a6b043c3cd96adc4de01bf98bb000b5f1d9511259f043e4}
     ports: !override
       - "127.0.0.1:${BOX_MCP_PORT:-18080}:8080"   # 8080 is commonly taken on a single host
     mem_limit: 512m        # example

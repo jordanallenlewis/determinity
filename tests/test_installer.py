@@ -90,12 +90,36 @@ class InstallerTests(unittest.TestCase):
         r = h.install(bad)
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertFalse(os.path.exists(bad + "/usr/local/sbin"))
-        self.assertEqual(h.install(bad, "--force").returncode, 0)
+        # --force overrides collisions only, never the version
+        r = h.install(bad, "--force")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("not a supported version", r.stdout)
+        self.assertFalse(os.path.exists(bad + "/usr/local/sbin"))
         unread = h.make_root(tag=None)
         self.addCleanup(shutil.rmtree, unread, True)
         r = h.install(unread)
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("warning: cannot read TRINITY_IMAGE_TAG", r.stdout)
+
+    def test_target_is_rc1_and_stock_v105_is_refused(self):
+        rel = json.loads(h.slurp(os.path.join(h.REPO, "release.json")))
+        self.assertEqual(rel["tested_upstream"]["tag"], "v1.1.0-rc1")
+        self.assertEqual(rel["supported_upstream_tags"], ["v1.1.0-rc1"])
+        r = h.install(self.root)  # make_root writes TRINITY_IMAGE_TAG=v1.1.0-rc1
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("warning:", r.stdout.replace("warning: nft", "").replace("warning: listeners", ""))
+        old = h.make_root(tag="v1.0.5")
+        self.addCleanup(shutil.rmtree, old, True)
+        r = h.install(old)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("install: stock version v1.0.5 is not a supported version (v1.1.0-rc1)", r.stdout)
+
+    def test_last_image_tag_definition_wins(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v0.9.0\nTRINITY_IMAGE_TAG=v1.1.0-rc1\n")
+        self.assertEqual(h.install(self.root).returncode, 0)
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v1.1.0-rc1\nTRINITY_IMAGE_TAG=v0.9.0\n")
+        other = h.install(self.root, "--dry-run")
+        self.assertEqual(other.returncode, 2, other.stdout)
 
     def test_not_a_stock_dir_is_refused(self):
         os.remove(self.root + "/srv/trinity/docker-compose.hosted.yml")

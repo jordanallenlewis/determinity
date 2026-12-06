@@ -14,10 +14,14 @@
    installed nginx config writes it (same ?v=), and the stylesheet it links must be byte-identical to the
    installed one. The UI is read at --ui-url, default http://<FRONTEND_BIND_ADDRESS or 127.0.0.1>:<FRONTEND_PORT
    or 80>/ from the Trinity .env. A link with an older ?v= is a failure: the frontend was not recreated.
-4. Image pins (when the compose override is installed): for backend, frontend, scheduler and mcp-server the
-   running container's image must be the effective pin: the TRINITY_<SVC>_IMAGE variable when it is set (process
-   environment, then the Trinity .env), else the digest in the installed release.json `images`. It only reports;
-   it never pulls, recreates or changes a pin.
+4. Image pins (when the compose override is installed), for backend, frontend, scheduler and mcp-server. The four
+   TRINITY_<SVC>_IMAGE variables (process environment, then the Trinity .env, last definition wins) pick the mode,
+   which the check prints:
+     pin       none set: each running image must be the release.json digest, and TRINITY_IMAGE_TAG, when set,
+               must equal the pinned upstream tag;
+     override  all four set (upstream-preview sets them): each running image must be the variable's image;
+     mixed     some set: a failure ("mixed images: <vars> unset"), never a pass.
+   It only reports; it never pulls, recreates or changes a pin.
 Exit 0 clean, 1 drift or alert, 2 usage error.
 """
 import argparse
@@ -80,15 +84,17 @@ UI_OVERRIDE = "/docker-compose.determinity-ui-mark.yml"
 
 
 def env_value(path, key):
+    """The value of KEY in a .env file; the last definition wins, as in docker compose."""
+    val = ""
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 m = re.match(r"\s*%s\s*=\s*['\"]?([^'\"\s#]*)" % key, line)
                 if m:
-                    return m.group(1)
+                    val = m.group(1)
     except OSError:
         pass
-    return ""
+    return val
 
 
 def fetch(url):
@@ -141,25 +147,48 @@ def docker(a, *args):
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
+def image_mode(a, tdir, rel):
+    """Return (mode, want {svc: (image, source)}, problems). Modes: pin (no TRINITY_<SVC>_IMAGE set: the
+    release.json digests), override (all four set: their values, as upstream-preview sets them), mixed (some set:
+    a failure, never a pass)."""
+    services = rel.get("images", {}).get("services", {})
+    env = a.root + tdir + "/.env"
+    vals = {svc: os.environ.get(r["variable"]) or env_value(env, r["variable"]) for svc, r in services.items()}
+    unset = sorted(services[s]["variable"] for s in services if not vals[s])
+    if unset and len(unset) < len(services):
+        return "mixed", {}, ["images: mixed images: %s unset (set all four TRINITY_<SVC>_IMAGE or none)"
+                             % ", ".join(unset)]
+    if not unset:
+        return "override", {s: (vals[s], services[s]["variable"]) for s in services}, []
+    want = {s: (services[s]["image"], "release.json") for s in services}
+    pinned = rel.get("tested_upstream", {}).get("tag", "")
+    tag = os.environ.get("TRINITY_IMAGE_TAG") or env_value(env, "TRINITY_IMAGE_TAG")
+    if tag and tag != pinned:
+        return "pin", want, ["images: TRINITY_IMAGE_TAG=%s but the pins are for %s (set TRINITY_IMAGE_TAG=%s, "
+                             "or set all four TRINITY_<SVC>_IMAGE)" % (tag, pinned, pinned)]
+    return "pin", want, []
+
+
 def image_pins(a, tdir):
     """Return (problems, pass lines). Compares each running service image with its effective pin."""
     try:
         with open(a.root + RELEASE, encoding="utf-8") as fh:
-            services = json.load(fh).get("images", {}).get("services", {})
+            rel = json.load(fh)
     except (OSError, ValueError) as exc:
         return ["images: installed release.json not readable (%s)" % exc], []
-    if not services:
+    if not rel.get("images", {}).get("services"):
         return [], ["images: no pins in release.json, not checked"]
-    problems, lines = [], []
-    for svc in sorted(services):
-        var, pin = services[svc]["variable"], services[svc]["image"]
-        val = os.environ.get(var) or env_value(a.root + tdir + "/.env", var)
-        want, src = (val, var) if val else (pin, "release.json")
+    mode, wants, problems = image_mode(a, tdir, rel)
+    lines = ["images: mode %s" % mode]
+    if mode == "mixed":
+        return problems, lines
+    for svc in sorted(wants):
+        want, src = wants[svc]
         try:
             rc, cid, err = docker(a, "ps", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT,
                                   "--filter", "label=com.docker.compose.service=" + svc)
         except OSError as exc:
-            return ["images: cannot run %s (%s)" % (a.docker, exc)], []
+            return problems + ["images: cannot run %s (%s)" % (a.docker, exc)], lines
         cid = cid.split()[0] if cid else ""
         if rc != 0 or not cid:
             problems.append("images: %s: no running container%s" % (svc, (" (%s)" % err[:200]) if err else ""))

@@ -2,7 +2,7 @@
 
 A deterministic control layer for a self-hosted Trinity: an approval gateway for agent actions, a reverse-proxy sign-in gate, an agent firewall, ops timers and a compose override. It installs on an unmodified Trinity and changes none of Trinity's own files or images.
 
-Tested on `abilityai/trinity` v1.0.5 (see `release.json`). Status: v0.1.0 draft.
+Targets `abilityai/trinity` v1.1.0-rc1 (see `release.json`); the installer refuses any other `TRINITY_IMAGE_TAG`. Status: v0.1.0 draft.
 
 ## Install
 

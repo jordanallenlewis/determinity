@@ -160,14 +160,15 @@ def write_atomic(p, data, mode):
 def stock_version(root, trinity_dir):
     """Return (tag or None, note). Reads TRINITY_IMAGE_TAG from the stock .env."""
     env = root + trinity_dir + "/.env"
+    tag = None
     try:
         for line in open(env, encoding="utf-8", errors="replace"):
-            m = re.match(r"\s*TRINITY_IMAGE_TAG\s*=\s*['\"]?([^'\"\s#]+)", line)
+            m = re.match(r"\s*TRINITY_IMAGE_TAG\s*=\s*['\"]?([^'\"\s#]*)", line)
             if m:
-                return m.group(1), env
+                tag = m.group(1)  # the last definition wins, as in docker compose
     except OSError:
         pass
-    return None, env
+    return tag, env
 
 
 class Installer:
@@ -254,11 +255,12 @@ class Installer:
                 print("warning: cannot read TRINITY_IMAGE_TAG from %s; version unchecked (tested on %s)" % (src, want))
             elif tag in ("latest", ""):
                 print("warning: TRINITY_IMAGE_TAG=%s is not a version; cannot confirm %s (tested on %s)" % (tag or "(empty)", want, want))
-            elif tag not in rel.get("supported_upstream_tags", [want]) and not a.force:
-                print("install: stock version %s is not a tested version (%s). Re-run with --force to install anyway." % (tag, want), file=sys.stderr)
-                return 2
             elif tag not in rel.get("supported_upstream_tags", [want]):
-                print("warning: stock version %s is not tested (%s); --force given" % (tag, want))
+                # --force overrides collisions only, never the version
+                print("install: stock version %s is not a supported version (%s); nothing written. "
+                      "Use the add-on release made for %s." % (tag, ", ".join(rel.get("supported_upstream_tags", [want])), tag),
+                      file=sys.stderr)
+                return 2
         rec = self.load_record()
         found = self.collisions(rec, comps)
         for kind, name, note in found:
@@ -439,7 +441,7 @@ def main(argv):
     p.add_argument("--load-firewall", action="store_true")
     p.add_argument("--enable", action="store_true", help="enable and start the gateway service and the ops timers")
     p.add_argument("--force", action="store_true",
-                   help="install on a Trinity version that is not listed as tested, or next to an existing older layer")
+                   help="install next to an existing older layer (collisions); it does not override the version check")
     p.add_argument("--nft", default="nft", help=argparse.SUPPRESS)  # tests: a fake `nft list tables`
     p.add_argument("--uninstall", action="store_true")
     a = p.parse_args(argv)

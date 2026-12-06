@@ -98,22 +98,59 @@ class ImageCheckTests(unittest.TestCase):
         self.assertIn("ALERT: images: scheduler: pin %s (release.json) is not present locally" % self.pins["scheduler"],
                       r.stdout)
 
-    def test_variable_in_env_file_wins(self):
-        h.spit(self.root + h.TDIR + "/.env", "TRINITY_BACKEND_IMAGE=local/trinity-backend:v1.0.5-preview.3\n", "a")
-        self.st["containers"]["backend"]["image"] = "sha256:preview"
-        self.st["images"]["local/trinity-backend:v1.0.5-preview.3"] = "sha256:preview"
+    def preview(self):
+        """All four TRINITY_<SVC>_IMAGE values, as upstream-preview sets them, each present and running."""
+        vals = {}
+        for svc in SERVICES:
+            img = "local/trinity-%s:v1.1.0-rc1-preview.3" % svc
+            vals[release()["images"]["services"][svc]["variable"]] = img
+            self.st["images"][img] = "sha256:preview-" + svc
+            self.st["containers"][svc]["image"] = "sha256:preview-" + svc
+        return vals
+
+    def test_pin_mode_is_printed(self):
+        r = self.check()
+        self.assertIn("images: mode pin", r.stdout)
+
+    def test_override_mode_from_env_file(self):
+        vals = self.preview()
+        h.spit(self.root + h.TDIR + "/.env", "".join("%s=%s\n" % kv for kv in vals.items()), "a")
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("images: mode override", r.stdout)
         self.assertIn("images: backend PASS (TRINITY_BACKEND_IMAGE", r.stdout)
         # the variable is the pin now: the stock image running is drift
         self.st["containers"]["backend"]["image"] = "sha256:backend"
-        self.assertEqual(self.check().returncode, 1)
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ALERT: images: backend: running sha256:backend", r.stdout)
 
-    def test_variable_in_process_env_wins(self):
-        self.st["images"]["x/backend:1"] = "sha256:x"
-        self.st["containers"]["backend"]["image"] = "sha256:x"
-        r = self.check(env={"TRINITY_BACKEND_IMAGE": "x/backend:1"})
+    def test_override_mode_from_process_env(self):
+        r = self.check(env=self.preview())
         self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("images: mode override", r.stdout)
+
+    def test_partial_set_is_mixed_never_pass(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_BACKEND_IMAGE=%s\n" % self.pins["backend"], "a")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("images: mode mixed", r.stdout)
+        self.assertIn("ALERT: images: mixed images: TRINITY_FRONTEND_IMAGE, TRINITY_MCP_SERVER_IMAGE, "
+                      "TRINITY_SCHEDULER_IMAGE unset", r.stdout)
+        self.assertNotIn("PASS", r.stdout.replace("stuck-threshold patch: PASS", ""))
+
+    def test_pin_mode_image_tag_must_match_pinned_version(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v1.0.5\n", "a")  # last definition wins
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ALERT: images: TRINITY_IMAGE_TAG=v1.0.5 but the pins are for v1.1.0-rc1", r.stdout)
+        r = self.check(env={"TRINITY_IMAGE_TAG": "v1.1.0-rc1"})
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_image_tag_ignored_in_override_mode(self):
+        vals = self.preview()
+        vals["TRINITY_IMAGE_TAG"] = "v1.0.5"
+        self.assertEqual(self.check(env=vals).returncode, 0)
 
     def test_no_container_is_reported(self):
         del self.st["containers"]["mcp-server"]
