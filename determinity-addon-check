@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """determinity-addon-check: drift check for an installed determinity add-on. Standard library only.
 
-  determinity-addon-check [--root DIR] [--log FILE] [--no-log] [--trinity-dir DIR]
+  determinity-addon-check [--root DIR] [--log FILE] [--no-log] [--trinity-dir DIR] [--no-ui] [--no-images]
   determinity-addon-check --live [--json] [--root DIR] [--gateway-url URL] [--timer-max-age MIN] [--timers a,b]
                           [--agent-network NET] [--canary-image IMG] [--canary-host HOST] [--proxy-url URL]
                           [--skip name,name]
@@ -22,8 +22,26 @@ A check that cannot run (Docker unreachable, no tool) is a failure, never a pass
    Files the operator is expected to edit (config seeds) are listed as notes, not drift.
 2. The stuck-threshold patch: the backend log must contain a line that, after the compose prefix
    "<container> | " is removed, is exactly "stuck-threshold patch: applied" or
-   "stuck-threshold patch: already applied". Substring matching is wrong: the failure lines
-   ("... NOT applied ...") also contain the word "applied".
+   "stuck-threshold patch: already applied" (or "... already applied (upstream-preview patch 0010)"). Substring matching is wrong: the failure lines
+   ("... NOT applied ...") also contain the word "applied". The last status line in the log decides, so
+   a failure after an earlier success is reported. The compose hook prints "stuck-threshold patch: start" before
+   each run; a start with no status line after it is a failure, never an earlier start's line.
+3. ui-mark (when installed): the stock UI's index page must carry the mark's stylesheet link exactly as the
+   installed nginx config writes it (same ?v=), and the stylesheet it links must be byte-identical to the
+   installed one. The UI is read at --ui-url, default http://<FRONTEND_BIND_ADDRESS or 127.0.0.1>:<FRONTEND_PORT
+   or 80>/ from the Trinity .env. A link with an older ?v= is a failure: the frontend was not recreated.
+4. Image pins (when the compose override is installed), for backend, frontend, scheduler and mcp-server. The four
+   TRINITY_<SVC>_IMAGE variables (process environment, then the Trinity .env, last definition wins) pick the mode,
+   which the check prints:
+     pin       none set: each running image must be the release.json digest, and TRINITY_IMAGE_TAG, when set,
+               must equal the pinned upstream tag;
+     override  all four set (upstream-preview sets them): each running image must be the variable's image. The
+               version gate (release.json on_unknown_version) does not cover this mode: the check prints the
+               running backend's /app/VERSION beside the mode, or "unknown" with a WARN line, and never passes
+               a version;
+     mixed     some set: a failure ("mixed images: <vars> unset"), never a pass.
+   TRINITY_IMAGE_TAG `1.1.0-rc1` and `v1.1.0-rc1` are the same version. A .env line may start with `export `.
+   It only reports; it never pulls, recreates or changes a pin.
 Exit 0 clean, 1 drift or alert, 2 usage error.
 """
 import argparse
@@ -37,24 +55,29 @@ import time
 import urllib.request
 
 RECORD = "/var/lib/determinity-addon/install-record.json"
-OK_LINES = ("stuck-threshold patch: applied", "stuck-threshold patch: already applied")
+OK_LINES = ("stuck-threshold patch: applied", "stuck-threshold patch: already applied",
+            "stuck-threshold patch: already applied (upstream-preview patch 0010)")
+START_LINE = "stuck-threshold patch: start"  # the compose hook prints it before each run of the patch
 PREFIX = re.compile(r"^\S+\s+\|\s?")  # "trinity-backend  | " or "backend-1  | "
 
 
 def patch_state(text):
-    """Return ('ok', line) | ('failed', line) | ('missing', '')."""
-    failed = ""
+    """Return ('ok', line) | ('failed', line) | ('missing', ''). The last status line wins."""
+    last = ""
     for raw in text.splitlines():
         line = raw.rstrip("\r")
         m = PREFIX.match(line)
         if m:
             line = line[m.end():]
         line = line.strip()
-        if line in OK_LINES:
-            return "ok", line
-        if line.startswith("stuck-threshold patch:") and not failed:
-            failed = line
-    return ("failed", failed) if failed else ("missing", "")
+        if line.startswith("stuck-threshold patch:"):
+            last = line
+    if not last:
+        return "missing", ""
+    if last == START_LINE:
+        # the latest start printed no status (the script died, e.g. a traceback): an older line does not count
+        return "failed", "no status line after the latest start (%s)" % START_LINE
+    return ("ok" if last in OK_LINES else "failed"), last
 
 
 def sha(path):
@@ -238,6 +261,160 @@ def live(a):
     return 1 if failed else 0
 
 
+UI_OVERRIDE = "/docker-compose.determinity-ui-mark.yml"
+
+
+def env_value(path, key):
+    """The value of KEY in a .env file; the last definition wins, as in docker compose."""
+    val = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"\s*(?:export\s+)?%s\s*=\s*['\"]?([^'\"\s#]*)" % re.escape(key), line)
+                if m:
+                    val = m.group(1)
+    except OSError:
+        pass
+    return val
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read()
+
+
+def ui_mark(a, tdir):
+    """Return (problem or None, pass line). Called only when the ui-mark override is in the install record."""
+    try:
+        with open(a.root + tdir + "/ui-mark/determinity-mark.conf", encoding="utf-8") as fh:
+            m = re.search(r'href="(/determinity-mark\.css\?v=[A-Za-z0-9._-]+)"', fh.read())
+        with open(a.root + tdir + "/ui-mark/determinity-mark.css", "rb") as fh:
+            css = fh.read()
+    except OSError as exc:
+        return "ui-mark: installed files not readable (%s)" % exc, ""
+    if not m:
+        return "ui-mark: no stylesheet link in the installed nginx config", ""
+    href = m.group(1)
+    url = a.ui_url
+    if not url:
+        env = a.root + tdir + "/.env"
+        host = env_value(env, "FRONTEND_BIND_ADDRESS") or "127.0.0.1"
+        url = "http://%s:%s/" % (host, env_value(env, "FRONTEND_PORT") or "80")
+    try:
+        page = fetch(url).decode("utf-8", "replace")
+    except Exception as exc:
+        return "ui-mark: UI not readable at %s (%s)" % (url, exc), ""
+    if 'href="%s"' % href not in page:
+        return ("ui-mark: not served at %s (no %s link; recreate the frontend: "
+                "trinity up -d --force-recreate frontend)" % (url, href)), ""
+    try:
+        served = fetch(url.rstrip("/") + href)
+    except Exception as exc:
+        return "ui-mark: link served but stylesheet not readable (%s)" % exc, ""
+    if served != css:
+        return ("ui-mark: served stylesheet differs from the installed one (recreate the frontend; "
+                "bump ?v= if the CSS changed)"), ""
+    return None, "ui-mark: PASS (served at %s, %s)" % (url, href.split("?", 1)[1])
+
+
+PROJECT = "trinity"  # the wrapper runs compose with -p trinity
+RELEASE = "/etc/determinity/addon-release.json"
+COMPOSE_OVERRIDE = "/docker-compose.determinity.yml"
+
+
+def docker(a, *args):
+    r = subprocess.run([a.docker] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def same_version(a, b):
+    """Upstream publishes each release as both `v1.1.0-rc1` and `1.1.0-rc1` (one digest): the same version."""
+    return bool(a) and bool(b) and re.sub(r"^v", "", a) == re.sub(r"^v", "", b)
+
+
+def image_mode(a, tdir, rel):
+    """Return (mode, want {svc: (image, source)}, problems). Modes: pin (no TRINITY_<SVC>_IMAGE set: the
+    release.json digests), override (all four set: their values, as upstream-preview sets them), mixed (some set:
+    a failure, never a pass)."""
+    services = rel.get("images", {}).get("services", {})
+    env = a.root + tdir + "/.env"
+    vals = {svc: os.environ.get(r["variable"]) or env_value(env, r["variable"]) for svc, r in services.items()}
+    unset = sorted(services[s]["variable"] for s in services if not vals[s])
+    if unset and len(unset) < len(services):
+        return "mixed", {}, ["images: mixed images: %s unset (set all four TRINITY_<SVC>_IMAGE or none)"
+                             % ", ".join(unset)]
+    if not unset:
+        return "override", {s: (vals[s], services[s]["variable"]) for s in services}, []
+    want = {s: (services[s]["image"], "release.json") for s in services}
+    pinned = rel.get("tested_upstream", {}).get("tag", "")
+    tag = os.environ.get("TRINITY_IMAGE_TAG") or env_value(env, "TRINITY_IMAGE_TAG")
+    if tag and not same_version(tag, pinned):
+        return "pin", want, ["images: TRINITY_IMAGE_TAG=%s but the pins are for %s (set TRINITY_IMAGE_TAG=%s, "
+                             "or set all four TRINITY_<SVC>_IMAGE)" % (tag, pinned, pinned)]
+    return "pin", want, []
+
+
+def backend_version(a):
+    """Return (version or None, why). Reads /app/VERSION from the running backend container (read only)."""
+    try:
+        rc, cid, err = docker(a, "ps", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT,
+                              "--filter", "label=com.docker.compose.service=backend")
+    except OSError as exc:
+        return None, "cannot run %s: %s" % (a.docker, exc)
+    cid = cid.split()[0] if cid else ""
+    if rc != 0 or not cid:
+        return None, "no running backend container"
+    rc, out, err = docker(a, "exec", cid, "cat", "/app/VERSION")
+    ver = out.strip().splitlines()[0].strip() if out.strip() else ""
+    if rc != 0 or not re.match(r"^v?\d+\.\d+[0-9A-Za-z.+-]*$", ver):
+        return None, "/app/VERSION not readable in the backend container" + (" (%s)" % err[:120] if err else "")
+    return ver, ""
+
+
+def image_pins(a, tdir):
+    """Return (problems, pass lines). Compares each running service image with its effective pin."""
+    try:
+        with open(a.root + RELEASE, encoding="utf-8") as fh:
+            rel = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return ["images: installed release.json not readable (%s)" % exc], []
+    if not rel.get("images", {}).get("services"):
+        return [], ["images: no pins in release.json, not checked"]
+    mode, wants, problems = image_mode(a, tdir, rel)
+    lines = ["images: mode %s" % mode]
+    if mode == "mixed":
+        return problems, lines
+    if mode == "override":
+        # release.json on_unknown_version covers pin mode only: say which version actually runs, never PASS on it
+        ver, why = backend_version(a)
+        if ver:
+            lines[0] += " (backend version %s, outside the version gate)" % ver
+        else:
+            lines[0] += " (backend version unknown, outside the version gate)"
+            lines.append("WARN: images: backend version unknown (%s); override mode is outside the version gate" % why)
+    for svc in sorted(wants):
+        want, src = wants[svc]
+        try:
+            rc, cid, err = docker(a, "ps", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT,
+                                  "--filter", "label=com.docker.compose.service=" + svc)
+        except OSError as exc:
+            return problems + ["images: cannot run %s (%s)" % (a.docker, exc)], lines
+        cid = cid.split()[0] if cid else ""
+        if rc != 0 or not cid:
+            problems.append("images: %s: no running container%s" % (svc, (" (%s)" % err[:200]) if err else ""))
+            continue
+        _, running, _ = docker(a, "inspect", "--format", "{{.Image}}", cid)
+        rc, pinned, _ = docker(a, "image", "inspect", "--format", "{{.Id}}", want)
+        if rc != 0 or not pinned:
+            problems.append("images: %s: pin %s (%s) is not present locally; running %s" % (svc, want, src, running[:19]))
+        elif pinned != running:
+            problems.append("images: %s: running %s, pin %s (%s) is %s" % (svc, running[:19], want, src, pinned[:19]))
+        else:
+            lines.append("images: %s PASS (%s, %s)" % (svc, src, want.rsplit("@", 1)[-1][:19]))
+    return problems, lines
+
+
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default="/")
@@ -254,6 +431,10 @@ def main(argv):
     p.add_argument("--canary-host", default="example.com", help="a host that must NOT be on the egress allowlist")
     p.add_argument("--proxy-url", default="http://172.28.0.1:3128", help="egress proxy for the canary ('' to skip)")
     p.add_argument("--skip", help="comma-separated live checks to skip: " + ",".join(LIVE_CHECKS))
+    p.add_argument("--no-ui", action="store_true", help="skip the ui-mark served check")
+    p.add_argument("--ui-url", help="the stock UI's base URL (default from FRONTEND_BIND_ADDRESS/FRONTEND_PORT in .env)")
+    p.add_argument("--no-images", action="store_true", help="skip the image pin check")
+    p.add_argument("--docker", default="docker", help=argparse.SUPPRESS)
     a = p.parse_args(argv)
     a.root = a.root.rstrip("/")
     if a.live:
@@ -287,6 +468,19 @@ def main(argv):
                 problems.append("stuck-threshold patch: backend reports: %s" % line)
             else:
                 problems.append("stuck-threshold patch: no status line in the backend log")
+    over = [d for d in rec.get("entries", {}) if d.endswith(UI_OVERRIDE)]
+    if over and not a.no_ui:
+        prob, line = ui_mark(a, over[0][: -len(UI_OVERRIDE)])
+        if prob:
+            problems.append(prob)
+        else:
+            print(line)
+    comp = [d for d in rec.get("entries", {}) if d.endswith(COMPOSE_OVERRIDE)]
+    if comp and not a.no_images:
+        probs, lines = image_pins(a, comp[0][: -len(COMPOSE_OVERRIDE)])
+        problems.extend(probs)
+        for x in lines:
+            print(x)
     for x in notes:
         print("note: " + x)
     for x in problems:

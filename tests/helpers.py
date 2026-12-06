@@ -8,6 +8,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL = os.path.join(REPO, "install.sh")
 CHECK = os.path.join(REPO, "determinity-addon-check")
 TDIR = "/srv/trinity"
+NO_UI_MARK = "gateway,caddy,firewall-file,ops,stuck-patch,compose-override"
 
 
 def run(args, **kw):
@@ -18,11 +19,12 @@ def install(root, *extra):
     return run(["bash", INSTALL, "--root", root, "--trinity-dir", TDIR] + list(extra))
 
 
-def check(root, *extra):
-    return run([sys.executable, "-I", CHECK, "--root", root] + list(extra))
+def check(root, *extra, images=False):
+    """Run the drift check. The image pin check needs docker, so it is off unless images=True."""
+    return run([sys.executable, "-I", CHECK, "--root", root] + ([] if images else ["--no-images"]) + list(extra))
 
 
-def make_root(tag="v1.0.5"):
+def make_root(tag="v1.1.0-rc1"):
     """A temp root holding a fake stock Trinity dir."""
     root = tempfile.mkdtemp(prefix="determinity-test-")
     d = root + TDIR

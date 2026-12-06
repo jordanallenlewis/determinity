@@ -43,7 +43,36 @@ def scheds():
             {"id": "s3", "agent_name": "agent-b", "name": "already-off", "enabled": False}]
 
 
+class FailingApi(FakeApi):
+    """The network drops on the Nth schedule POST."""
+
+    def __init__(self, cost, scheds, fail_on):
+        super().__init__(cost, scheds)
+        self.fail_on = fail_on
+
+    def call(self, method, path, params=None, body=None):
+        if method == "POST" and len(self.posts) + 1 == self.fail_on:
+            self.posts.append(path)
+            raise cg.urllib.error.URLError("connection reset")
+        return super().call(method, path, params, body)
+
+
 class Tests(unittest.TestCase):
+    def test_ledger_survives_a_network_error_part_way(self):
+        many = [{"id": "p%d" % i, "agent_name": "agent-b", "name": "job%d" % i, "enabled": True} for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory() as d:
+            st = os.path.join(d, "s.json")
+            api = FailingApi(95.0, many, fail_on=2)
+            with self.assertRaises(cg.urllib.error.URLError):
+                cg.run(dict(CFG, act=True), api, st)
+            self.assertEqual(len(api.posts), 2)
+            # the first pause happened and is on disk, so a later restore enables it again
+            self.assertEqual(sorted(cg.load_state(st)["paused"]), ["p1"])
+            api2 = FakeApi(50.0, many)
+            self.assertEqual(cg.run(dict(CFG, act=True), api2, st), "restore")
+            self.assertTrue(api2.posts[0].endswith("/agent-b/schedules/p1/enable"), api2.posts)
+            self.assertEqual(cg.load_state(st)["paused"], {})
+
     def test_decide_hysteresis(self):
         self.assertEqual(cg.decide(95, False, CFG), "pause")
         self.assertEqual(cg.decide(80, True, CFG), "hold")
