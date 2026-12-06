@@ -28,17 +28,20 @@ Rules (each has a test in test_gw_kubectl.py; the ids are stable so a refusal na
        A value-taking flag may not swallow a refused flag as its value.
   KR4  get and describe may not name a denied resource ("deny_resources", default secrets) in any form (secret,
        Secrets, secrets.v1, secret/name, pods,secrets), nor "all" or a wildcard.
-  KR5  data-carrying resources ("data_resources", default configmaps and cm): describe is refused and get may not
-       print them as json or yaml, so their values never leave the cluster; a table, wide or name listing is fine.
+  KR5  data-carrying resources ("data_resources", default configmaps and cm): describe is refused and get may print
+       them only as a table, -o wide or -o name, so their values never leave the cluster (json, yaml and every
+       projection are refused).
   KR6  no streaming: -f/--follow on logs and -w/--watch/--watch-only anywhere are refused.
   KR7  logs are capped: --tail at most "max_tail" (default 2000, appended when absent), --since at most
        "max_since" (default 24h, appended when absent); --tail=-1 and --since-time are refused.
-  KR8  output templates (-o jsonpath / jsonpath-as-json / go-template / template / custom-columns and --template)
-       may not reach value-carrying fields (env, envFrom, value, valueFrom, data, stringData, binaryData, args,
+  KR8  output formats are allowed by list: name, wide, json, yaml and the inline projections jsonpath=,
+       jsonpath-as-json= and custom-columns=. Everything else is refused: go-template and template (Go templates
+       can build a field name at run time, e.g. index . "\x65nv" or printf, so no scan of the text can bound
+       them), templatefile, every *-file form (kubectl would print any file the gateway can read), unknown
+       formats and the --template flag. The inline projections may not reach value-carrying fields (env, envFrom, value, valueFrom, data, stringData, binaryData, args,
        command, annotations, secretKeyRef, configMapKeyRef, token, password, last-applied-configuration, plus
        "projection_deny"), may not use recursive descent (..) or member wildcards (.* or [*] applied to an object),
-       and may not read a template from a file (-o *-file). A value-only projection strips the key names that
-       redaction relies on.
+       A value-only projection strips the key names that redaction relies on.
   KR9  output formats in "refuse_formats" (default: none; "yaml" is a good choice, json is filtered structurally)
        are refused.
 """
@@ -62,7 +65,9 @@ VALUE_LONG = frozenset({
     "--api-group", "--verbs", "--pod-running-timeout",
 })
 STREAM_LONG = frozenset({"--follow", "--watch", "--watch-only"})
-PROJECTION_FORMATS = ("jsonpath", "jsonpath-as-json", "go-template", "template", "custom-columns")
+PROJECTION_FORMATS = ("jsonpath", "jsonpath-as-json", "custom-columns")  # inline only: "<format>=<expression>"
+PLAIN_FORMATS = ("name", "wide", "json", "yaml")
+DATA_FORMATS = ("name", "wide")  # all a data-carrying resource may be printed as (KR5)
 PROJECTION_DENY = frozenset({"env", "envfrom", "value", "valuefrom", "data", "stringdata", "binarydata", "args",
                              "command", "annotations", "secretkeyref", "configmapkeyref", "token", "password",
                              "lastappliedconfiguration", "last-applied-configuration"})
@@ -185,13 +190,23 @@ def _outputs(flags):
 def check_projection(flags, extra_deny=()):
     deny = PROJECTION_DENY | {str(x).lower() for x in extra_deny}
     exprs = []
+    if any(f == "--template" for f, _ in flags):
+        raise _err("KR8", "--template is not allowed; use -o jsonpath=<expr> or -o custom-columns=<spec>")
     for v in _outputs(flags):
-        fmt, _, rest = v.partition("=")
-        if fmt.lower().endswith("-file"):
-            raise _err("KR8", "-o %s reads a template file; give the template inline" % fmt)
-        if fmt.lower() in PROJECTION_FORMATS:
+        fmt, eq, rest = v.partition("=")
+        f = fmt.lower()
+        if f in PLAIN_FORMATS and not eq:
+            continue
+        if f in PROJECTION_FORMATS and eq:
             exprs.append(rest)
-    exprs += [v for f, v in flags if f == "--template" and v]
+            continue
+        if f.endswith("-file") or f == "templatefile":
+            raise _err("KR8", "-o %s reads a template file; give a jsonpath or custom-columns projection inline" % fmt[:40])
+        if f in ("go-template", "template"):
+            raise _err("KR8", "-o %s is not allowed: a Go template can build field names at run time, so it cannot be "
+                              "checked; use -o jsonpath=<expr> or -o custom-columns=<spec>" % fmt[:40])
+        raise _err("KR8", "-o %s is not an allowed output format (%s, or %s inline)" % (
+            v[:40], ", ".join(PLAIN_FORMATS), "=, ".join(PROJECTION_FORMATS) + "="))
     for e in exprs:
         bad = sorted({w.lower() for w in IDENT.findall(e or "")} & deny)
         if bad:
@@ -252,13 +267,14 @@ def check_command(cmd, policy=None):
                 raise _err("KR4", "%s are never read through this action" % base)
             if base == "all":
                 raise _err("KR4", "'all' is not allowed; name the resource types")
-        if any(base in data for _, base in _kinds(pos)):
-            if verb == "describe":
-                raise _err("KR5", "describe prints the values of %s; list them with get instead" % "/".join(sorted(data)))
-            for v in _outputs(flags):
-                if v.partition("=")[0].lower() in ("json", "yaml"):
-                    raise _err("KR5", "-o %s would print the values of a data-carrying resource" % v.partition("=")[0])
+        if verb == "describe" and any(base in data for _, base in _kinds(pos)):
+            raise _err("KR5", "describe prints the values of %s; list them with get instead" % "/".join(sorted(data)))
     check_projection(flags, policy.get("projection_deny", ()))
+    if verb in ("get", "describe") and any(base in data for _, base in _kinds(pos)):
+        for v in _outputs(flags):
+            if v.lower() not in DATA_FORMATS:
+                raise _err("KR5", "-o %s would print the values of a data-carrying resource; use -o name or -o wide"
+                           % v.partition("=")[0][:40])
     refused = {f.lower() for f in policy.get("refuse_formats", DEFAULTS["refuse_formats"])}
     for v in _outputs(flags):
         if v.partition("=")[0].lower() in refused:

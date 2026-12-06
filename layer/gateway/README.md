@@ -80,9 +80,11 @@ verb but get, describe, logs, top, events, explain, api-resources, version and `
 port-forward, proxy, every write verb and every plugin name (KR2); retargeting, identity, impersonation and verbosity
 flags in every spelling, including `--raw`, `--as`/`--as-group`, `--kubeconfig`/`--server`/`--token`/`--context`
 and a value flag that would swallow one (KR3); secrets, `all` and wildcards in get/describe (KR4); describe of
-configmaps and their json/yaml output (KR5); follow and watch (KR6); logs past `max_tail`/`max_since` (defaults
-appended) (KR7); output templates that reach env, data, args, annotations and other value-carrying fields, recursive
-descent, member wildcards or template files (KR8); formats in `refuse_formats` (KR9). `--check` refuses a kubectl
+configmaps and any output of them but a table, `-o wide` or `-o name` (KR5); follow and watch (KR6); logs past
+`max_tail`/`max_since` (defaults appended) (KR7); any output format but name, wide, json, yaml and inline
+`jsonpath=`, `jsonpath-as-json=` and `custom-columns=` (so no go-template, template, templatefile, `*-file` or
+`--template`), and inline projections that reach env, data, args, annotations and other value-carrying fields,
+recursive descent or member wildcards (KR8); formats in `refuse_formats` (KR9). `--check` refuses a kubectl
 policy that adds a verb, lacks `--request-timeout` or does not use a gateway-held kubeconfig. Keep the RBAC of that
 kubeconfig read-only anyway: this policy narrows what the agent can ask, not what the credential can do.
 

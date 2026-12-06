@@ -136,6 +136,44 @@ class Policy(unittest.TestCase):
         self.bad(["get", "pods", "-o", "jsonpath={.items[*].x}", "-o", "jsonpath={.data}"], "KR8")
         self.bad(["get", "pods", "-o", "jsonpath={.x}", "--x", "-o=jsonpath={.data}"], "KR8")
 
+    def test_template_file_forms_refused(self):
+        # review (principal, gw_kubectl.py:190): templatefile has no hyphen, so the old "-file" suffix rule let it
+        # through and kubectl printed any file the gateway uid can read
+        for f in ("templatefile=/run/determinity-creds/trinity-token", "templatefile", "TemplateFile=/etc/acl.json",
+                  "go-template-file=/t", "jsonpath-file=/t", "jsonpath-as-json-file=/t", "custom-columns-file=/t"):
+            self.bad(["get", "pods", "-o", f], "KR8")
+            self.bad(["get", "pods", "-o" + f], "KR8")
+            self.bad(["get", "pods", "--output=" + f], "KR8")
+        self.bad(["get", "pods", "-o", "templatefile", "--template", "/run/determinity-creds/trinity-token"], "KR8")
+        self.bad(["get", "pods", "-o", "jsonpath", "--template", "{.metadata.name}"], "KR8")
+        self.bad(["get", "pods", "--template=/etc/passwd"], "KR8")
+
+    def test_go_templates_refused_outright(self):
+        # review (principal, gw_kubectl.py:196): a Go template builds field names the word scan never sees
+        for tpl in ('go-template={{range .items}}{{range .spec.containers}}{{range (index . "\\x65nv")}}'
+                    '{{index . "\\x76alue"}}|{{end}}{{end}}{{end}}',
+                    'go-template={{range .items}}{{index . (printf "%s%s" "da" "ta")}}{{end}}',
+                    "go-template={{.metadata.name}}", "template={{.metadata.name}}", "go-template", "template"):
+            self.bad(["get", "pods", "-o", tpl], "KR8")
+            self.bad(["get", "pods", "-o" + tpl], "KR8")
+            self.bad(["get", "pods", "--output=" + tpl], "KR8")
+
+    def test_only_listed_output_formats(self):
+        for fmt in ("name", "wide", "json", "jsonpath={.items[*].metadata.name}", "jsonpath-as-json={.items[*].metadata.name}",
+                    "custom-columns=NAME:.metadata.name"):
+            self.ok(["get", "pods", "-o", fmt])
+        for fmt in ("jsonpath", "custom-columns", "json=x", "wide=1", "kyaml", "table", "go-template-file"):
+            self.bad(["get", "pods", "-o", fmt], "KR8")
+
+    def test_data_resources_only_as_name_or_wide(self):
+        # review M7: projections of a configmap passed because only a literal "data" was refused
+        for cmd in (["get", "cm", "x", "-o", "jsonpath={.}"], ["get", "cm", "x", "--output=jsonpath-as-json={.}"],
+                    ["get", "configmaps", "-o", "custom-columns=N:.metadata.name"], ["get", "pods,cm", "-o", "jsonpath={.items}"],
+                    ["get", "configmap/x", "-ojsonpath={@}"]):
+            self.bad(cmd, "KR5")
+        for cmd in (["get", "cm"], ["get", "cm", "-o", "name"], ["get", "configmaps", "-o", "wide"], ["get", "cm", "-owide"]):
+            self.ok(cmd)
+
     def test_refused_formats(self):
         self.bad(["get", "pods", "-o", "yaml"], "KR9")
         self.bad(["get", "pods", "-oyaml"], "KR9")
