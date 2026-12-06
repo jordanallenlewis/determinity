@@ -298,10 +298,23 @@ class Applier:
         steps = []
         state = self.p(STATE)
         if not self.a.dry_run:
-            os.makedirs(os.path.join(state, "requests"), exist_ok=True)
-            for d in (state, os.path.join(state, "requests")):
-                os.chmod(d, 0o750)
-                _chown(d, PANEL_UID, PANEL_UID)
+            # the panel uid owns the state directory and can plant a link in place of requests/; chmod and chown go
+            # through O_NOFOLLOW directory fds, so a re-run of --init never hands a link's target to the panel uid
+            os.makedirs(state, exist_ok=True)
+            fds = []
+            try:
+                fds.append(_open_real_dir(state))
+                try:
+                    os.mkdir("requests", 0o750, dir_fd=fds[0])
+                except FileExistsError:
+                    pass
+                fds.append(_open_real_dir("requests", fds[0], state))
+                for fd in fds:
+                    os.fchmod(fd, 0o750)
+                    _chown(fd, PANEL_UID, PANEL_UID)
+            finally:
+                for fd in fds:
+                    os.close(fd)
         steps.append("state directory %s owned by uid %d" % (STATE, PANEL_UID))
         tok_real = self.p(TOKEN)
         if os.path.exists(tok_real):
@@ -344,6 +357,17 @@ class Applier:
 def _iso_ms():
     t = time.time()
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int((t % 1) * 1000)
+
+
+def _open_real_dir(path, dir_fd=None, parent=""):
+    """An fd for a directory that is not a link (O_NOFOLLOW|O_DIRECTORY); anything else stops --init."""
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:  # ELOOP for a link, ENOTDIR for a file
+        raise SystemExit("determinity-panel-apply --init: refusing %s: it is a link or not a directory (%s); "
+                         "remove it and run --init again" % (os.path.join(parent, path), exc.strerror))
 
 
 def _chown(path, uid, gid):

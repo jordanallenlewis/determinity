@@ -5,11 +5,13 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
+from unittest import mock
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -370,6 +372,50 @@ class Apply(unittest.TestCase):
         self.applier().init("/etc/trinity/addons.d", manifest)  # a second run keeps the token
         self.assertEqual(open(self.root + apply_mod.TOKEN).read().strip(), tok)
         self.assertTrue(any("token created" in s for s in steps))
+
+    def test_init_never_chmods_or_chowns_through_a_link_in_the_state_dir(self):
+        # review r2 (lead N1, principal determinity-panel-apply:303): the panel uid owns the state dir and can put
+        # a link in place of requests/; a re-run of --init must not make the link's target 0750 / uid 10003
+        manifest = os.path.join(HERE, "addon-manifest.json")
+        state = self.root + "/var/lib/determinity-panel"
+        victim = self.root + "/etc/shadowdir"
+        os.makedirs(victim)
+        os.chmod(victim, 0o700)
+        os.rmdir(state + "/requests")
+        os.symlink(victim, state + "/requests")
+        chowned = []
+        with mock.patch.object(apply_mod.os, "chown", lambda p, u, g, **kw: chowned.append(p)):
+            with self.assertRaises(SystemExit) as cm:
+                self.applier().init("/etc/trinity/addons.d", manifest)
+        self.assertIn("link or not a directory", str(cm.exception))
+        self.assertEqual(oct(os.stat(victim).st_mode & 0o777), "0o700")
+        self.assertTrue(os.path.islink(state + "/requests"))
+        self.assertFalse([p for p in chowned if not isinstance(p, int) and os.path.realpath(str(p)) == victim])
+        self.assertFalse(os.path.exists(self.root + apply_mod.TOKEN))  # stops before anything else
+        os.unlink(state + "/requests")
+        with open(state + "/requests", "w") as fh:  # a file in place of the directory is refused the same way
+            fh.write("x")
+        with self.assertRaises(SystemExit):
+            self.applier().init("/etc/trinity/addons.d", manifest)
+        os.unlink(state + "/requests")
+        os.chmod(state, 0o700)
+        self.applier().init("/etc/trinity/addons.d", manifest)  # a missing requests/ is created, both 0750
+        for d in (state, state + "/requests"):
+            self.assertTrue(stat.S_ISDIR(os.lstat(d).st_mode))
+            self.assertEqual(oct(os.stat(d).st_mode & 0o777), "0o750")
+
+    def test_init_creates_the_trinity_token_copy_0400_from_the_start(self):
+        # review r2 (lead N2): the final mode is set again later, so pin the mode the temp file is created with
+        seen = []
+        real_chmod = os.chmod
+
+        def spy(path, mode, *a, **kw):
+            if isinstance(path, str) and path.endswith("determinity.token.tmp"):
+                seen.append(os.stat(path).st_mode & 0o777)
+            return real_chmod(path, mode, *a, **kw)
+        with mock.patch.object(apply_mod.os, "chmod", spy):
+            self.applier().init("/etc/trinity/addons.d", os.path.join(HERE, "addon-manifest.json"))
+        self.assertEqual(seen, [0o400])
 
 
 class Manifest(unittest.TestCase):
