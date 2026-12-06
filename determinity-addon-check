@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """determinity-addon-check: drift check for an installed determinity add-on. Standard library only.
 
-  determinity-addon-check [--root DIR] [--log FILE] [--no-log] [--trinity-dir DIR]
+  determinity-addon-check [--root DIR] [--log FILE] [--no-log] [--trinity-dir DIR] [--no-ui] [--no-images]
 
 1. Every file in the install record is compared with the sha256 recorded at install time.
    Files the operator is expected to edit (config seeds) are listed as notes, not drift.
@@ -14,6 +14,10 @@
    installed nginx config writes it (same ?v=), and the stylesheet it links must be byte-identical to the
    installed one. The UI is read at --ui-url, default http://<FRONTEND_BIND_ADDRESS or 127.0.0.1>:<FRONTEND_PORT
    or 80>/ from the Trinity .env. A link with an older ?v= is a failure: the frontend was not recreated.
+4. Image pins (when the compose override is installed): for backend, frontend, scheduler and mcp-server the
+   running container's image must be the effective pin: the TRINITY_<SVC>_IMAGE variable when it is set (process
+   environment, then the Trinity .env), else the digest in the installed release.json `images`. It only reports;
+   it never pulls, recreates or changes a pin.
 Exit 0 clean, 1 drift or alert, 2 usage error.
 """
 import argparse
@@ -126,6 +130,50 @@ def ui_mark(a, tdir):
     return None, "ui-mark: PASS (served at %s, %s)" % (url, href.split("?", 1)[1])
 
 
+PROJECT = "trinity"  # the wrapper runs compose with -p trinity
+RELEASE = "/etc/determinity/addon-release.json"
+COMPOSE_OVERRIDE = "/docker-compose.determinity.yml"
+
+
+def docker(a, *args):
+    r = subprocess.run([a.docker] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def image_pins(a, tdir):
+    """Return (problems, pass lines). Compares each running service image with its effective pin."""
+    try:
+        with open(a.root + RELEASE, encoding="utf-8") as fh:
+            services = json.load(fh).get("images", {}).get("services", {})
+    except (OSError, ValueError) as exc:
+        return ["images: installed release.json not readable (%s)" % exc], []
+    if not services:
+        return [], ["images: no pins in release.json, not checked"]
+    problems, lines = [], []
+    for svc in sorted(services):
+        var, pin = services[svc]["variable"], services[svc]["image"]
+        val = os.environ.get(var) or env_value(a.root + tdir + "/.env", var)
+        want, src = (val, var) if val else (pin, "release.json")
+        try:
+            rc, cid, err = docker(a, "ps", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT,
+                                  "--filter", "label=com.docker.compose.service=" + svc)
+        except OSError as exc:
+            return ["images: cannot run %s (%s)" % (a.docker, exc)], []
+        cid = cid.split()[0] if cid else ""
+        if rc != 0 or not cid:
+            problems.append("images: %s: no running container%s" % (svc, (" (%s)" % err[:200]) if err else ""))
+            continue
+        _, running, _ = docker(a, "inspect", "--format", "{{.Image}}", cid)
+        rc, pinned, _ = docker(a, "image", "inspect", "--format", "{{.Id}}", want)
+        if rc != 0 or not pinned:
+            problems.append("images: %s: pin %s (%s) is not present locally; running %s" % (svc, want, src, running[:19]))
+        elif pinned != running:
+            problems.append("images: %s: running %s, pin %s (%s) is %s" % (svc, running[:19], want, src, pinned[:19]))
+        else:
+            lines.append("images: %s PASS (%s, %s)" % (svc, src, want.rsplit("@", 1)[-1][:19]))
+    return problems, lines
+
+
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default="/")
@@ -134,6 +182,8 @@ def main(argv):
     p.add_argument("--trinity-dir", help="TRINITY_DIR for the wrapper (log read only)")
     p.add_argument("--no-ui", action="store_true", help="skip the ui-mark served check")
     p.add_argument("--ui-url", help="the stock UI's base URL (default from FRONTEND_BIND_ADDRESS/FRONTEND_PORT in .env)")
+    p.add_argument("--no-images", action="store_true", help="skip the image pin check")
+    p.add_argument("--docker", default="docker", help=argparse.SUPPRESS)
     a = p.parse_args(argv)
     a.root = a.root.rstrip("/")
     problems, notes = [], []
@@ -172,6 +222,12 @@ def main(argv):
             problems.append(prob)
         else:
             print(line)
+    comp = [d for d in rec.get("entries", {}) if d.endswith(COMPOSE_OVERRIDE)]
+    if comp and not a.no_images:
+        probs, lines = image_pins(a, comp[0][: -len(COMPOSE_OVERRIDE)])
+        problems.extend(probs)
+        for x in lines:
+            print(x)
     for x in notes:
         print("note: " + x)
     for x in problems:

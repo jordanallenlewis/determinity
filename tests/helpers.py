@@ -19,8 +19,9 @@ def install(root, *extra):
     return run(["bash", INSTALL, "--root", root, "--trinity-dir", TDIR] + list(extra))
 
 
-def check(root, *extra):
-    return run([sys.executable, "-I", CHECK, "--root", root] + list(extra))
+def check(root, *extra, images=False):
+    """Run the drift check. The image pin check needs docker, so it is off unless images=True."""
+    return run([sys.executable, "-I", CHECK, "--root", root] + ([] if images else ["--no-images"]) + list(extra))
 
 
 def make_root(tag="v1.0.5"):

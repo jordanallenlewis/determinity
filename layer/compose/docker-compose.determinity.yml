@@ -5,8 +5,11 @@
 #
 #   docker compose -p trinity -f docker-compose.hosted.yml -f docker-compose.determinity.yml <args>
 #
-# Images are NOT changed: Trinity's own images (TRINITY_IMAGE_TAG in .env) run as they are.
-# This file only adds loopback-only ports, memory limits and the stuck-threshold patch hook.
+# Images: backend, frontend, scheduler and mcp-server are pinned by digest to the tested upstream
+# release (release.json `images`), so TRINITY_IMAGE_TAG in .env no longer moves them. Each pin reads
+# one variable first (TRINITY_<SVC>_IMAGE, the same names upstream-preview uses); set it in .env to run
+# another image. The image contents are not changed. This file also adds loopback-only ports, memory
+# limits and the stuck-threshold patch hook.
 #
 # Needs Docker Compose 2.24 or newer (for the `!override` tag).
 # The memory numbers are examples for a 16 GB machine. Size them for yours.
@@ -14,6 +17,7 @@
 
 services:
   backend:
+    image: ${TRINITY_BACKEND_IMAGE:-ghcr.io/abilityai/trinity-backend@sha256:6a258e564d238579875316626c2cd3f290fa298386a6f13d4a184708fd0fcc42}
     # Loopback only: a reverse proxy on the same host is the one way in.
     # Upstream publishes 0.0.0.0:8000.
     ports: !override
@@ -34,6 +38,7 @@ services:
         condition: service_healthy
 
   frontend:
+    image: ${TRINITY_FRONTEND_IMAGE:-ghcr.io/abilityai/trinity-frontend@sha256:a2e89acf91b40f2fb569a4abfa5833163054f623089bbc680df817388b408b19}
     mem_limit: 256m        # example
     # Its published ports are controlled by FRONTEND_BIND_ADDRESS in .env
     # (set it to 127.0.0.1); see README.
@@ -42,12 +47,14 @@ services:
     mem_limit: 512m        # example
 
   scheduler:
+    image: ${TRINITY_SCHEDULER_IMAGE:-ghcr.io/abilityai/trinity-scheduler@sha256:74135d5f9e057329e14f9edafa134e8e41fecf3c171f13ff6de1ecf2c28ce58e}
     mem_limit: 512m        # example
     depends_on:
       postgres:
         condition: service_healthy
 
   mcp-server:
+    image: ${TRINITY_MCP_SERVER_IMAGE:-ghcr.io/abilityai/trinity-mcp-server@sha256:0381a90127176ee8e414a8b1d755b3954a5c7cda03a48df3daee14adf5d5dfef}
     ports: !override
       - "127.0.0.1:${BOX_MCP_PORT:-18080}:8080"   # 8080 is commonly taken on a single host
     mem_limit: 512m        # example

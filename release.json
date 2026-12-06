@@ -7,5 +7,27 @@
     "commit": "87e21ffabb1488f17e47aeb423c06c3d3bcee842"
   },
   "supported_upstream_tags": ["v1.0.5"],
-  "on_unknown_version": "refuse unless --force; warn only when the version cannot be read"
+  "on_unknown_version": "refuse unless --force; warn only when the version cannot be read",
+  "images": {
+    "source": "ghcr.io manifests for tag v1.0.5 (OCI image index digest, Docker-Content-Digest header), read anonymously",
+    "read_at": "2026-12-06T09:35:43Z",
+    "services": {
+      "backend": {
+        "variable": "TRINITY_BACKEND_IMAGE",
+        "image": "ghcr.io/abilityai/trinity-backend@sha256:6a258e564d238579875316626c2cd3f290fa298386a6f13d4a184708fd0fcc42"
+      },
+      "frontend": {
+        "variable": "TRINITY_FRONTEND_IMAGE",
+        "image": "ghcr.io/abilityai/trinity-frontend@sha256:a2e89acf91b40f2fb569a4abfa5833163054f623089bbc680df817388b408b19"
+      },
+      "scheduler": {
+        "variable": "TRINITY_SCHEDULER_IMAGE",
+        "image": "ghcr.io/abilityai/trinity-scheduler@sha256:74135d5f9e057329e14f9edafa134e8e41fecf3c171f13ff6de1ecf2c28ce58e"
+      },
+      "mcp-server": {
+        "variable": "TRINITY_MCP_SERVER_IMAGE",
+        "image": "ghcr.io/abilityai/trinity-mcp-server@sha256:0381a90127176ee8e414a8b1d755b3954a5c7cda03a48df3daee14adf5d5dfef"
+      }
+    }
+  }
 }
