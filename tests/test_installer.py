@@ -76,7 +76,74 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(os.stat(wrapper).st_mode & 0o7777, 0o750)
         self.assertEqual(h.slurp(acl), '{"mine": []}\n')
         self.assertEqual(h.slurp(self.root + "/srv/trinity/.env", "rb"), stock_env)
-        self.assertEqual(h.snapshot(self.root), before)
+        # everything is back except the comments-only agents.nft (M4) and the folders that hold it
+        after = h.snapshot(self.root)
+        left = {"etc/determinity/firewall", "etc/determinity/firewall/agents.nft"}  # /etc/determinity was there
+        self.assertEqual({k: v for k, v in after.items() if k not in left}, before)
+        self.assertEqual(set(after) - set(before), left)
+        self.assertIn("next: recreate the four services without the add-on's override: cd /srv/trinity && docker compose "
+                      "-p trinity -f docker-compose.hosted.yml up -d --force-recreate backend frontend scheduler mcp-server", u.stdout)
+
+    def test_uninstall_leaves_a_loadable_firewall_file(self):
+        self.assertEqual(h.install(self.root).returncode, 0)
+        nft = self.root + "/etc/determinity/firewall/agents.nft"
+        u = h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"])
+        self.assertEqual(u.returncode, 0, u.stdout)
+        text = h.slurp(nft)
+        # the documented empty form: comments only, so `include` of it loads and defines nothing
+        self.assertTrue(text.strip(), text)
+        self.assertTrue(all(ln.startswith("#") for ln in text.splitlines()), text)
+        self.assertIn('next: if /etc/nftables.conf has the line include "/etc/determinity/firewall/agents.nft", '
+                      'delete that line, then delete the file', u.stdout)
+        # a later install seeds the real file again
+        self.assertEqual(h.install(self.root).returncode, 0)
+        self.assertEqual(h.slurp(nft), h.slurp(os.path.join(h.REPO, "layer", "firewall", "agents.nft.example")))
+
+    def test_uninstall_keeps_an_edited_config_as_bak(self):
+        self.assertEqual(h.install(self.root).returncode, 0)
+        cfg = self.root + "/etc/determinity/gateway/actions.json"
+        nft = self.root + "/etc/determinity/firewall/agents.nft"
+        h.spit(cfg, '{"edited": true}\n')
+        h.spit(nft, "# edited\n")
+        clean = self.root + "/etc/determinity/gateway/acl.json"
+        u = h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"])
+        self.assertEqual(u.returncode, 0, u.stdout)
+        self.assertFalse(os.path.exists(cfg))
+        self.assertEqual(h.slurp(cfg + ".bak"), '{"edited": true}\n')
+        self.assertEqual(h.slurp(nft + ".bak"), "# edited\n")
+        self.assertFalse(os.path.exists(clean + ".bak"))  # unedited: no copy
+
+    def test_uninstall_carries_on_past_missing_pieces(self):
+        # a foreign file the add-on replaced (so it has a backup), then the firewall folder and the backup go
+        os.makedirs(self.root + "/usr/local/sbin")
+        wrapper = self.root + "/usr/local/sbin/determinity-trinity"
+        h.spit(wrapper, "#!/bin/sh\necho mine\n")
+        self.assertEqual(h.install(self.root).returncode, 0)
+        shutil.rmtree(self.root + "/etc/determinity/firewall")
+        shutil.rmtree(self.root + "/var/lib/determinity-addon/backups")
+        u = h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"])
+        self.assertEqual(u.returncode, 0, u.stdout)
+        self.assertNotIn("Traceback", u.stdout)
+        warns = [ln for ln in u.stdout.splitlines() if ln.startswith("warning:")]
+        self.assertEqual(len(warns), 2, u.stdout)  # one line per missing piece
+        self.assertIn("warning: /etc/determinity/firewall is gone", u.stdout)
+        self.assertIn("warning: backup of /usr/local/sbin/determinity-trinity (sha256 ", u.stdout)
+        self.assertIn("2 missing piece(s) skipped", u.stdout)
+        # it carried on: the other files are gone and the record is removed at the end
+        self.assertFalse(os.path.exists(self.root + "/usr/local/sbin/determinity-gateway"))
+        self.assertFalse(os.path.exists(self.root + "/var/lib/determinity-addon/install-record.json"))
+
+    def test_second_bak_never_overwrites_the_first(self):
+        cfg = self.root + "/etc/determinity/gateway/actions.json"
+        for edit in ('{"first": 1}\n', '{"second": 2}\n'):
+            self.assertEqual(h.install(self.root).returncode, 0)
+            h.spit(cfg, edit)
+            self.assertEqual(h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"]).returncode, 0)
+        self.assertEqual(h.slurp(cfg + ".bak"), '{"first": 1}\n')
+        later = [n for n in os.listdir(os.path.dirname(cfg)) if n.startswith("actions.json.bak.")]
+        self.assertEqual(len(later), 1, later)
+        self.assertRegex(later[0], r"^actions\.json\.bak\.\d{8}T\d{6}Z$")
+        self.assertEqual(h.slurp(os.path.join(os.path.dirname(cfg), later[0])), '{"second": 2}\n')
 
     def test_uninstall_without_record_is_a_noop(self):
         before = h.snapshot(self.root)
@@ -90,12 +157,129 @@ class InstallerTests(unittest.TestCase):
         r = h.install(bad)
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertFalse(os.path.exists(bad + "/usr/local/sbin"))
-        self.assertEqual(h.install(bad, "--force").returncode, 0)
-        unread = h.make_root(tag=None)
-        self.addCleanup(shutil.rmtree, unread, True)
-        r = h.install(unread)
+        # --force overrides collisions only, never the version
+        r = h.install(bad, "--force")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("not a supported version", r.stdout)
+        self.assertFalse(os.path.exists(bad + "/usr/local/sbin"))
+
+    def assert_refused_in_pin_mode(self, root, says):
+        """rc 2, the value named, the way out given, nothing written, with and without --force (dry run too)."""
+        before = h.snapshot(root)
+        for extra in ((), ("--force",), ("--dry-run",)):
+            r = h.install(root, *extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout))
+            self.assertIn(says, r.stdout)
+            self.assertIn("nothing written", r.stdout)
+            self.assertIn("Set TRINITY_IMAGE_TAG=v1.1.0-rc1 if the box runs v1.1.0-rc1, or use the add-on release "
+                          "made for its version.", r.stdout)
+            self.assertEqual(h.actions(r.stdout), {}, r.stdout)
+            self.assertEqual(h.snapshot(root), before)
+
+    def test_pin_mode_refuses_latest(self):
+        # upstream's .env.example ships TRINITY_IMAGE_TAG=latest; latest is not rc1, and rc1 migrates the database
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=latest\n")
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG=latest is not a version")
+
+    def test_pin_mode_refuses_empty(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=\n")
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG is empty")
+
+    def test_pin_mode_refuses_no_tag_line(self):
+        h.spit(self.root + h.TDIR + "/.env", "SECRET_KEY=x\n")
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG is not set in /srv/trinity/.env")
+
+    def test_pin_mode_refuses_no_env_file(self):
+        root = h.make_root(tag=None)
+        self.addCleanup(shutil.rmtree, root, True)
+        self.assert_refused_in_pin_mode(root, "install: TRINITY_IMAGE_TAG cannot be read: no /srv/trinity/.env")
+
+    def test_pin_mode_refuses_unreadable_env(self):
+        env = self.root + h.TDIR + "/.env"
+        os.remove(env)
+        os.mkdir(env)  # open() fails on it, as on a file this user cannot read, and the snapshot still works
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG cannot be read: /srv/trinity/.env is "
+                                                   "not readable")
+
+    def image_vars(self, which=None):
+        rel = json.loads(h.slurp(os.path.join(h.REPO, "release.json")))["images"]["services"]
+        return "".join("%s=local/trinity-%s:preview\n" % (r["variable"], svc) for svc, r in sorted(rel.items())
+                       if which is None or svc in which)
+
+    def test_mixed_image_variables_refused(self):
+        h.spit(self.root + h.TDIR + "/.env", self.image_vars(["backend"]), "a")
+        before = h.snapshot(self.root)
+        for extra in ((), ("--force",), ("--dry-run",)):
+            r = h.install(self.root, *extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout))
+            self.assertIn("install: mixed images: TRINITY_FRONTEND_IMAGE, TRINITY_MCP_SERVER_IMAGE, "
+                          "TRINITY_SCHEDULER_IMAGE unset; nothing written", r.stdout)
+            self.assertEqual(h.snapshot(self.root), before)
+        # the image variables only matter with the compose override
+        self.assertEqual(h.install(self.root, "--components", "stuck-patch").returncode, 0)
+
+    def test_override_mode_installs_and_says_it_is_outside_the_gate(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=latest\n" + self.image_vars())
+        r = h.install(self.root)
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("warning: cannot read TRINITY_IMAGE_TAG", r.stdout)
+        self.assertIn("warning: TRINITY_IMAGE_TAG=latest is not a version; override mode", r.stdout)
+        self.assertIn("note: override mode: the four TRINITY_<SVC>_IMAGE values choose the images, and the version "
+                      "gate (release.json on_unknown_version) does not cover them", r.stdout)
+        # an explicit unsupported version is still refused in override mode
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v1.0.6\n" + self.image_vars())
+        self.assertEqual(h.install(self.root, "--dry-run").returncode, 2)
+
+    def test_pin_mode_says_the_services_move_to_the_pins(self):
+        r = h.install(self.root)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("note: pin mode: the next determinity-trinity up -d runs backend, frontend, scheduler and "
+                      "mcp-server at the release.json digests (v1.1.0-rc1)", r.stdout)
+
+    def test_version_without_v_is_the_same_version(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=1.1.0-rc1\n")
+        r = h.install(self.root)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=1.0.6\n")
+        self.assertEqual(h.install(self.root, "--dry-run").returncode, 2)
+
+    def test_export_lines_are_read(self):
+        h.spit(self.root + h.TDIR + "/.env", "export TRINITY_IMAGE_TAG=v1.0.6\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("stock version v1.0.6 is not a supported version", r.stdout)
+        h.spit(self.root + h.TDIR + "/.env", "export TRINITY_IMAGE_TAG=v1.1.0-rc1\n" + self.image_vars(["backend"]).replace(
+            "TRINITY_", "export TRINITY_", 1))
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("mixed images", r.stdout)
+
+    def test_dry_run_lists_collisions_before_a_version_refusal(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v1.0.5\n")
+        os.makedirs(self.root + "/etc/homeserver")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("collision: dir /etc/homeserver", r.stdout)
+        self.assertIn("not a supported version", r.stdout)
+
+    def test_target_is_rc1_and_stock_v105_is_refused(self):
+        rel = json.loads(h.slurp(os.path.join(h.REPO, "release.json")))
+        self.assertEqual(rel["tested_upstream"]["tag"], "v1.1.0-rc1")
+        self.assertEqual(rel["supported_upstream_tags"], ["v1.1.0-rc1"])
+        r = h.install(self.root)  # make_root writes TRINITY_IMAGE_TAG=v1.1.0-rc1
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("warning:", r.stdout.replace("warning: nft", "").replace("warning: listeners", ""))
+        old = h.make_root(tag="v1.0.5")
+        self.addCleanup(shutil.rmtree, old, True)
+        r = h.install(old)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("install: stock version v1.0.5 is not a supported version (v1.1.0-rc1)", r.stdout)
+
+    def test_last_image_tag_definition_wins(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v0.9.0\nTRINITY_IMAGE_TAG=v1.1.0-rc1\n")
+        self.assertEqual(h.install(self.root).returncode, 0)
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v1.1.0-rc1\nTRINITY_IMAGE_TAG=v0.9.0\n")
+        other = h.install(self.root, "--dry-run")
+        self.assertEqual(other.returncode, 2, other.stdout)
 
     def test_not_a_stock_dir_is_refused(self):
         os.remove(self.root + "/srv/trinity/docker-compose.hosted.yml")

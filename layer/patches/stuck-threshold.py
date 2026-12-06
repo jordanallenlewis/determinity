@@ -6,34 +6,71 @@ after a hardcoded 30 minutes and never reads the configured threshold. This scri
 patches the file in place when the backend container starts.
 
 Rules:
+  - whole lines only: every snippet below is matched as complete lines (any leading
+    indentation, nothing else on the line), never as a substring;
   - all or nothing: three snippets are replaced, each must occur exactly once,
     otherwise nothing is written;
-  - idempotent: a second run reports "already applied";
-  - safe: if upstream changed, it prints a message and exits 0 without touching the file;
+  - idempotent: when all three patched lines are already there (and none of the
+    original lines), it prints "already applied" and exits 0;
+  - upstream-preview images already carry the same fix as patch 0010 (its own wording
+    of the three places). When all three 0010 forms are there and none of the original
+    lines, it prints "already applied (upstream-preview patch 0010)" and exits 0;
+  - loud: if the target cannot be read or written, a target line is missing, or the
+    result does not compile, it prints one line to stderr and exits 1, so the backend
+    does not start on unpatched code;
   - the patched source must compile before it is written.
 
 Environment:
   STUCK_PATCH_TARGET   file to patch (default /app/services/monitoring_service.py)
 """
 import os
+import re
 import sys
 
 TAG = "stuck-threshold patch:"
 TARGET = os.environ.get("STUCK_PATCH_TARGET", "/app/services/monitoring_service.py")
 
-# (old, new) pairs. Each `old` must occur exactly once in the target.
+# (old, new) line templates. "{ind}" is the indentation of the first line, kept as found.
+# Each `old` must occur exactly once in the target, as whole lines.
 REPLACEMENTS = [
-    # 1. new parameter on the check function
-    ("    timeout: float = 10.0\n) -> BusinessHealthCheck:",
-     "    timeout: float = 10.0,\n    stuck_threshold_s: int = 1800\n) -> BusinessHealthCheck:"),
+    # 1. new parameter on the check function (the bare `timeout` line also occurs in
+    #    check_network_health, so the closing line is part of the snippet)
+    ("{ind}timeout: float = 10.0\n) -> BusinessHealthCheck:",
+     "{ind}timeout: float = 10.0,\n{ind}stuck_threshold_s: int = 1800\n) -> BusinessHealthCheck:"),
     # 2. use it instead of the literal 30 minutes
-    ("stuck_threshold = datetime.utcnow() - timedelta(minutes=30)",
-     "stuck_threshold = datetime.utcnow() - timedelta(seconds=stuck_threshold_s)"),
+    ("{ind}stuck_threshold = datetime.utcnow() - timedelta(minutes=30)",
+     "{ind}stuck_threshold = datetime.utcnow() - timedelta(seconds=stuck_threshold_s)"),
     # 3. pass the configured value at the call site
-    ("check_business_health(agent_name, config.http_timeout)",
-     "check_business_health(agent_name, config.http_timeout, "
+    ("{ind}check_business_health(agent_name, config.http_timeout)",
+     "{ind}check_business_health(agent_name, config.http_timeout, "
      "stuck_threshold_s=config.stuck_execution_threshold)"),
 ]
+
+
+def whole_lines(template):
+    """Compile a line template into a regex that matches it as complete lines only."""
+    parts = template.split("{ind}")
+    rx = "(?P<ind>[ \t]*)" + re.escape(parts[1])
+    for p in parts[2:]:
+        rx += "(?P=ind)" + re.escape(p)
+    return re.compile("^" + rx + "$", re.M)
+
+
+# The same three places as upstream-preview/patches/0010-s1-stuck-threshold.patch writes them.
+PREVIEW_0010 = [
+    "{ind}timeout: float = 10.0,\n{ind}stuck_threshold_s: int = 1800,\n) -> BusinessHealthCheck:",
+    "{ind}stuck_threshold = datetime.utcnow() - timedelta(seconds=stuck_threshold_s)",
+    "{ind}check_business_health(\n{ind}    agent_name, config.http_timeout, config.stuck_execution_threshold\n{ind})",
+]
+
+OLD = [whole_lines(old) for old, _ in REPLACEMENTS]
+NEW = [whole_lines(new) for _, new in REPLACEMENTS]
+P0010 = [whole_lines(t) for t in PREVIEW_0010]
+
+
+def fail(msg):
+    print("%s %s" % (TAG, msg), file=sys.stderr)
+    return 1
 
 
 def main() -> int:
@@ -44,26 +81,32 @@ def main() -> int:
         with open(TARGET, encoding="utf-8") as fh:
             src = fh.read()
     except OSError as exc:
-        print(f"{TAG} cannot read {TARGET}: {exc}; skipped")
+        return fail("cannot read %s: %s; NOT applied" % (TARGET, exc))
+    new_counts = [len(p.findall(src)) for p in NEW]
+    old_counts = [len(p.findall(src)) for p in OLD]
+    if new_counts == [1, 1, 1] and old_counts == [0, 0, 0]:
+        print("%s already applied" % TAG)
         return 0
-    if "stuck_threshold_s" in src:
-        print(f"{TAG} already applied")
+    if [len(p.findall(src)) for p in P0010] == [1, 1, 1] and old_counts == [0, 0, 0]:
+        print("%s already applied (upstream-preview patch 0010)" % TAG)
         return 0
-    bad = [old.splitlines()[0] for old, _ in REPLACEMENTS if src.count(old) != 1]
+    bad = [REPLACEMENTS[i][0].split("\n")[0].replace("{ind}", "")
+           for i, n in enumerate(old_counts) if n != 1]
     if bad:
-        print(f"{TAG} upstream code changed, NOT applied (no match for: {bad[0]!r}); "
-              "check whether upstream fixed it and remove this patch")
-        return 0
-    for old, new in REPLACEMENTS:
-        src = src.replace(old, new)
+        return fail("target line missing, NOT applied (no single whole-line match for: %r); "
+                    "check whether upstream fixed it and remove this patch" % bad[0])
+    for pat, (_, new) in zip(OLD, REPLACEMENTS):
+        src = pat.sub(lambda m: new.replace("{ind}", m.group("ind")), src, count=1)
     try:
         compile(src, TARGET, "exec")
     except SyntaxError as exc:
-        print(f"{TAG} patched source does not compile ({exc}), NOT applied")
-        return 0
-    with open(TARGET, "w", encoding="utf-8") as fh:
-        fh.write(src)
-    print(f"{TAG} applied")
+        return fail("patched source does not compile (%s), NOT applied" % exc)
+    try:
+        with open(TARGET, "w", encoding="utf-8") as fh:
+            fh.write(src)
+    except OSError as exc:
+        return fail("cannot write %s: %s; NOT applied" % (TARGET, exc))
+    print("%s applied" % TAG)
     return 0
 
 
