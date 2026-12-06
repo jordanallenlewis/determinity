@@ -177,18 +177,88 @@ def write_atomic(p, data, mode):
     os.replace(tmp, p)
 
 
-def stock_version(root, trinity_dir):
-    """Return (tag or None, note). Reads TRINITY_IMAGE_TAG from the stock .env."""
+def env_line(key):
+    """A .env line that sets KEY: `KEY=v`, `KEY = "v"` or `export KEY=v` (docker compose reads all three)."""
+    return re.compile(r"\s*(?:export\s+)?%s\s*=\s*['\"]?([^'\"\s#]*)" % re.escape(key))
+
+
+def read_env(root, trinity_dir, keys):
+    """Return ({key: value, or None when no line sets it}, error or ""). The last definition wins, as in
+    docker compose. error is set when the .env is missing or unreadable."""
     env = root + trinity_dir + "/.env"
-    tag = None
+    vals = {k: None for k in keys}
+    pats = {k: env_line(k) for k in keys}
     try:
-        for line in open(env, encoding="utf-8", errors="replace"):
-            m = re.match(r"\s*TRINITY_IMAGE_TAG\s*=\s*['\"]?([^'\"\s#]*)", line)
-            if m:
-                tag = m.group(1)  # the last definition wins, as in docker compose
-    except OSError:
-        pass
-    return tag, env
+        with open(env, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                for k, rx in pats.items():
+                    m = rx.match(line)
+                    if m:
+                        vals[k] = m.group(1)
+    except FileNotFoundError:
+        return vals, "no %s" % (trinity_dir + "/.env")
+    except OSError as exc:
+        return vals, "%s is not readable (%s)" % (trinity_dir + "/.env", exc.strerror or exc)
+    return vals, ""
+
+
+def same_version(a, b):
+    """Upstream publishes each release as both `v1.1.0-rc1` and `1.1.0-rc1` (one digest): the same version."""
+    return bool(a) and bool(b) and re.sub(r"^v", "", a) == re.sub(r"^v", "", b)
+
+
+def image_vars(rel):
+    return [r["variable"] for r in rel.get("images", {}).get("services", {}).values()]
+
+
+def image_mode(vals):
+    """pin (no TRINITY_<SVC>_IMAGE set), override (all set) or mixed (some set); the drift check uses the same rule.
+    vals: {variable: value or None}. Returns (mode, unset variables)."""
+    unset = sorted(k for k, v in vals.items() if not v)
+    if not unset:
+        return "override", []
+    return ("pin" if len(unset) == len(vals) else "mixed"), unset
+
+
+def version_gate(root, tdir, rel):
+    """Return (refusal or None, notes). The rules (release.json on_unknown_version):
+    - an explicit version that is not supported is refused in every mode;
+    - pin mode: a tag that is not a version (latest, empty, no line, no or unreadable .env) is refused too: the
+      pins would move the box to the tested version, and a box that ran another version cannot go back once the
+      new backend has migrated its database;
+    - mixed (some TRINITY_<SVC>_IMAGE set) is refused when the compose override is installed;
+    - override (all four set): the images are the variables' values, outside the version gate (a note).
+    --force never passes any of these."""
+    want = rel["tested_upstream"]["tag"]
+    supported = rel.get("supported_upstream_tags", [want])
+    keys = ["TRINITY_IMAGE_TAG"] + image_vars(rel)
+    vals, err = read_env(root, tdir, keys)
+    for k in keys[1:]:
+        if os.environ.get(k):  # compose reads the process environment before .env
+            vals[k] = os.environ[k]
+    mode, unset = image_mode({k: vals[k] for k in keys[1:]}) if keys[1:] else ("pin", [])
+    tag = vals["TRINITY_IMAGE_TAG"]
+    notes = []
+    if tag and tag != "latest":
+        if not any(same_version(tag, s) for s in supported):
+            return ("install: stock version %s is not a supported version (%s); nothing written. "
+                    "Use the add-on release made for %s." % (tag, ", ".join(supported), tag)), notes
+        return None, notes + ["version: TRINITY_IMAGE_TAG=%s (supported)" % tag]
+    if err:
+        what = "TRINITY_IMAGE_TAG cannot be read: %s" % err
+    elif tag is None:
+        what = "TRINITY_IMAGE_TAG is not set in %s/.env" % tdir
+    elif tag == "":
+        what = "TRINITY_IMAGE_TAG is empty"
+    else:
+        what = "TRINITY_IMAGE_TAG=latest is not a version"
+    if mode == "override":
+        return None, ["warning: %s; override mode (all four TRINITY_<SVC>_IMAGE set) runs those images, outside the "
+                      "version gate" % what]
+    return ("install: %s, so the running version cannot be confirmed; nothing written. The add-on pins backend, "
+            "frontend, scheduler and mcp-server to %s, and a box that ran another version cannot go back once %s has "
+            "migrated its database. Set TRINITY_IMAGE_TAG=%s if the box runs %s, or use the add-on release made for "
+            "its version." % (what, want, want, want, want)), notes
 
 
 class Installer:
@@ -213,7 +283,7 @@ class Installer:
         return self.root == "" and not self.dry and shutil.which("systemctl")
 
     # ------------------------------------------------------------------ collisions
-    def collisions(self, rec, comps):
+    def collisions(self, rec, comps, tdir=None):
         """[(kind, name, note)] for an existing older layer this install would run next to."""
         found = []
         for d in UNIT_DIRS:
@@ -281,6 +351,7 @@ class Installer:
             return 2
         tdir = "/" + a.trinity_dir.strip("/") if a.trinity_dir else None
         need_trinity = {"stuck-patch", "compose-override", "ui-mark"} & set(comps)
+        refusal = None
         if need_trinity and not tdir:
             print("install: --trinity-dir is required for %s" % ",".join(sorted(need_trinity)), file=sys.stderr)
             return 2
@@ -288,22 +359,31 @@ class Installer:
             if not os.path.isfile(self.real(tdir + "/docker-compose.hosted.yml")):
                 print("install: %s has no docker-compose.hosted.yml: not a stock Trinity directory" % tdir, file=sys.stderr)
                 return 2
-            tag, src = stock_version(self.root, tdir)
-            want = rel["tested_upstream"]["tag"]
-            if tag is None:
-                print("warning: cannot read TRINITY_IMAGE_TAG from %s; version unchecked (tested on %s)" % (src, want))
-            elif tag in ("latest", ""):
-                print("warning: TRINITY_IMAGE_TAG=%s is not a version; cannot confirm %s (tested on %s)" % (tag or "(empty)", want, want))
-            elif tag not in rel.get("supported_upstream_tags", [want]):
-                # --force overrides collisions only, never the version
-                print("install: stock version %s is not a supported version (%s); nothing written. "
-                      "Use the add-on release made for %s." % (tag, ", ".join(rel.get("supported_upstream_tags", [want])), tag),
-                      file=sys.stderr)
-                return 2
+            refusal, notes = version_gate(self.root, tdir, rel)
+            for n in notes:
+                print(n)
+            if "compose-override" in comps and not refusal:
+                vals, _ = read_env(self.root, tdir, image_vars(rel))
+                vals = {k: os.environ.get(k) or v for k, v in vals.items()}
+                mode, unset = image_mode(vals) if vals else ("pin", [])
+                if mode == "mixed":
+                    refusal = ("install: mixed images: %s unset; nothing written. Set all four TRINITY_<SVC>_IMAGE "
+                               "or none (a partial set runs some services at the pinned digests)." % ", ".join(unset))
+                elif mode == "pin":
+                    print("note: pin mode: the next determinity-trinity up -d runs backend, frontend, scheduler and "
+                          "mcp-server at the release.json digests (%s)" % rel["tested_upstream"]["tag"])
+                else:
+                    print("note: override mode: the four TRINITY_<SVC>_IMAGE values choose the images, and the "
+                          "version gate (release.json on_unknown_version) does not cover them; "
+                          "determinity-addon-check prints the running backend version")
         rec = self.load_record()
-        found = self.collisions(rec, comps)
+        found = self.collisions(rec, comps, tdir if need_trinity else None)
         for kind, name, note in found:
             self.say("collision:", "%s %s" % (kind, name), note)
+        if refusal:
+            # listed first so a dry run shows every collision too; --force passes collisions only, never this
+            print(refusal, file=sys.stderr)
+            return 2
         refuse = bool(found) and not a.force
         if refuse and not self.dry:
             print("install: %d collision(s) with an existing layer; nothing written. Clear them first "

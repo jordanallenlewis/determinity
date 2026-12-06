@@ -130,11 +130,104 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("not a supported version", r.stdout)
         self.assertFalse(os.path.exists(bad + "/usr/local/sbin"))
-        unread = h.make_root(tag=None)
-        self.addCleanup(shutil.rmtree, unread, True)
-        r = h.install(unread)
+
+    def assert_refused_in_pin_mode(self, root, says):
+        """rc 2, the value named, the way out given, nothing written, with and without --force (dry run too)."""
+        before = h.snapshot(root)
+        for extra in ((), ("--force",), ("--dry-run",)):
+            r = h.install(root, *extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout))
+            self.assertIn(says, r.stdout)
+            self.assertIn("nothing written", r.stdout)
+            self.assertIn("Set TRINITY_IMAGE_TAG=v1.1.0-rc1 if the box runs v1.1.0-rc1, or use the add-on release "
+                          "made for its version.", r.stdout)
+            self.assertEqual(h.actions(r.stdout), {}, r.stdout)
+            self.assertEqual(h.snapshot(root), before)
+
+    def test_pin_mode_refuses_latest(self):
+        # upstream's .env.example ships TRINITY_IMAGE_TAG=latest; latest is not rc1, and rc1 migrates the database
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=latest\n")
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG=latest is not a version")
+
+    def test_pin_mode_refuses_empty(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=\n")
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG is empty")
+
+    def test_pin_mode_refuses_no_tag_line(self):
+        h.spit(self.root + h.TDIR + "/.env", "SECRET_KEY=x\n")
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG is not set in /srv/trinity/.env")
+
+    def test_pin_mode_refuses_no_env_file(self):
+        root = h.make_root(tag=None)
+        self.addCleanup(shutil.rmtree, root, True)
+        self.assert_refused_in_pin_mode(root, "install: TRINITY_IMAGE_TAG cannot be read: no /srv/trinity/.env")
+
+    def test_pin_mode_refuses_unreadable_env(self):
+        env = self.root + h.TDIR + "/.env"
+        os.remove(env)
+        os.mkdir(env)  # open() fails on it, as on a file this user cannot read, and the snapshot still works
+        self.assert_refused_in_pin_mode(self.root, "install: TRINITY_IMAGE_TAG cannot be read: /srv/trinity/.env is "
+                                                   "not readable")
+
+    def image_vars(self, which=None):
+        rel = json.loads(h.slurp(os.path.join(h.REPO, "release.json")))["images"]["services"]
+        return "".join("%s=local/trinity-%s:preview\n" % (r["variable"], svc) for svc, r in sorted(rel.items())
+                       if which is None or svc in which)
+
+    def test_mixed_image_variables_refused(self):
+        h.spit(self.root + h.TDIR + "/.env", self.image_vars(["backend"]), "a")
+        before = h.snapshot(self.root)
+        for extra in ((), ("--force",), ("--dry-run",)):
+            r = h.install(self.root, *extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout))
+            self.assertIn("install: mixed images: TRINITY_FRONTEND_IMAGE, TRINITY_MCP_SERVER_IMAGE, "
+                          "TRINITY_SCHEDULER_IMAGE unset; nothing written", r.stdout)
+            self.assertEqual(h.snapshot(self.root), before)
+        # the image variables only matter with the compose override
+        self.assertEqual(h.install(self.root, "--components", "stuck-patch").returncode, 0)
+
+    def test_override_mode_installs_and_says_it_is_outside_the_gate(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=latest\n" + self.image_vars())
+        r = h.install(self.root)
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("warning: cannot read TRINITY_IMAGE_TAG", r.stdout)
+        self.assertIn("warning: TRINITY_IMAGE_TAG=latest is not a version; override mode", r.stdout)
+        self.assertIn("note: override mode: the four TRINITY_<SVC>_IMAGE values choose the images, and the version "
+                      "gate (release.json on_unknown_version) does not cover them", r.stdout)
+        # an explicit unsupported version is still refused in override mode
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v1.0.6\n" + self.image_vars())
+        self.assertEqual(h.install(self.root, "--dry-run").returncode, 2)
+
+    def test_pin_mode_says_the_services_move_to_the_pins(self):
+        r = h.install(self.root)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("note: pin mode: the next determinity-trinity up -d runs backend, frontend, scheduler and "
+                      "mcp-server at the release.json digests (v1.1.0-rc1)", r.stdout)
+
+    def test_version_without_v_is_the_same_version(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=1.1.0-rc1\n")
+        r = h.install(self.root)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=1.0.6\n")
+        self.assertEqual(h.install(self.root, "--dry-run").returncode, 2)
+
+    def test_export_lines_are_read(self):
+        h.spit(self.root + h.TDIR + "/.env", "export TRINITY_IMAGE_TAG=v1.0.6\n")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("stock version v1.0.6 is not a supported version", r.stdout)
+        h.spit(self.root + h.TDIR + "/.env", "export TRINITY_IMAGE_TAG=v1.1.0-rc1\n" + self.image_vars(["backend"]).replace(
+            "TRINITY_", "export TRINITY_", 1))
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("mixed images", r.stdout)
+
+    def test_dry_run_lists_collisions_before_a_version_refusal(self):
+        h.spit(self.root + h.TDIR + "/.env", "TRINITY_IMAGE_TAG=v1.0.5\n")
+        os.makedirs(self.root + "/etc/homeserver")
+        r = h.install(self.root, "--dry-run")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("collision: dir /etc/homeserver", r.stdout)
+        self.assertIn("not a supported version", r.stdout)
 
     def test_target_is_rc1_and_stock_v105_is_refused(self):
         rel = json.loads(h.slurp(os.path.join(h.REPO, "release.json")))
