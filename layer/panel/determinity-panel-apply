@@ -102,7 +102,30 @@ def rootless_manifest(base, attest_available):
             props[key]["description"] = ("Unavailable here. " + reason)[:300]
     gone = set(dp.ROOTLESS_UNAVAILABLE) | (set() if attest_available else {"attest-now"})
     m["actions"] = [x for x in m.get("actions", []) if x.get("id") not in gone]
+    # Panic is unavailable here, so the emergency stop it calls is not asked for (least privilege).
+    m.pop("platform", None)
     return m
+
+
+V2_FIELDS = ("trinity_version", "health", "events", "policy_hooks", "agent_tools", "agent_panels", "reports",
+             "platform")
+
+
+def v1_manifest(base):
+    """The packaged v2 manifest for a Trinity without the add-on framework (it refuses manifest_version 2): the
+    v1 surface only (nav, panels, settings, actions). The input is not changed."""
+    m = {k: v for k, v in json.loads(json.dumps(base)).items() if k not in V2_FIELDS}
+    m["manifest_version"] = 1
+    for a in m.get("actions", []):
+        if a.get("id") == "panic":
+            a["description"] = "Sets every kill switch, blocks agent egress at the firewall and stops all agents and schedules."
+    return m
+
+
+def manifest_for(base, version):
+    if version == 1:
+        return v1_manifest(base)
+    return json.loads(json.dumps(base))
 
 
 def now():
@@ -446,7 +469,7 @@ class Applier:
         return self.out
 
     # ---- --init --rootless -------------------------------------------------------------------------------------
-    def init_rootless(self, manifest, attest_cmd, reader_group, trinity_token_file, cron=True):
+    def init_rootless(self, manifest, attest_cmd, reader_group, trinity_token_file, cron=True, manifest_version=2):
         try:
             gid = grp.getgrnam(reader_group).gr_gid
         except KeyError:
@@ -457,7 +480,7 @@ class Applier:
         base, steps = self.base, []
         argv = shlex.split(attest_cmd) if attest_cmd else None
         with open(manifest, encoding="utf-8") as fh:
-            m = rootless_manifest(json.load(fh), attest_available=bool(argv))
+            m = rootless_manifest(manifest_for(json.load(fh), manifest_version), attest_available=bool(argv))
         if self.a.dry_run:
             return ["would create %s (0700), state/, addons.d/ (group %s), token, profile and the cron entry" % (base, reader_group)]
         old = os.umask(0o077)
@@ -500,7 +523,7 @@ class Applier:
         return steps
 
     # ---- --init ----------------------------------------------------------------------------------------------
-    def init(self, addons_dir, manifest):
+    def init(self, addons_dir, manifest, manifest_version=2):
         steps = []
         state = self.p(STATE)
         if not self.a.dry_run:
@@ -526,9 +549,15 @@ class Applier:
             os.chmod(dst + ".tmp", 0o400)
             _chown(dst + ".tmp", TRINITY_UID, TRINITY_UID)
             os.replace(dst + ".tmp", dst)
-            shutil.copyfile(manifest, os.path.join(self.p(addons_dir), "determinity.json"))
-            os.chmod(os.path.join(self.p(addons_dir), "determinity.json"), 0o644)
-        steps.append("Trinity copy %s/determinity.token (uid %d, 0400) and manifest determinity.json" % (addons_dir, TRINITY_UID))
+            with open(manifest, encoding="utf-8") as fh:
+                m = manifest_for(json.load(fh), manifest_version)
+            mpath = os.path.join(self.p(addons_dir), "determinity.json")
+            with open(mpath + ".tmp", "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(m, indent=2) + "\n")
+            os.chmod(mpath + ".tmp", 0o644)
+            os.replace(mpath + ".tmp", mpath)
+        steps.append("Trinity copy %s/determinity.token (uid %d, 0400) and manifest determinity.json (v%d)"
+                     % (addons_dir, TRINITY_UID, manifest_version))
         grants = [TOKEN] + list(READ_GRANTS)
         for g in grants:
             real = self.p(g)
@@ -564,6 +593,9 @@ def main(argv=None):
     ap.add_argument("--addons-dir", default="/etc/trinity/addons.d")
     ap.add_argument("--manifest", default=None, help="default: /usr/local/lib/determinity/panel/addon-manifest.json, "
                     "or the one beside this program")
+    ap.add_argument("--manifest-version", type=int, choices=(1, 2), default=2,
+                    help="--init: 2 for a Trinity with the add-on framework (health, events, the agent.start hook, "
+                         "reports, emergency stop); 1 for a Trinity with only the add-on surface")
     ap.add_argument("--rootless", action="store_true", help="the rootless profile: no root, no systemd (see above)")
     ap.add_argument("--base", default="~/.local/share/determinity-panel", help="rootless: the install directory")
     ap.add_argument("--attest-cmd", help="rootless --init: the command that runs one attestation as this user")
@@ -575,11 +607,12 @@ def main(argv=None):
         a.manifest = packaged if os.path.exists(packaged) else os.path.join(HERE, "addon-manifest.json")
     ap_ = Applier(a)
     if a.init and a.rootless:
-        for s in ap_.init_rootless(a.manifest, a.attest_cmd, a.reader_group, a.trinity_token_file, cron=not a.no_cron):
+        for s in ap_.init_rootless(a.manifest, a.attest_cmd, a.reader_group, a.trinity_token_file, cron=not a.no_cron,
+                                   manifest_version=a.manifest_version):
             print(s)
         return 0
     if a.init:
-        for s in ap_.init(a.addons_dir, a.manifest):
+        for s in ap_.init(a.addons_dir, a.manifest, manifest_version=a.manifest_version):
             print(s)
         return 0
     out = ap_.process()

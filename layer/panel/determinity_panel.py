@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""determinity-panel: the data side of Determinity's page in Trinity (Trinity add-on surface, manifest v1).
+"""determinity-panel: the data side of Determinity's page in Trinity (Trinity add-on framework, manifest v2).
 
 Trinity draws the page; this service only answers JSON. It reads what the other Determinity pieces already write
 (attestation reports, the hash-chained audit logs, the gateway catalogue and ACL, the egress-proxy config, the kill
@@ -15,9 +15,21 @@ socket, no root and no write access to /etc/determinity, and every applied chang
 Every request must carry "Authorization: Bearer <token>" (the token file Trinity's manifest names). Unknown paths
 are 404. Standard library only (plus ../../lib/audit.py for the panel's own audit events).
 
-Endpoints:  GET /healthz   GET /panels/{overview,attestation,gateway,egress,agents}
-            GET|PUT /settings   POST /actions/{attest-now,panic,panic-undo}
+Manifest v2 (Trinity's add-on framework) adds, each granted by a Trinity admin:
+  health      GET /health: the controls' state, with compliance from the latest attestation.
+  events      POST /events: Trinity's audit events, signature-checked, kept in the panel's hash-chained audit log.
+  policy hook POST /hooks/agent-start: allow or deny an agent start by its image against the image profiles.
+  reports     the latest attestation published onto each attested agent in Trinity (DP_TRINITY_URL).
+  platform    panic also asks Trinity for its emergency stop (DP_TRINITY_URL).
+  agent panel GET /agent-panels/attestation: one agent's probes (Trinity sends the agent in X-Trinity-Agent).
+
+Endpoints:  GET /healthz   GET /health   GET /panels/{overview,attestation,gateway,egress,agents}
+            GET /agent-panels/attestation   GET|PUT /settings   POST /actions/{attest-now,panic,panic-undo}
+            POST /events   POST /hooks/agent-start
 """
+import calendar
+import fnmatch
+import hashlib
 import hmac
 import json
 import os
@@ -25,6 +37,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +54,15 @@ except ImportError:  # the panel still serves read-only data without its own aud
 
 ENV = os.environ.get
 MAX_BODY = 16 * 1024
+MAX_EVENT_BODY = 256 * 1024
+ADDON_ID = "determinity"
+# Trinity's add-on framework derives two keys from the shared token (docs/memory/feature-flows/addon-framework.md):
+# one the panel presents when it calls Trinity, one Trinity signs its events with.
+INBOUND_LABEL = "trinity-addon-inbound-v1"
+EVENTS_LABEL = "trinity-addon-events-v1"
+EVENT_SKEW_SECONDS = 300
+SEEN_DELIVERIES = 2000
+PUBLISH_EVERY_SECONDS = 60
 TAIL_BYTES = 2 * 1024 * 1024
 KILL_PIECES = ("gateway", "egress-proxy", "model-gateway", "ghbroker", "review-signer", "merge-gate")
 REQUESTS = ("apply", "attest", "panic", "panic-undo")
@@ -86,6 +110,11 @@ def default_config():
         "egress_audit": ENV("DP_EGRESS_AUDIT", "/var-determinity/egress-proxy/audit.jsonl"),
         "token_file": ENV("DP_TOKEN_FILE", "/run/secrets/panel-token"),
         "profile": ENV("DP_PROFILE", ""),
+        # Manifest v2: where Trinity's backend answers the add-on (empty: reports and the emergency stop are off),
+        # and the image profiles the agent.start hook checks against.
+        "trinity_url": ENV("DP_TRINITY_URL", ""),
+        "image_profiles": ENV("DP_IMAGE_PROFILES", "/etc/determinity/agent-image/profiles.json"),
+        "image_record": ENV("DP_IMAGE_RECORD", "/etc/determinity/agent-image/build-record.json"),
         "listen": ENV("DP_LISTEN", "0.0.0.0"),
         "port": int(ENV("DP_PORT", "8790")),
     }
@@ -458,6 +487,7 @@ class Panel:
     def __init__(self, cfg):
         self.cfg = cfg
         self.lock = threading.Lock()
+        self.seen = deque(maxlen=SEEN_DELIVERIES)  # Trinity event deliveries already recorded (retries, replays)
         self.audit = None
         if _audit is not None:
             try:
@@ -485,6 +515,56 @@ class Panel:
         os.makedirs(self.cfg["state"], exist_ok=True)
         self.audit.write(actor="user:" + (actor or "unknown")[:120], agent=None, action=action, decision=decision,
                          params_hash=_audit.params_sha256(params) if params is not None else None)
+
+    def record_event(self, envelope, delivery):
+        """Keep one of Trinity's events in the panel's hash-chained audit log. False for a duplicate delivery."""
+        if self.audit is None:
+            raise RuntimeError("the panel audit log is not writable")
+        data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
+        with self.lock:
+            if delivery in self.seen:
+                return False
+            os.makedirs(self.cfg["state"], exist_ok=True)
+            actor = "trinity:%s:%s" % (data.get("actor_type") or "?", data.get("actor_id") or "?")
+            agent = data.get("target_id") if data.get("target_type") == "agent" else None
+            action = "trinity:%s" % envelope.get("type", "?")
+            if data.get("event_type") or data.get("event_action"):
+                action += ":%s/%s" % (data.get("event_type") or "?", data.get("event_action") or "?")
+            self.audit.write(actor=actor[:160], agent=agent, action=action[:200], decision="observed",
+                             params_hash=_audit.params_sha256(data))
+            self.seen.append(delivery)
+        return True
+
+    def agent_start(self, req):
+        """Trinity's agent.start policy hook. The decision is kept in the audit log when it can be."""
+        subject = req.get("subject") if isinstance(req, dict) else None
+        out = decide_agent_start(self.cfg, subject)
+        if self.audit is not None:
+            try:
+                with self.lock:
+                    os.makedirs(self.cfg["state"], exist_ok=True)
+                    self.audit.write(actor="trinity:policy", agent=(subject or {}).get("agent_name"),
+                                     action="hook:agent.start", decision=out["decision"],
+                                     params_hash=_audit.params_sha256(subject or {}))
+            except Exception:  # noqa: BLE001 — the decision stands; Trinity audits it too
+                pass
+        return out
+
+    def emergency_stop(self, actor):
+        """Panic's Trinity half: ask Trinity to pause schedules and stop agents (scope platform.emergency_stop)."""
+        if not self.cfg.get("trinity_url"):
+            return None
+        status, answer = trinity_post(self.cfg, self.token(), "/api/addon-api/v1/emergency-stop",
+                                      {"reason": short("Determinity panic requested by %s" % actor, 300)}, timeout=30)
+        ok = 200 <= status < 300
+        try:
+            self.record(actor, "trinity:emergency-stop", "ok" if ok else "failed:%s" % status)
+        except Exception:  # noqa: BLE001 — the panic request itself is already recorded
+            pass
+        if ok and isinstance(answer, dict):
+            return "Trinity paused %s schedule(s) and stopped %s agent(s)." % (answer.get("schedules_paused", 0),
+                                                                              answer.get("agents_stopped", 0))
+        return "Trinity's emergency stop did not answer (%s); the host still stops agents." % (status or "unreachable")
 
     def put_settings(self, values, actor):
         clean = validate(values)
@@ -523,7 +603,231 @@ class Panel:
         msg = {"attest-now": "Attestation requested; the report appears here when it finishes (usually under two minutes).",
                "panic": "Panic requested. The host applies it within seconds; Overview shows it once in force.",
                "panic-undo": "Undo requested. Kill switches this panic set are lifted; agents are not restarted."}[name]
+        if name == "panic":
+            stop = self.emergency_stop(actor)
+            if stop:
+                msg = short(msg + " " + stop, 500)
         return {"ok": True, "message": msg}
+
+
+# ---- manifest v2: health, image policy, Trinity calls ---------------------------------------------------------
+def derive(token, label):
+    return hmac.new(token.encode("utf-8"), label.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def event_signature(token, ts, body):
+    return "v1=" + hmac.new(derive(token, EVENTS_LABEL).encode("utf-8"), ("%s." % ts).encode("utf-8") + body,
+                            hashlib.sha256).hexdigest()
+
+
+def verify_event(token, headers, body, now=None):
+    """None when the event is Trinity's and fresh; otherwise why not."""
+    ts, sig = headers.get("X-Trinity-Timestamp") or "", headers.get("X-Trinity-Signature") or ""
+    if not token:
+        return "no token"
+    try:
+        t = int(ts)
+    except ValueError:
+        return "no timestamp"
+    if abs((now if now is not None else time.time()) - t) > EVENT_SKEW_SECONDS:
+        return "stale timestamp"
+    if not hmac.compare_digest(sig.encode(), event_signature(token, t, body).encode()):
+        return "bad signature"
+    return None
+
+
+def worst(statuses):
+    order = {"ok": 0, "degraded": 1, "down": 2}
+    return max(statuses or ["ok"], key=lambda s: order.get(s, 2))
+
+
+def health(cfg, audit_writable=True, now=None):
+    """The add-on's health answer (Trinity's AddonHealth): controls as checks, the latest attestation as compliance."""
+    now = time.time() if now is None else now
+    checks = []
+    reps = attest_reports(cfg["attest_dir"], 1)
+    rep = reps[0] if reps else None
+    every = current_settings(cfg)["values"].get("attest_every_minutes", 60)
+    if rep is None:
+        checks.append({"name": "attestation", "status": "degraded", "message": "no attestation report yet"})
+        compliance = {"status": "unknown", "summary": "no attestation report yet"}
+    else:
+        c = rep.get("counts", {})
+        summary = "%s on %s at %s: %d pass, %d fail, %d skip" % (
+            str(rep.get("result", "?")).upper(), rep.get("host", "?"), ts_label(rep.get("generated_at")),
+            c.get("pass", 0), c.get("fail", 0), c.get("skip", 0))
+        compliance = {"status": "pass" if rep.get("result") == "pass" else "fail", "summary": short(summary, 300)}
+        try:
+            age = now - calendar.timegm(time.strptime(rep.get("generated_at", "")[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            age = None
+        if age is None or age > 3 * 60 * every:
+            checks.append({"name": "attestation", "status": "degraded",
+                           "message": "latest report is older than three runs (every %d min)" % every})
+        else:
+            checks.append({"name": "attestation", "status": "ok", "message": "fresh"})
+    mode = egress_mode(cfg)
+    checks.append({"name": "egress", "status": "ok" if mode == "enforce" else "degraded",
+                   "message": "not installed" if mode is None else mode})
+    panic = read_json(cfg["panic_state"], {}) or {}
+    checks.append({"name": "panic", "status": "degraded" if panic.get("active") else "ok",
+                   "message": ("in force since " + ts_label(panic.get("at"))) if panic.get("active") else "clear"})
+    checks.append({"name": "audit-log", "status": "ok" if audit_writable else "down",
+                   "message": "writable" if audit_writable else "the panel audit log is not writable; changes are refused"})
+    status = worst([ch["status"] for ch in checks])
+    bad = [ch["name"] for ch in checks if ch["status"] != "ok"]
+    return {"status": status, "message": ("needs attention: " + ", ".join(bad)) if bad else "all controls in place",
+            "checks": checks, "compliance": compliance, "checked_at": now_iso()}
+
+
+def image_profiles(cfg):
+    """The allowed agent images: profiles.json {"mode": "enforce"|"observe", "allowed": [{"name", "image"}]}, where
+    image is a glob on the image reference, plus the tag of the last hardened build (agent-image build.sh --record).
+    None when neither exists on this host."""
+    p = read_json(cfg.get("image_profiles") or "", None)
+    rec = read_json(cfg.get("image_record") or "", None)
+    if not isinstance(p, dict) and not isinstance(rec, dict):
+        return None
+    p = p if isinstance(p, dict) else {}
+    allowed = [{"name": str(a.get("name") or a.get("image")), "image": str(a["image"])}
+               for a in p.get("allowed", []) if isinstance(a, dict) and isinstance(a.get("image"), str) and a["image"]]
+    if isinstance(rec, dict) and isinstance(rec.get("tag"), str) and rec["tag"]:
+        allowed.append({"name": "last hardened build", "image": rec["tag"]})
+    mode = p.get("mode") if p.get("mode") in ("enforce", "observe") else "enforce"
+    return {"mode": mode, "allowed": allowed}
+
+
+def decide_agent_start(cfg, subject):
+    """The agent.start policy decision (Trinity add-on framework §e)."""
+    subject = subject if isinstance(subject, dict) else {}
+    image = subject.get("image")
+    prof = image_profiles(cfg)
+    if prof is None:
+        return {"decision": "annotate", "reason": "no image profiles on this host",
+                "annotations": {"determinity.image": "unchecked"}}
+    if not image:
+        # A missing container is recreated from Trinity's configured image; the next start is checked.
+        return {"decision": "annotate", "reason": "the image is not known before the container exists",
+                "annotations": {"determinity.image": "unknown"}}
+    match = next((a for a in prof["allowed"] if fnmatch.fnmatchcase(str(image), a["image"])), None)
+    if match:
+        return {"decision": "allow", "reason": short("image %s matches profile %s" % (image, match["name"]), 300)}
+    names = ", ".join(a["name"] for a in prof["allowed"]) or "none"
+    reason = short("image %s matches no allowed image profile (allowed: %s)" % (image, names), 300)
+    if prof["mode"] == "observe":
+        return {"decision": "annotate", "reason": "observe mode: " + reason[:280],
+                "annotations": {"determinity.image": "off-profile"}}
+    return {"decision": "deny", "reason": reason}
+
+
+def panel_agent_attestation(cfg, agent):
+    """One agent's probes from the latest attestation (a per-agent panel on the agent's page in Trinity)."""
+    reps = attest_reports(cfg["attest_dir"], 1)
+    if not reps:
+        return {"blocks": [{"id": "none", "kind": "markdown", "payload": {"markdown": "No attestation report yet."}}]}
+    rep = reps[0]
+    mine = [r for r in rep["probes"] if r.get("target") == agent]
+    info = next((a for a in rep.get("agents", []) if isinstance(a, dict) and a.get("name") == agent), None)
+    if not mine and info is None:
+        return {"updated_at": rep.get("generated_at"), "summary": "%s was not in the latest attestation." % agent,
+                "blocks": []}
+    fails = sum(1 for r in mine if r.get("status") == "fail")
+    order = {"fail": 0, "skip": 1, "pass": 2}
+    rows = [[r.get("control", ""), r.get("id", ""), str(r.get("status", "")).upper(), short(r.get("evidence"))]
+            for r in sorted(mine, key=lambda r: (order.get(r.get("status"), 3), r.get("id", "")))]
+    tiles = [{"label": "Probes", "value": str(len(mine))},
+             {"label": "Failures", "value": str(fails), "status": "bad" if fails else "good"}]
+    if info:
+        tiles.append({"label": "Image", "value": short(info.get("image"), 60)})
+    return {"updated_at": rep.get("generated_at"),
+            "summary": "%d probe(s), %d failing, from the run at %s." % (len(mine), fails, ts_label(rep.get("generated_at"))),
+            "blocks": [{"id": "agent-kpi", "kind": "kpi", "title": "Attestation", "payload": {"tiles": tiles}},
+                       {"id": "agent-probes", "kind": "table", "title": "Probes",
+                        "payload": {"columns": ["Control", "Probe", "Status", "Evidence"], "rows": rows}}]}
+
+
+AGENT_PANELS = {"attestation": panel_agent_attestation}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+
+
+def trinity_post(cfg, token, path, body, timeout=5):
+    """POST to Trinity's add-on API as this add-on. Returns (status, json-or-None); (0, None) when unreachable."""
+    base = (cfg.get("trinity_url") or "").rstrip("/")
+    if not base or not token:
+        return 0, None
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("X-Trinity-Addon", ADDON_ID)
+    req.add_header("Authorization", "Bearer " + derive(token, INBOUND_LABEL))
+    try:
+        with _OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(1024 * 1024)
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read(64 * 1024) or b"null")
+        except ValueError:
+            return e.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def attestation_reports_for_trinity(rep):
+    """One Trinity report per attested agent: that agent's result and failures."""
+    out = []
+    for a in rep.get("agents", []):
+        name = a.get("name") if isinstance(a, dict) else None
+        if not name:
+            continue
+        mine = [r for r in rep.get("probes", []) if r.get("target") == name]
+        counts = {k: sum(1 for r in mine if r.get("status") == k) for k in ("pass", "fail", "skip")}
+        result = "fail" if counts["fail"] else "pass"
+        out.append({"agent_name": str(name)[:64], "report_type": "attestation.summary",
+                    "title": short("Attestation %s on %s (%s)" % (result.upper(), rep.get("host", "?"),
+                                                                ts_label(rep.get("generated_at"))), 300),
+                    "payload": {"result": result, "host": rep.get("host"), "generated_at": rep.get("generated_at"),
+                                "image": a.get("image"), "counts": counts,
+                                "failures": [{"control": r.get("control"), "probe": r.get("id"),
+                                              "evidence": short(r.get("evidence"), 300)}
+                                             for r in mine if r.get("status") == "fail"][:50]}})
+    return out
+
+
+def publish_attestation(cfg, token):
+    """Publish the newest attestation onto each attested agent in Trinity, once per report. Returns what it did."""
+    if not cfg.get("trinity_url"):
+        return {"published": [], "skipped": "DP_TRINITY_URL is not set"}
+    reps = attest_reports(cfg["attest_dir"], 1)
+    if not reps:
+        return {"published": [], "skipped": "no attestation report"}
+    rep = reps[0]
+    path = os.path.join(cfg["state"], "published.json")
+    done = read_json(path, {}) or {}
+    if done.get("report") != rep["_file"]:
+        done = {"report": rep["_file"], "agents": {}}
+    published, failed = [], {}
+    for body in attestation_reports_for_trinity(rep):
+        name = body["agent_name"]
+        if name in done["agents"]:  # published, or not a Trinity agent
+            continue
+        status, answer = trinity_post(cfg, token, "/api/addon-api/v1/reports", body)
+        if 200 <= status < 300:
+            done["agents"][name] = "ok"
+            published.append(name)
+        elif status == 404:
+            done["agents"][name] = "unknown agent"  # not a Trinity agent: do not retry this report for it
+        else:
+            failed[name] = status
+    done["at"] = now_iso()
+    write_atomic(path, done)
+    return {"published": published, "failed": failed}
 
 
 # ---- HTTP ---------------------------------------------------------------------------------------------------
@@ -558,11 +862,14 @@ def make_handler(panel):
                 return False
             return True
 
-        def body(self):
+        def raw_body(self, limit=MAX_BODY):
             n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_BODY:
+            if n > limit:
                 raise Invalid("body too large")
-            raw = self.rfile.read(n) if n else b"{}"
+            return self.rfile.read(n) if n else b""
+
+        def body(self):
+            raw = self.raw_body() or b"{}"
             try:
                 return json.loads(raw or b"{}")
             except ValueError:
@@ -574,6 +881,13 @@ def make_handler(panel):
             path = self.path.split("?")[0]
             if path == "/healthz":
                 return self.send(200, {"ok": True})
+            if path == "/health":
+                return self.send(200, health(panel.cfg, audit_writable=panel.audit is not None))
+            if path.startswith("/agent-panels/") and path[14:] in AGENT_PANELS:
+                agent = (self.headers.get("X-Trinity-Agent") or "").strip()
+                if not agent:
+                    return self.send(422, {"error": "X-Trinity-Agent is required"})
+                return self.send(200, AGENT_PANELS[path[14:]](panel.cfg, agent[:64]))
             if path.startswith("/panels/") and path[8:] in PANELS:
                 try:
                     return self.send(200, PANELS[path[8:]](panel.cfg))
@@ -602,6 +916,13 @@ def make_handler(panel):
             if not self.gate():
                 return
             path = self.path.split("?")[0]
+            if path == "/events":
+                return self.events()
+            if path == "/hooks/agent-start":
+                try:
+                    return self.send(200, panel.agent_start(self.body()))
+                except Invalid as exc:
+                    return self.send(422, {"error": str(exc)})
             if not path.startswith("/actions/"):
                 return self.send(404, {"error": "not found"})
             try:
@@ -617,7 +938,38 @@ def make_handler(panel):
                 return self.send(404, {"error": "not found"})
             self.send(200, out)
 
+        def events(self):
+            try:
+                raw = self.raw_body(MAX_EVENT_BODY)
+            except Invalid as exc:
+                return self.send(413, {"error": str(exc)})
+            why = verify_event(panel.token(), self.headers, raw)
+            if why:
+                return self.send(401, {"error": "event refused: " + why})
+            try:
+                env = json.loads(raw)
+            except ValueError:
+                return self.send(422, {"error": "body is not JSON"})
+            if not isinstance(env, dict):
+                return self.send(422, {"error": "body is not an event"})
+            delivery = self.headers.get("X-Trinity-Delivery") or env.get("id") or ""
+            try:
+                recorded = panel.record_event(env, delivery)
+            except (OSError, RuntimeError) as exc:
+                return self.send(503, {"error": "cannot record the event: %s" % type(exc).__name__})
+            return self.send(200, {"ok": True, "duplicate": not recorded})
+
     return H
+
+
+def publisher(panel, every=PUBLISH_EVERY_SECONDS):
+    """Background: publish each new attestation onto its agents in Trinity."""
+    while True:
+        try:
+            publish_attestation(panel.cfg, panel.token())
+        except Exception as exc:  # noqa: BLE001 — never take the panel down
+            sys.stderr.write("determinity-panel: report publish failed: %s\n" % type(exc).__name__)
+        time.sleep(every)
 
 
 def main(argv=None):
@@ -636,6 +988,8 @@ def main(argv=None):
         print("determinity-panel: no token at %s; refusing to start" % cfg["token_file"], file=sys.stderr)
         return 2
     srv = ThreadingHTTPServer((cfg["listen"], cfg["port"]), make_handler(panel))
+    if cfg.get("trinity_url"):
+        threading.Thread(target=publisher, args=(panel,), daemon=True).start()
     print("determinity-panel listening on %s:%d" % (cfg["listen"], cfg["port"]), flush=True)
     srv.serve_forever()
 

@@ -45,6 +45,8 @@ services:
       DP_STATE: /state
       DP_ATTEST_DIR: /data/attest
       DP_ETC: /etc/determinity          # absent in this profile: the panel shows controls as "not installed"
+      DP_TRINITY_URL: ${DP_TRINITY_URL:-http://backend:8000}   # manifest v2 reports; empty turns them off
+      DP_IMAGE_PROFILES: /state/image-profiles.json            # optional, for the agent.start hook
     volumes:
       - ${DETERMINITY_PANEL_HOME}/state:/state
       - ${DETERMINITY_PANEL_HOME}/token:/run/secrets/panel-token:ro

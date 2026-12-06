@@ -1,6 +1,6 @@
 # determinity-panel: Determinity's page in Trinity
 
-Trinity (with its add-on surface, manifest v1) shows a **Determinity** item in the top bar for admins, and an
+Trinity (with its add-on surface) shows a **Determinity** item in the top bar for admins, and an
 **Add-ons** tab in Settings. Trinity draws the page. This service only answers JSON with data blocks: kpi, table,
 timeline, chart and markdown. No add-on code runs in the browser.
 
@@ -15,6 +15,33 @@ timeline, chart and markdown. No add-on code runs in the browser.
 Settings: gateway write actions (on/off, the gateway kill switch), egress mode (enforce/observe), attestation
 interval, and the navbar subtitle (needs a Trinity with the nav-subtitle setting). Actions: run an attestation now,
 panic, and lift panic. Trinity makes the operator type `panic` or `undo` before it sends the panic actions.
+
+## Trinity's add-on framework (manifest v2)
+
+The packaged `addon-manifest.json` is manifest version 2. On a Trinity with the add-on framework, an admin approves
+it in Settings › Add-ons. Approval lists every capability below, and nothing in this section runs until then:
+
+| Capability | What the panel does | Endpoint or call |
+|---|---|---|
+| health | the controls as checks; `compliance` from the latest attestation (pass / fail / unknown) | `GET /health` |
+| events (`audit.recorded`) | checks Trinity's signature (`X-Trinity-Signature`, a key derived from the shared token, 5-minute window), drops repeated deliveries, and appends each event to the hash-chained `panel-audit.jsonl` | `POST /events` |
+| policy hook `agent.start` (fail closed) | allows an agent start when its image matches an image profile, denies it otherwise (`mode: observe` annotates instead). No profile file on the host: allowed and annotated `unchecked` | `POST /hooks/agent-start` |
+| reports | publishes each new attestation onto every attested agent as `attestation.summary`, once per report | `POST /api/addon-api/v1/reports` on `DP_TRINITY_URL` |
+| platform `emergency_stop` | panic also asks Trinity to pause schedules and stop agents. The host-side panic runs either way | `POST /api/addon-api/v1/emergency-stop` |
+| agent panel | one agent's probes on its page in Trinity | `GET /agent-panels/attestation` |
+
+The image profiles live in `/etc/determinity/agent-image/profiles.json` (`DP_IMAGE_PROFILES`):
+
+```json
+{"mode": "enforce", "allowed": [{"name": "hardened", "image": "trinity-agent-determinity:*"}]}
+```
+
+`image` is a glob on the image reference. The tag in the last hardened build record (`layer/agent-image/build.sh
+--record /etc/determinity/agent-image/build-record.json`) is allowed too.
+
+For a Trinity with only the add-on surface, which refuses manifest version 2, install the v1 manifest:
+`determinity-panel-apply --init --manifest-version 1` (rootless: add the same flag). The rootless manifest leaves
+out the emergency stop, because panic is unavailable there.
 
 ## How a change travels
 

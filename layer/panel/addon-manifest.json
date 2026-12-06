@@ -1,12 +1,13 @@
 {
-  "manifest_version": 1,
+  "manifest_version": 2,
   "id": "determinity",
   "name": "Determinity",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Guardrails for agent hosts: attestation, gateway policy, egress allowlist, kill switches.",
   "icon": "shield",
   "base_url": "http://determinity-panel:8790",
   "token_file": "determinity.token",
+  "trinity_version": ">=1.0.0 <2.0.0",
   "nav": {
     "label": "Determinity"
   },
@@ -39,6 +40,14 @@
       "id": "agents",
       "title": "Agent images",
       "path": "/panels/agents",
+      "refresh_seconds": 300
+    }
+  ],
+  "agent_panels": [
+    {
+      "id": "attestation",
+      "title": "Determinity attestation",
+      "path": "/agent-panels/attestation",
       "refresh_seconds": 300
     }
   ],
@@ -103,7 +112,7 @@
       "path": "/actions/panic",
       "danger": true,
       "confirm_text": "panic",
-      "description": "Sets every kill switch, blocks agent egress at the firewall and stops all agents and schedules."
+      "description": "Sets every kill switch, blocks agent egress at the firewall, stops all agents and schedules, and asks Trinity for its emergency stop."
     },
     {
       "id": "panic-undo",
@@ -113,5 +122,29 @@
       "confirm_text": "undo",
       "description": "Removes the kill switches this panic set and lifts the firewall block. Agents stay stopped."
     }
+  ],
+  "health": {
+    "path": "/health",
+    "interval_seconds": 60
+  },
+  "events": {
+    "path": "/events",
+    "types": [
+      "audit.recorded"
+    ]
+  },
+  "policy_hooks": [
+    {
+      "site": "agent.start",
+      "path": "/hooks/agent-start",
+      "timeout_ms": 1500,
+      "failure_mode": "fail_closed"
+    }
+  ],
+  "reports": {
+    "publish": true
+  },
+  "platform": [
+    "emergency_stop"
   ]
 }
