@@ -52,6 +52,52 @@ If the gateway runs as a container, point `DP_GATEWAY_AUDIT` at a readable copy 
 The read grants (`setfacl`) cover only the files the panel shows. Tokens and credentials under `/etc/determinity`
 stay root-only, even though the directory is mounted.
 
+## Install without root (rootless profile)
+
+For a host where you have no root and no systemd (a managed host, a shared VM): everything is owned by your user,
+and the applier is an entry in your own crontab. You need the docker group (to run the container) and nothing else.
+
+```sh
+layer/panel/determinity-panel-apply --init --rootless --base ~/.local/share/determinity-panel \
+  --attest-cmd "<command that runs one attestation as you>" --reader-group docker \
+  --trinity-token-file <file with a Trinity admin key>      # optional: for the navbar subtitle
+docker build -f layer/panel/Dockerfile -t determinity-panel:local .
+```
+
+Then add `docker-compose.determinity-panel.rootless.yml` to Trinity's compose files (its header lists the variables).
+`--init --rootless` writes, with these modes:
+
+| Path under `--base` | Mode | What |
+|---|---|---|
+| `.`, `state/`, `state/requests/` | 0700 | yours only |
+| `token` | 0600 | the panel's bearer token (the panel container runs as your uid) |
+| `addons.d/` | 0750, group `--reader-group` | mount it read-only into Trinity's backend as `TRINITY_ADDONS_DIR` |
+| `addons.d/determinity.json`, `addons.d/determinity.token` | 0640, same group | the rootless manifest and Trinity's copy of the token |
+| `state/profile.json` | 0600 | the profile: attestation command, Trinity URL, admin key file, what is unavailable |
+
+It also adds one line to your crontab, inside a marked block (lines outside it are never touched): the applier,
+every minute. Running `--init --rootless` again keeps the token and the line. `--no-cron` skips the crontab.
+
+What the rootless profile does, and what it refuses:
+
+| Setting or action | Rootless | How, or why not |
+|---|---|---|
+| Attest every (minutes) | yes | an entry in the marked crontab block. Cron must be able to run it evenly: 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440; other values are refused (422) |
+| Navbar subtitle | yes | PUT to Trinity with the admin key file |
+| Run attestation now | yes, with `--attest-cmd` | started in the background; without `--attest-cmd` it is absent from the manifest and refused |
+| Gateway write actions | no | needs root: the kill switch is a root-owned file under `/etc/determinity` |
+| Egress mode | no | needs root: the egress-proxy config is root-owned and the proxy reloads through systemd |
+| Panic, Lift panic | no | needs root: kill switches, the host firewall block, stopping agents and schedules |
+
+Refused items fail closed at every layer: the manifest shows the two settings read-only (Trinity refuses a write
+with 422) and leaves the panic actions out; the panel answers 409 with the reason if anything asks anyway; the
+applier refuses them and records the refusal in `applied.json` and `apply-audit.jsonl`; Overview lists them
+under "Not available in this install". The panel is rootless if either `DP_PROFILE=rootless` or
+`state/profile.json` says so, and `profile.json` can add unavailable items but never remove a root-only one.
+
+Remove: delete the marked block from your crontab, `docker compose ... rm -sf determinity-panel`, drop the compose
+file, then delete the `--base` directory.
+
 ## Check
 
 ```sh

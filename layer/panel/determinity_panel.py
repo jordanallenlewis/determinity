@@ -44,6 +44,34 @@ KILL_PIECES = ("gateway", "egress-proxy", "model-gateway", "ghbroker", "review-s
 REQUESTS = ("apply", "attest", "panic", "panic-undo")
 SUBTITLE_MAX = 40
 
+# The rootless install profile (determinity-panel-apply --init --rootless) runs without root and without systemd:
+# the applier is the user's own crontab entry. What needs root is refused and named, never silently dropped.
+ROOTLESS_UNAVAILABLE = {
+    "gateway_writes": "Needs root: the gateway kill switch is a root-owned file under /etc/determinity.",
+    "egress_mode": "Needs root: the egress-proxy config is root-owned and the proxy is reloaded through systemd.",
+    "panic": "Needs root: panic sets root-owned kill switches, blocks agent egress at the host firewall and stops "
+             "agents and schedules.",
+    "panic-undo": "Needs root: lifting a panic removes root-owned kill switches and the host firewall block.",
+}
+ATTEST_NO_CMD = ("No attestation command is configured on this host (determinity-panel-apply --init --rootless "
+                 "--attest-cmd).")
+UNAVAILABLE_LABELS = {"gateway_writes": "Gateway write actions", "egress_mode": "Egress mode", "panic": "Panic",
+                      "panic-undo": "Lift panic", "attest-now": "Run attestation now"}
+CRON_MINUTE = 7  # rootless attestation runs at minute 7, off the top of the hour
+
+
+def cron_schedule(minutes):
+    """The crontab schedule for "every N minutes", or ValueError when cron cannot run it evenly."""
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not 15 <= minutes <= 1440:
+        raise ValueError("a whole number of minutes from 15 to 1440")
+    if minutes < 60 and 60 % minutes == 0:
+        return "%d-59/%d * * * *" % (CRON_MINUTE, minutes)
+    if minutes % 60 == 0 and 24 % (minutes // 60) == 0:
+        hours = minutes // 60
+        return "%d %s * * *" % (CRON_MINUTE, "*" if hours == 1 else "0" if hours == 24 else "*/%d" % hours)
+    raise ValueError("cron cannot run every %d minutes evenly in the rootless profile; use 15, 20, 30, 60, 120, "
+                     "180, 240, 360, 480, 720 or 1440" % minutes)
+
 
 def default_config():
     return {
@@ -57,6 +85,7 @@ def default_config():
         "egress_config": ENV("DP_EGRESS_CONFIG", "/etc/determinity/egress-proxy/config.json"),
         "egress_audit": ENV("DP_EGRESS_AUDIT", "/var-determinity/egress-proxy/audit.jsonl"),
         "token_file": ENV("DP_TOKEN_FILE", "/run/secrets/panel-token"),
+        "profile": ENV("DP_PROFILE", ""),
         "listen": ENV("DP_LISTEN", "0.0.0.0"),
         "port": int(ENV("DP_PORT", "8790")),
     }
@@ -115,6 +144,25 @@ def kill_switches(etc):
     return {p: os.path.exists(os.path.join(etc, p + ".disable")) for p in KILL_PIECES}
 
 
+def profile(cfg):
+    """The install profile. Rootless when DP_PROFILE says so or the applier's profile.json does (either is enough):
+    every root-only setting and action is then unavailable, with the reason. profile.json can add items, never
+    remove one."""
+    p = read_json(os.path.join(cfg["state"], "profile.json"), None)
+    p = p if isinstance(p, dict) else {}
+    if (cfg.get("profile") or "").strip() != "rootless" and p.get("profile") != "rootless":
+        return {"name": "root", "unavailable": {}}
+    un = dict(ROOTLESS_UNAVAILABLE)
+    extra = p.get("unavailable")
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if k not in un:
+                un[str(k)] = short(v, 300)
+    if not p.get("attest_cmd"):
+        un["attest-now"] = ATTEST_NO_CMD
+    return {"name": "rootless", "unavailable": un}
+
+
 def egress_mode(cfg):
     c = read_json(cfg["egress_config"], {}) or {}
     return c.get("mode", "enforce") if isinstance(c, dict) else "enforce"
@@ -134,6 +182,8 @@ def panel_overview(cfg, now=None):
     reps = attest_reports(cfg["attest_dir"], 1)
     rep = reps[0] if reps else None
     ks = kill_switches(cfg["etc"])
+    installed = os.path.isdir(cfg["etc"])
+    prof = profile(cfg)
     panic = read_json(cfg["panic_state"], {}) or {}
     panicked = bool(panic.get("active"))
     desired, applied = read_json(os.path.join(cfg["state"], "desired.json"), {}), read_json(os.path.join(cfg["state"], "applied.json"), {})
@@ -146,15 +196,26 @@ def panel_overview(cfg, now=None):
                       "hint": "%d pass, %d fail, %d skip" % (c.get("pass", 0), c.get("fail", 0), c.get("skip", 0))})
     else:
         tiles.append({"label": "Attestation", "value": "none yet", "status": "warn", "hint": "no report in the attest directory"})
-    tiles.append({"label": "Gateway writes", "value": "OFF" if ks["gateway"] else "on",
-                  "status": "warn" if ks["gateway"] else "good", "hint": "kill switch file present" if ks["gateway"] else "kill switch clear"})
+    if not installed:
+        tiles.append({"label": "Gateway writes", "value": "not installed", "status": "warn",
+                      "hint": "no control directory (%s) on this host" % cfg["etc"]})
+    else:
+        tiles.append({"label": "Gateway writes", "value": "OFF" if ks["gateway"] else "on",
+                      "status": "warn" if ks["gateway"] else "good", "hint": "kill switch file present" if ks["gateway"] else "kill switch clear"})
     mode = egress_mode(cfg)
     tiles.append({"label": "Egress", "value": mode, "status": "good" if mode == "enforce" else "warn",
                   "hint": "allowlist enforced" if mode == "enforce" else "logging what it would refuse"})
-    tiles.append({"label": "Panic", "value": "ACTIVE" if panicked else "clear", "status": "bad" if panicked else "good",
-                  "hint": ("since " + ts_label(panic.get("at"))) if panicked else "no panic in force"})
+    if "panic" in prof["unavailable"] and not panicked:
+        tiles.append({"label": "Panic", "value": "unavailable", "status": "warn", "hint": "needs root (rootless profile)"})
+    else:
+        tiles.append({"label": "Panic", "value": "ACTIVE" if panicked else "clear", "status": "bad" if panicked else "good",
+                      "hint": ("since " + ts_label(panic.get("at"))) if panicked else "no panic in force"})
     blocks = [{"id": "status", "kind": "kpi", "title": "Controls", "payload": {"tiles": tiles}}]
-    rows = [[p, "SET" if on else "clear"] for p, on in ks.items()]
+    if prof["unavailable"]:
+        blocks.append({"id": "unavailable", "kind": "table", "title": "Not available in this install (rootless profile)",
+                       "payload": {"columns": ["Setting or action", "Why"],
+                                   "rows": [[UNAVAILABLE_LABELS.get(k, k), v] for k, v in prof["unavailable"].items()]}})
+    rows = [[p, ("SET" if on else "clear") if installed else "not installed"] for p, on in ks.items()]
     blocks.append({"id": "kill", "kind": "table", "title": "Kill switches",
                    "payload": {"columns": ["Component", "Kill switch"], "rows": rows}})
     if pending:
@@ -297,6 +358,10 @@ class Invalid(Exception):
     pass
 
 
+class Unavailable(Exception):
+    """Refused because this install profile cannot do it (HTTP 409, with the reason)."""
+
+
 def validate(values):
     if not isinstance(values, dict) or not values:
         raise Invalid("values must be a non-empty object")
@@ -342,6 +407,8 @@ def current_settings(cfg):
                                                   ("; not applied: " + ", ".join(sorted(failed))) if failed else "")
     else:
         note = "Changes are applied by the host (determinity-panel-apply) within a minute."
+    if profile(cfg)["name"] == "rootless":
+        note = short("Rootless profile: gateway writes and egress mode are read-only here (they need root). " + note, 300)
     return {"values": values, "note": note}
 
 
@@ -415,6 +482,15 @@ class Panel:
     def put_settings(self, values, actor):
         clean = validate(values)
         clean.pop("host", None)
+        prof = profile(self.cfg)
+        for k in sorted(clean):
+            if k in prof["unavailable"]:
+                raise Unavailable("%s is unavailable in the %s profile: %s" % (k, prof["name"], prof["unavailable"][k]))
+        if prof["name"] == "rootless" and "attest_every_minutes" in clean:
+            try:
+                cron_schedule(clean["attest_every_minutes"])
+            except ValueError as exc:
+                raise Invalid("attest_every_minutes: %s" % exc)
         with self.lock:
             path = os.path.join(self.cfg["state"], "desired.json")
             desired = read_json(path, {}) or {}
@@ -431,6 +507,9 @@ class Panel:
         mapping = {"attest-now": "attest", "panic": "panic", "panic-undo": "panic-undo"}
         if name not in mapping:
             return None
+        prof = profile(self.cfg)
+        if name in prof["unavailable"]:
+            raise Unavailable("%s is unavailable in the %s profile: %s" % (name, prof["name"], prof["unavailable"][name]))
         with self.lock:
             self.record(actor, "action:" + name, "requested")
             request(self.cfg, mapping[name], actor)
@@ -505,6 +584,8 @@ def make_handler(panel):
             try:
                 b = self.body()
                 return self.send(200, panel.put_settings(b.get("values") if isinstance(b, dict) else None, self.actor()))
+            except Unavailable as exc:
+                return self.send(409, {"error": short(exc, 300)})
             except Invalid as exc:
                 return self.send(422, {"error": str(exc)})
             except (OSError, RuntimeError) as exc:
@@ -519,6 +600,8 @@ def make_handler(panel):
             try:
                 self.body()
                 out = panel.action(path[9:], self.actor())
+            except Unavailable as exc:
+                return self.send(409, {"error": short(exc, 300)})
             except Invalid as exc:
                 return self.send(422, {"error": str(exc)})
             except (OSError, RuntimeError) as exc:
