@@ -122,11 +122,13 @@ class CollisionTests(unittest.TestCase):
     def test_old_commands_in_sbin(self):
         os.makedirs(self.root + "/usr/local/sbin")
         h.spit(self.root + "/usr/local/sbin/hs-capguard", "#!/bin/sh\n")
+        h.spit(self.root + "/usr/local/sbin/hs-trinity", "#!/bin/sh\n")  # the fork-era compose wrapper
         h.spit(self.root + "/usr/local/sbin/trinity",
                "#!/bin/sh\nexec docker compose -p trinity -f docker-compose.hosted.yml \"$@\"\n")
         r = h.install(self.root, "--dry-run")
         self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("collision: command /usr/local/sbin/hs-capguard", r.stdout)
+        self.assertIn("collision: command /usr/local/sbin/hs-trinity", r.stdout)
         self.assertIn("collision: command /usr/local/sbin/trinity  (older compose wrapper)", r.stdout)
         # a different program that happens to be called trinity is not the old wrapper
         h.spit(self.root + "/usr/local/sbin/trinity", "#!/bin/sh\necho unrelated\n")
