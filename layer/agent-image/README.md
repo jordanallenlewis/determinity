@@ -33,7 +33,7 @@ This overlay does that work at build time instead and takes root away.
 ## Build
 
 ```
-./build.sh                                # trinity-agent-base:v1.0.5-determinity, prints the image id
+./build.sh                                # trinity-agent-base:v1.1.0-rc1-determinity, prints the image id
 ./build.sh --as-latest                    # also tag it trinity-agent-base:latest (see below)
 ./build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128 \
            --build-arg EXTRA_PIP_PACKAGES="requests==2.32.3" --build-arg KUBECTL_VERSION=v1.31.4
@@ -60,7 +60,7 @@ must match the admin setting `base_image_allowlist`, default `trinity-agent-base
    Hosted-mode `scripts/deploy/start.sh` re-pulls and re-tags `:latest` on every start: re-run
    `./build.sh --as-latest` after each start or upgrade. `determinity-addon-check --live` alerts when a running
    agent still has sudo.
-2. **Per template.** Set `base_image: trinity-agent-base:v1.0.5-determinity` in an agent's `template.yaml`. The
+2. **Per template.** Set `base_image: trinity-agent-base:v1.1.0-rc1-determinity` in an agent's `template.yaml`. The
    default allowlist already admits it.
 
 ## Runtime settings
@@ -104,7 +104,7 @@ Not needed with this image: `/opt/trinity/guardrails-runtime.json` and
 - Per template: remove `base_image` from `template.yaml` and recreate the agent.
 - Retag: `docker tag trinity-agent-base:stock-<id12> trinity-agent-base:latest` (or re-run Trinity's start
   script, which re-pulls it), then recreate agents.
-- Remove: `docker rmi trinity-agent-base:v1.0.5-determinity`.
+- Remove: `docker rmi trinity-agent-base:v1.1.0-rc1-determinity`.
 
 ## Tests
 
