@@ -457,6 +457,13 @@
             "type": "string"
           }
         },
+        "describe_resources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "command_param": {
           "type": "string"
         },
