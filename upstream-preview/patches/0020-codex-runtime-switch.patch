@@ -24,10 +24,13 @@ scan that redacts credentials on the event stream and final message, a tool-call
 cap per turn, and a refusal to switch an agent that relies on disallowed tools
 Codex cannot enforce.
 
-CODEX_SHARED_AUTH_DIR is passed to the backend in both compose files and
-documented in .env.example; left unset, shared Codex auth stays off.
+CODEX_SHARED_AUTH_DIR is passed to the backend in all three compose files
+(docker-compose.yml, docker-compose.prod.yml, and docker-compose.hosted.yml,
+which is generated from prod) and documented in .env.example; left unset,
+shared Codex auth stays off.
 ---
  .env.example                                  |   5 +
+ docker-compose.hosted.yml                     |   1 +
  docker-compose.prod.yml                       |   1 +
  docker-compose.yml                            |   1 +
  docker/base-image/Dockerfile                  |   1 +
@@ -50,8 +53,8 @@ documented in .env.example; left unset, shared Codex auth stays off.
  tests/unit/test_codex_model.py                | 123 +++
  tests/unit/test_codex_subscription_gate.py    | 172 ++++
  .../test_ent819_no_platform_links_in_home.py  |  52 +-
- tests/unit/test_runtime_switch.py             | 835 ++++++++++++++++++
- 24 files changed, 2768 insertions(+), 16 deletions(-)
+ tests/unit/test_runtime_switch.py             | 852 ++++++++++++++++++
+ 25 files changed, 2786 insertions(+), 16 deletions(-)
  create mode 100644 docker/base-image/agent_server/services/codex_guardrails.py
  create mode 100644 docker/base-image/hooks/codex-shim.py
  create mode 100644 tests/unit/test_codex_guardrails.py
@@ -75,6 +78,18 @@ index 1bb665973..cda25a356 100644
  # ===========================================
  # EMAIL AUTHENTICATION (Default)
  # ===========================================
+diff --git a/docker-compose.hosted.yml b/docker-compose.hosted.yml
+index 9826437d4..f4308fca6 100644
+--- a/docker-compose.hosted.yml
++++ b/docker-compose.hosted.yml
+@@ -183,6 +183,7 @@ services:
+       - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}  # For Gemini-powered agents
+       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}  # OpenCode agents: OpenRouter key fallback (Settings takes precedence)
+       - OPENCODE_DEFAULT_PROVIDER_BASE_URL=${OPENCODE_DEFAULT_PROVIDER_BASE_URL:-}  # OpenCode agents: default provider (Ollama) root URL fallback
++      - CODEX_SHARED_AUTH_DIR=${CODEX_SHARED_AUTH_DIR:-}  # Codex agents: host dir holding one shared ChatGPT-plan auth.json (unset = shared Codex auth off)
+       - GEMINI_API_KEY=${GEMINI_API_KEY:-}  # For platform image generation (IMG-001)
+       # Gemini model overrides (#1130) — mirrors docker-compose.yml; without these
+       # lines the env knobs are inert in prod (#1039 packaging-gap class). Non-empty
 diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
 index 3ff57564b..f2dd17d12 100644
 --- a/docker-compose.prod.yml
@@ -2464,10 +2479,10 @@ index d087119e8..659769ba9 100644
  @pytest.mark.parametrize("planted,name", [
 diff --git a/tests/unit/test_runtime_switch.py b/tests/unit/test_runtime_switch.py
 new file mode 100644
-index 000000000..97ab21108
+index 000000000..f203016f8
 --- /dev/null
 +++ b/tests/unit/test_runtime_switch.py
-@@ -0,0 +1,835 @@
+@@ -0,0 +1,852 @@
 +"""`PUT /api/agents/{name}/runtime`, the post-creation runtime switch.
 +
 +An agent's runtime is fixed at creation (`trinity.agent-runtime` label and
@@ -2523,6 +2538,21 @@ index 000000000..97ab21108
 +    }[who]
 +
 +
++def _off_the_loop(fn):
++    """Wrap a stub for a blocking Docker lookup so it fails if it is called on the
++    event-loop thread. Under asyncio.to_thread the worker thread has no running
++    loop; a call made straight from the async handler does."""
++    def guarded(*args, **kwargs):
++        try:
++            asyncio.get_running_loop()
++        except RuntimeError:
++            return fn(*args, **kwargs)
++        raise AssertionError(
++            f"{getattr(fn, '__name__', 'stub')} was called on the event loop; "
++            "wrap the call in asyncio.to_thread")
++    return guarded
++
++
 +@pytest.fixture
 +def runtime_api(monkeypatch):
 +    """The real agent_config router; Docker, the DB, the recreate and the audit
@@ -2546,9 +2576,11 @@ index 000000000..97ab21108
 +    container = SimpleNamespace(status="running", name=f"agent-{AGENT}")
 +    monkeypatch.setattr(ac, "get_agent_container",
 +                        lambda name: container if name == AGENT else None)
-+    monkeypatch.setattr(docker_service, "get_agent_runtime", lambda name: state["runtime"])
++    monkeypatch.setattr(docker_service, "get_agent_runtime",
++                        _off_the_loop(lambda name: state["runtime"]))
 +    state["model"] = "claude-sonnet-4-6"
-+    monkeypatch.setattr(docker_service, "read_runtime_model", lambda name: state["model"])
++    monkeypatch.setattr(docker_service, "read_runtime_model",
++                        _off_the_loop(lambda name: state["model"]))
 +    state["probe_exit"] = 0
 +    probe = AsyncMock(side_effect=lambda *a, **k: {"exit_code": state["probe_exit"], "output": ""})
 +    monkeypatch.setattr(docker_service, "execute_command_in_container", probe)

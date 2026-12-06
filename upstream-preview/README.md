@@ -26,6 +26,8 @@ This is not a fork. Each file in `patches/` is exactly the diff of one upstream 
 - **Switch to the preview:** set the four variables to the tags `build.sh` printed, then `up -d backend frontend scheduler mcp-server`.
 - **Roll back:** set them to the stock images by digest (`ghcr.io/abilityai/trinity-<svc>@sha256:...`), or, only on a host whose own files do not pin images, remove them; then run the same `up -d`. TODO-ASSEMBLY: state whether any patch adds a database migration (grep the series for migrations/ and schema changes) and what a rollback does to it.
 
+Shared Codex auth (patch 0020): the preview's backend gets `CODEX_SHARED_AUTH_DIR` only from `docker-compose.hosted.yml`, which with 0020 applied passes `${CODEX_SHARED_AUTH_DIR:-}` through from Trinity's `.env` or the shell. Neither `docker-compose.determinity.yml` nor `docker-compose.upstream-preview.yml` sets it, so with the variable unset in `.env` the shared option stays off (`shared_codex_auth` answers 503); set it in `.env` to a host directory holding the shared `auth.json` to exercise it. A host file that sets it for the backend is not in this repo and was not checked.
+
 The preview images already contain the stuck-threshold fix, so the override switches off the add-on's start-time `stuck-threshold` hook; run `determinity-addon-check --no-log` while they are in use.
 
 ## The patches
