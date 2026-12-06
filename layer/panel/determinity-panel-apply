@@ -122,6 +122,42 @@ def v1_manifest(base):
     return m
 
 
+# The add-on framework's own API answers this route; a Trinity without the framework has no such route (404).
+# Asked with no credentials, the framework refuses with its own words, which is the capability signal: no version
+# string is parsed or compared.
+FRAMEWORK_PROBE = "/api/addon-api/v1/whoami"
+FRAMEWORK_REFUSALS = ("add-on credentials required", "add-on credentials refused")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def detect_manifest_version(trinity_url, timeout=5):
+    """(2, why) when the Trinity at trinity_url runs the add-on framework, else (1, why). Read-only, no secret sent."""
+    url = (trinity_url or "").rstrip("/") + FRAMEWORK_PROBE
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(urllib.request.Request(url, method="GET"), timeout=timeout) as r:
+            status, raw = r.status, r.read(64 * 1024)
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read(64 * 1024)
+    except (OSError, ValueError) as exc:
+        return 1, "could not reach Trinity at %s (%s); wrote v1, the surface every add-on Trinity reads" % (
+            trinity_url, type(exc).__name__)
+    try:
+        detail = json.loads(raw or b"null")
+        detail = detail.get("detail") if isinstance(detail, dict) else None
+    except ValueError:
+        detail = None
+    if status == 401 and isinstance(detail, str) and detail in FRAMEWORK_REFUSALS:
+        return 2, "Trinity at %s answers the add-on API (%s %s: %r)" % (trinity_url, FRAMEWORK_PROBE, status, detail)
+    if status == 404:
+        return 1, "Trinity at %s has no add-on API (%s is 404): no add-on framework" % (trinity_url, FRAMEWORK_PROBE)
+    return 1, "Trinity at %s gave no framework answer on %s (HTTP %s); wrote v1" % (trinity_url, FRAMEWORK_PROBE, status)
+
+
 def manifest_for(base, version):
     if version == 1:
         return v1_manifest(base)
@@ -469,7 +505,7 @@ class Applier:
         return self.out
 
     # ---- --init --rootless -------------------------------------------------------------------------------------
-    def init_rootless(self, manifest, attest_cmd, reader_group, trinity_token_file, cron=True, manifest_version=2):
+    def init_rootless(self, manifest, attest_cmd, reader_group, trinity_token_file, cron=True, manifest_version=None):
         try:
             gid = grp.getgrnam(reader_group).gr_gid
         except KeyError:
@@ -479,10 +515,16 @@ class Applier:
             raise SystemExit("determinity-panel-apply: --rootless runs as the user who owns the install, not root")
         base, steps = self.base, []
         argv = shlex.split(attest_cmd) if attest_cmd else None
+        if manifest_version is None:
+            manifest_version, why = detect_manifest_version(self.a.trinity_url)
+            chosen = "manifest v%d (detected): %s" % (manifest_version, why)
+        else:
+            chosen = "manifest v%d (--manifest-version)" % manifest_version
+        steps.append(chosen)
         with open(manifest, encoding="utf-8") as fh:
             m = rootless_manifest(manifest_for(json.load(fh), manifest_version), attest_available=bool(argv))
         if self.a.dry_run:
-            return ["would create %s (0700), state/, addons.d/ (group %s), token, profile and the cron entry" % (base, reader_group)]
+            return steps + ["would create %s (0700), state/, addons.d/ (group %s), token, profile and the cron entry" % (base, reader_group)]
         old = os.umask(0o077)
         try:
             for d, mode in ((base, 0o700), (self.state, 0o700), (os.path.join(self.state, "requests"), 0o700),
@@ -523,8 +565,14 @@ class Applier:
         return steps
 
     # ---- --init ----------------------------------------------------------------------------------------------
-    def init(self, addons_dir, manifest, manifest_version=2):
+    def init(self, addons_dir, manifest, manifest_version=None):
         steps = []
+        if manifest_version is None:
+            manifest_version, why = detect_manifest_version(self.a.trinity_url)
+            chosen = "manifest v%d (detected): %s" % (manifest_version, why)
+        else:
+            chosen = "manifest v%d (--manifest-version)" % manifest_version
+        steps.append(chosen)
         state = self.p(STATE)
         if not self.a.dry_run:
             os.makedirs(os.path.join(state, "requests"), exist_ok=True)
@@ -593,9 +641,9 @@ def main(argv=None):
     ap.add_argument("--addons-dir", default="/etc/trinity/addons.d")
     ap.add_argument("--manifest", default=None, help="default: /usr/local/lib/determinity/panel/addon-manifest.json, "
                     "or the one beside this program")
-    ap.add_argument("--manifest-version", type=int, choices=(1, 2), default=2,
-                    help="--init: 2 for a Trinity with the add-on framework (health, events, the agent.start hook, "
-                         "reports, emergency stop); 1 for a Trinity with only the add-on surface")
+    ap.add_argument("--manifest-version", type=int, choices=(1, 2), default=None,
+                    help="--init: override the detected manifest version. Without it --init asks --trinity-url "
+                         "whether the add-on framework is there (its add-on API) and writes 2 only then, else 1")
     ap.add_argument("--rootless", action="store_true", help="the rootless profile: no root, no systemd (see above)")
     ap.add_argument("--base", default="~/.local/share/determinity-panel", help="rootless: the install directory")
     ap.add_argument("--attest-cmd", help="rootless --init: the command that runs one attestation as this user")

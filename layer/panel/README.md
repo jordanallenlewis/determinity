@@ -39,9 +39,13 @@ The image profiles live in `/etc/determinity/agent-image/profiles.json` (`DP_IMA
 `image` is a glob on the image reference. The tag in the last hardened build record (`layer/agent-image/build.sh
 --record /etc/determinity/agent-image/build-record.json`) is allowed too.
 
-For a Trinity with only the add-on surface, which refuses manifest version 2, install the v1 manifest:
-`determinity-panel-apply --init --manifest-version 1` (rootless: add the same flag). The rootless manifest leaves
-out the emergency stop, because panic is unavailable there.
+`determinity-panel-apply --init` picks the manifest version by asking the Trinity at `--trinity-url`. It sends an
+unauthenticated GET to `/api/addon-api/v1/whoami`, the framework's own add-on API. If Trinity refuses with the
+framework's words (401 `add-on credentials required`), the add-on framework is there and init writes v2. In every
+other case it writes v1: a 404 (only the add-on surface, which refuses version 2), any other answer, or no answer.
+No version string is guessed, and no secret is sent. The first line init prints names the version and the reason.
+`--manifest-version 1|2` overrides the detection. The rootless manifest leaves out the emergency stop, because
+panic is unavailable there.
 
 ## How a change travels
 

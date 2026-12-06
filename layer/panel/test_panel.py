@@ -390,6 +390,120 @@ class ManifestVersions(unittest.TestCase):
             shutil.rmtree(root)
 
 
+class FakeTrinityGet:
+    """A Trinity that answers GET with a fixed status and JSON body."""
+
+    def __init__(self, status, body):
+        outer = self
+        self.paths = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.paths.append((self.path, self.headers.get("Authorization")))
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.srv = dp.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class ManifestDetection(unittest.TestCase):
+    def detect(self, status, body):
+        fake = FakeTrinityGet(status, body)
+        try:
+            out = apply_mod.detect_manifest_version(fake.url)
+            self.assertEqual(fake.paths, [("/api/addon-api/v1/whoami", None)])  # no secret is sent
+            return out
+        finally:
+            fake.close()
+
+    def test_the_frameworks_own_refusal_means_v2(self):
+        version, why = self.detect(401, {"detail": "add-on credentials required"})
+        self.assertEqual(version, 2)
+        self.assertIn("add-on API", why)
+
+    def test_no_addon_api_means_v1(self):
+        version, why = self.detect(404, {"detail": "Not Found"})
+        self.assertEqual(version, 1)
+        self.assertIn("404", why)
+
+    def test_another_401_is_not_the_framework(self):
+        # e.g. a proxy in front of Trinity that wants its own login
+        self.assertEqual(self.detect(401, {"detail": "Not authenticated"})[0], 1)
+        self.assertEqual(self.detect(200, {"ok": True})[0], 1)
+
+    def test_unreachable_means_v1_with_the_reason(self):
+        version, why = apply_mod.detect_manifest_version("http://127.0.0.1:9", timeout=2)
+        self.assertEqual(version, 1)
+        self.assertIn("could not reach", why)
+
+    def init_with(self, trinity_url, manifest_version=None):
+        root = tempfile.mkdtemp()
+        try:
+            args = apply_mod.argparse.Namespace(root=root, dry_run=False, trinity_url=trinity_url, rootless=False)
+            a = apply_mod.Applier(args)
+            a.run_cmd = lambda argv: (True, "")
+            steps = a.init("/addons.d", os.path.join(HERE, "addon-manifest.json"), manifest_version=manifest_version)
+            return steps, json.load(open(os.path.join(root, "addons.d", "determinity.json")))
+        finally:
+            shutil.rmtree(root)
+
+    def test_init_writes_v2_only_where_the_framework_answers_and_logs_why(self):
+        fake = FakeTrinityGet(401, {"detail": "add-on credentials required"})
+        try:
+            steps, m = self.init_with(fake.url)
+        finally:
+            fake.close()
+        self.assertEqual(m["manifest_version"], 2)
+        self.assertTrue(steps[0].startswith("manifest v2 (detected): "), steps[0])
+        fake = FakeTrinityGet(404, {"detail": "Not Found"})
+        try:
+            steps, m = self.init_with(fake.url)
+        finally:
+            fake.close()
+        self.assertEqual(m["manifest_version"], 1)
+        self.assertNotIn("health", m)
+        self.assertTrue(steps[0].startswith("manifest v1 (detected): "), steps[0])
+
+    def test_the_flag_overrides_detection_without_asking(self):
+        fake = FakeTrinityGet(404, {"detail": "Not Found"})
+        try:
+            steps, m = self.init_with(fake.url, manifest_version=2)
+            self.assertEqual(fake.paths, [])
+        finally:
+            fake.close()
+        self.assertEqual(m["manifest_version"], 2)
+        self.assertEqual(steps[0], "manifest v2 (--manifest-version)")
+
+    def test_the_cli_default_is_detection(self):
+        seen = {}
+        real = apply_mod.Applier.init
+
+        def spy(self, addons_dir, manifest, manifest_version=None):
+            seen["v"] = manifest_version
+            return []
+        apply_mod.Applier.init = spy
+        try:
+            apply_mod.main(["--init", "--root", tempfile.gettempdir(), "--trinity-url", "http://127.0.0.1:9"])
+            self.assertIsNone(seen["v"])
+            apply_mod.main(["--init", "--root", tempfile.gettempdir(), "--manifest-version", "1"])
+            self.assertEqual(seen["v"], 1)
+        finally:
+            apply_mod.Applier.init = real
+
+
 class Health(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
