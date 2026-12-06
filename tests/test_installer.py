@@ -81,8 +81,8 @@ class InstallerTests(unittest.TestCase):
         left = {"etc/determinity/firewall", "etc/determinity/firewall/agents.nft"}  # /etc/determinity was there
         self.assertEqual({k: v for k, v in after.items() if k not in left}, before)
         self.assertEqual(set(after) - set(before), left)
-        self.assertIn("next: recreate the backend without the add-on's override: cd /srv/trinity && docker compose "
-                      "-p trinity -f docker-compose.hosted.yml up -d --force-recreate backend", u.stdout)
+        self.assertIn("next: recreate the four services without the add-on's override: cd /srv/trinity && docker compose "
+                      "-p trinity -f docker-compose.hosted.yml up -d --force-recreate backend frontend scheduler mcp-server", u.stdout)
 
     def test_uninstall_leaves_a_loadable_firewall_file(self):
         self.assertEqual(h.install(self.root).returncode, 0)
@@ -112,6 +112,38 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(h.slurp(cfg + ".bak"), '{"edited": true}\n')
         self.assertEqual(h.slurp(nft + ".bak"), "# edited\n")
         self.assertFalse(os.path.exists(clean + ".bak"))  # unedited: no copy
+
+    def test_uninstall_carries_on_past_missing_pieces(self):
+        # a foreign file the add-on replaced (so it has a backup), then the firewall folder and the backup go
+        os.makedirs(self.root + "/usr/local/sbin")
+        wrapper = self.root + "/usr/local/sbin/determinity-trinity"
+        h.spit(wrapper, "#!/bin/sh\necho mine\n")
+        self.assertEqual(h.install(self.root).returncode, 0)
+        shutil.rmtree(self.root + "/etc/determinity/firewall")
+        shutil.rmtree(self.root + "/var/lib/determinity-addon/backups")
+        u = h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"])
+        self.assertEqual(u.returncode, 0, u.stdout)
+        self.assertNotIn("Traceback", u.stdout)
+        warns = [ln for ln in u.stdout.splitlines() if ln.startswith("warning:")]
+        self.assertEqual(len(warns), 2, u.stdout)  # one line per missing piece
+        self.assertIn("warning: /etc/determinity/firewall is gone", u.stdout)
+        self.assertIn("warning: backup of /usr/local/sbin/determinity-trinity (sha256 ", u.stdout)
+        self.assertIn("2 missing piece(s) skipped", u.stdout)
+        # it carried on: the other files are gone and the record is removed at the end
+        self.assertFalse(os.path.exists(self.root + "/usr/local/sbin/determinity-gateway"))
+        self.assertFalse(os.path.exists(self.root + "/var/lib/determinity-addon/install-record.json"))
+
+    def test_second_bak_never_overwrites_the_first(self):
+        cfg = self.root + "/etc/determinity/gateway/actions.json"
+        for edit in ('{"first": 1}\n', '{"second": 2}\n'):
+            self.assertEqual(h.install(self.root).returncode, 0)
+            h.spit(cfg, edit)
+            self.assertEqual(h.run(["bash", h.INSTALL, "--root", self.root, "--uninstall"]).returncode, 0)
+        self.assertEqual(h.slurp(cfg + ".bak"), '{"first": 1}\n')
+        later = [n for n in os.listdir(os.path.dirname(cfg)) if n.startswith("actions.json.bak.")]
+        self.assertEqual(len(later), 1, later)
+        self.assertRegex(later[0], r"^actions\.json\.bak\.\d{8}T\d{6}Z$")
+        self.assertEqual(h.slurp(os.path.join(os.path.dirname(cfg), later[0])), '{"second": 2}\n')
 
     def test_uninstall_without_record_is_a_noop(self):
         before = h.snapshot(self.root)

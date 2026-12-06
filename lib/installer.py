@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 # Exit codes: 0 done (or a clean dry run), 2 usage error or refused (unknown component, not a stock Trinity
 # directory, unsupported version), 3 collisions with an older layer (real run: nothing written; dry run: a real
@@ -593,10 +594,17 @@ class Installer:
 
     # ------------------------------------------------------------------ uninstall
     def keep_edited(self, dst, ent, real):
-        """A config seed the operator edited is kept as <path>.bak before the add-on removes it."""
+        """A config seed the operator edited is kept as <path>.bak before the add-on removes it. An earlier .bak is
+        never overwritten: the new copy gets a UTC timestamp suffix."""
         if ent.get("config") and os.path.isfile(real) and sha256(read_bytes(real)) != ent["sha256"]:
-            shutil.copy2(real, real + ".bak")
-            self.say("keep", dst + ".bak", "edited config saved")
+            bak = real + ".bak"
+            if os.path.lexists(bak):
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                bak, n = "%s.bak.%s" % (real, stamp), 1
+                while os.path.lexists(bak):
+                    bak, n = "%s.bak.%s.%d" % (real, stamp, n), n + 1
+            shutil.copy2(real, bak)
+            self.say("keep", dst + bak[len(real):], "edited config saved")
 
     def uninstall(self):
         if not os.path.isfile(self.rec_path):
@@ -612,9 +620,15 @@ class Installer:
             if self.systemctl_ok():
                 self.run(["nft", "delete", "table"] + list(FIREWALL_TABLE))
         stub = False
+        missing = 0
         for dst, ent in sorted(rec["entries"].items()):
             real = self.real(dst)
             if ent["kind"] == "new" and dst == FIREWALL_FILE:
+                if not os.path.isdir(os.path.dirname(real)):
+                    missing += 1
+                    print("warning: %s is gone, so no comments-only agents.nft is left; carrying on"
+                          % os.path.dirname(dst))
+                    continue
                 stub = True
                 self.say("empty", dst, "left in place, comments only, so an include of it still loads")
                 if not self.dry:
@@ -627,8 +641,15 @@ class Installer:
                     os.remove(real)
             else:
                 bp = self.real(STATE + "/backups/" + ent["orig_sha256"])
+                if not os.path.isfile(bp):
+                    missing += 1
+                    print("warning: backup of %s (sha256 %s) is missing; %s left as it is; carrying on"
+                          % (dst, ent["orig_sha256"][:12], dst))
+                    continue
                 self.say("restore", dst, "sha256 " + ent["orig_sha256"][:12])
                 if not self.dry:
+                    if not os.path.isdir(os.path.dirname(real)):
+                        os.makedirs(os.path.dirname(real), 0o755)
                     write_atomic(real, read_bytes(bp), ent.get("orig_mode", 0o644))
         self.say("remove", RECORD)
         if not self.dry:
@@ -648,10 +669,13 @@ class Installer:
                   % FIREWALL_FILE)
         comp = [d for d in rec["entries"] if d.endswith("/docker-compose.determinity.yml")]
         if comp:
-            # the running backend still has the add-on's patch hook until it is recreated without the override
-            print("next: recreate the backend without the add-on's override: cd %s && docker compose -p trinity "
-                  "-f docker-compose.hosted.yml up -d --force-recreate backend" % os.path.dirname(comp[0]))
-        print("summary: uninstall done%s" % ("  [dry run: nothing changed]" if self.dry else ""))
+            # the running containers keep the override (backend patch hook, pinned images, loopback ports, limits,
+            # the ui-mark mount) until they are recreated without it
+            print("next: recreate the four services without the add-on's override: cd %s && docker compose -p trinity "
+                  "-f docker-compose.hosted.yml up -d --force-recreate backend frontend scheduler mcp-server"
+                  % os.path.dirname(comp[0]))
+        print("summary: uninstall done%s%s" % (", %d missing piece(s) skipped (see warnings)" % missing if missing else "",
+                                                "  [dry run: nothing changed]" if self.dry else ""))
         return 0
 
 
