@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "id": "determinity",
   "name": "Determinity",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Guardrails for agent hosts: attestation, gateway policy, egress allowlist, kill switches.",
   "icon": "shield",
   "base_url": "http://determinity-panel:8790",
@@ -61,27 +61,30 @@
           "title": "Gateway write actions",
           "enum": [
             "on",
-            "off"
+            "off",
+            "not installed"
           ],
           "default": "on",
-          "description": "off sets the gateway kill switch: every write action is refused until it is on again."
+          "description": "off sets the gateway kill switch: every write action is refused until it is on again. \"not installed\": no gateway on this host (shown, never saved)."
         },
         "egress_mode": {
           "type": "string",
           "title": "Egress mode",
           "enum": [
             "enforce",
-            "observe"
+            "observe",
+            "not installed"
           ],
           "default": "enforce",
-          "description": "observe lets off-list requests through and logs them, to build the allowlist."
+          "description": "observe lets off-list requests through and logs them, to build the allowlist. \"not installed\": no egress proxy on this host (shown, never saved)."
         },
         "attest_every_minutes": {
           "type": "integer",
           "title": "Attest every (minutes)",
           "minimum": 15,
           "maximum": 1440,
-          "default": 60
+          "default": 60,
+          "description": "How often attestation runs. In the rootless profile this is your crontab's entry, read back by the host; the note under Settings says what really runs."
         },
         "nav_subtitle": {
           "type": "string",

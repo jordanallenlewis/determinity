@@ -44,6 +44,7 @@ import fcntl
 import grp
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -284,9 +285,9 @@ class Applier:
         except OSError as exc:
             return False, "could not start %s: %s" % (os.path.basename(argv[0]), type(exc).__name__)
 
-    def set_cron_entry(self, tag, line):
+    def set_cron_entry(self, tag, line, drop=()):
         """Set (or, with line None, remove) one entry inside the managed block of the user's crontab. Lines outside
-        the block are kept exactly as they are."""
+        the block are kept exactly as they are, except the exact lines in drop (an explicit --adopt-attest-cron)."""
         current = self.crontab_read()
         lines = current.splitlines()
         outside, block, inside = [], [], False
@@ -298,6 +299,7 @@ class Applier:
                 inside = False
                 continue
             (block if inside else outside).append(ln)
+        outside = [ln for ln in outside if ln not in drop]
         marker = "# determinity-panel:" + tag
         block = [ln for ln in block if not ln.endswith(marker)]
         if line:
@@ -339,6 +341,119 @@ class Applier:
             return None
         return (self.profile or self.load_profile())["unavailable"].get(key)
 
+    @staticmethod
+    def split_cron(text):
+        """(outside, block) lines of a crontab: the managed block's lines apart from everything else."""
+        outside, block, inside = [], [], False
+        for ln in text.splitlines():
+            if ln.strip() == CRON_BEGIN:
+                inside = True
+            elif ln.strip() == CRON_END:
+                inside = False
+            else:
+                (block if inside else outside).append(ln)
+        return outside, block
+
+    @staticmethod
+    def cron_parts(line):
+        """(schedule, command) of a crontab job line, or None for comments, blanks and variable lines."""
+        s = line.strip()
+        if not s or s.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", s):
+            return None
+        f = s.split(None, 1 if s.startswith("@") else 5)
+        if len(f) < (2 if s.startswith("@") else 6):
+            return None
+        return (f[0], f[1]) if s.startswith("@") else (" ".join(f[:5]), f[5])
+
+    @classmethod
+    def runs_attest(cls, command, argv):
+        """True when a crontab command runs the configured attestation command (or determinity-attest itself)."""
+        home = os.path.expanduser("~")
+        want = os.path.expanduser(argv[0]) if argv else None
+        cmd = command.split("#", 1)[0] if " #" in command else command
+        for tok in cmd.replace(";", " ").replace("&&", " ").split():
+            tok = tok.strip("'\"")
+            for h in ("${HOME}", "$HOME"):
+                if tok.startswith(h):
+                    tok = home + tok[len(h):]
+            tok = os.path.expanduser(tok)
+            if (want and tok == want) or tok == "determinity-attest" or tok.endswith("/determinity-attest"):
+                return True
+        return False
+
+    def attest_schedule(self, text, argv):
+        """What runs the attestation in this crontab: the managed entry and every line outside the block."""
+        outside, block = self.split_cron(text)
+        dp = _panel()
+        managed = None
+        for ln in block:
+            if ln.endswith("# determinity-panel:attest"):
+                parts = self.cron_parts(ln)
+                if parts:
+                    managed = {"schedule": parts[0], "minutes": dp.cron_minutes(parts[0])}
+        unmanaged, lines = [], []
+        for ln in outside:
+            parts = self.cron_parts(ln)
+            if parts and argv and self.runs_attest(parts[1], argv):
+                unmanaged.append({"schedule": parts[0], "minutes": dp.cron_minutes(parts[0])})
+                lines.append(ln)
+        return managed, unmanaged, lines
+
+    def refresh_schedule(self):
+        """Rootless: record in state/schedule.json what really runs the attestation, for the panel. Written only when
+        it changes; never touches the crontab."""
+        prof = self.read_real(os.path.join(self.state, "profile.json"), None)
+        if not isinstance(prof, dict) or prof.get("profile") != "rootless" or self.a.dry_run:
+            return
+        argv = prof.get("attest_cmd") or []
+        path = os.path.join(self.state, _panel().SCHEDULE_FILE)
+        try:
+            managed, unmanaged, _ = self.attest_schedule(self.crontab_read(), argv)
+            new = {"source": "user crontab", "managed": managed, "unmanaged": unmanaged}
+        except Exception as exc:  # noqa: BLE001 — the panel says the schedule could not be read
+            new = {"source": "user crontab", "managed": None, "unmanaged": [], "error": str(exc)[:200]}
+        old = self.read_real(path, None)
+        if isinstance(old, dict) and {k: v for k, v in old.items() if k != "since"} == new:
+            return
+        new["since"] = now()
+        self.write_real(path, json.dumps(new, indent=2, sort_keys=True) + "\n", 0o600)
+
+    def adopt_attest_cron(self, argv):
+        """--adopt-attest-cron: move crontab lines outside the block that run the attestation into the managed entry,
+        so the panel's setting is the one schedule. The interval: the one already applied, else the adopted line's."""
+        if not argv:
+            return "attestation cron: no --attest-cmd, nothing adopted"
+        dp = _panel()
+        text = self.crontab_read()
+        managed, unmanaged, lines = self.attest_schedule(text, argv)
+        if not lines:
+            return "attestation cron: nothing to adopt (no line outside the managed block runs %s)" % argv[0]
+        applied = self.read_real(os.path.join(self.state, "applied.json"), {})
+        applied = applied if isinstance(applied, dict) else {}
+        vals = applied.get("values") if isinstance(applied.get("values"), dict) else {}
+        minutes = vals.get("attest_every_minutes") if self.check_value("attest_every_minutes", vals.get("attest_every_minutes")) \
+            else (managed or {}).get("minutes") or unmanaged[0]["minutes"]
+        try:
+            sched = dp.cron_schedule(minutes)
+        except ValueError:
+            return ("attestation cron NOT adopted: no interval cron can run evenly from `%s`; remove the line and set "
+                    "the interval in the panel" % unmanaged[0]["schedule"])
+        line = "%s %s >> %s 2>&1" % (sched, " ".join(shlex.quote(x) for x in argv),
+                                     shlex.quote(os.path.join(self.base, "attest.log")))
+        if not self.a.dry_run:
+            self.set_cron_entry("attest", line, drop=lines)
+            results = applied.get("results") if isinstance(applied.get("results"), dict) else {}
+            detail = "adopted from the crontab (%s): every %d minutes (%s)" % (
+                ", ".join(u["schedule"] for u in unmanaged), minutes, sched)
+            results["attest_every_minutes"] = {"ok": True, "detail": detail, "at": now()}
+            vals = dict(vals, attest_every_minutes=minutes)
+            self.write_real(os.path.join(self.state, "applied.json"), json.dumps(
+                {"values": vals, "results": results, "applied_at": _iso_ms()}, indent=2) + "\n", 0o600)
+            self.log("init", "adopt attestation cron", True, detail)
+            self.refresh_schedule()
+        return ("attestation cron adopted: removed %d line(s) outside the managed block (%s); the managed entry runs "
+                "every %d minutes (%s)" % (len(lines), ", ".join(u["schedule"] for u in unmanaged), minutes, sched))
+
     def set_attest_cron(self, minutes):
         try:
             sched = _panel().cron_schedule(minutes)
@@ -347,6 +462,11 @@ class Applier:
         argv = self.profile.get("attest_cmd") or []
         if not argv:
             return False, _panel().ATTEST_NO_CMD
+        _, unmanaged, _ = self.attest_schedule(self.crontab_read(), argv)
+        if unmanaged:
+            return False, ("refused: attestation already runs from a crontab line outside the managed block (%s); a "
+                           "second schedule would run it twice. To change it, %s" % (
+                               ", ".join(u["schedule"] for u in unmanaged), _panel().ADOPT_HINT))
         line = "%s %s >> %s 2>&1" % (sched, " ".join(shlex.quote(x) for x in argv),
                                      shlex.quote(os.path.join(self.base, "attest.log")))
         changed = self.set_cron_entry("attest", line)
@@ -534,6 +654,10 @@ class Applier:
         except OSError:
             names = []
         if self.rootless:
+            try:
+                self.refresh_schedule()  # quiet: what runs the attestation, for the panel
+            except Exception:  # noqa: BLE001 — never blocks a request
+                pass
             if not any(n.endswith(".request") for n in names):
                 return self.out  # the every-minute cron run with nothing to do: no audit noise
             self.load_profile()
@@ -546,6 +670,10 @@ class Applier:
             try:
                 return self._process(rdir, names)
             finally:
+                try:
+                    self.refresh_schedule()
+                except Exception:  # noqa: BLE001
+                    pass
                 lock.close()
         return self._process(rdir, names)
 
@@ -569,7 +697,8 @@ class Applier:
         return self.out
 
     # ---- --init --rootless -------------------------------------------------------------------------------------
-    def init_rootless(self, manifest, attest_cmd, reader_group, trinity_token_file, cron=True, manifest_version=None):
+    def init_rootless(self, manifest, attest_cmd, reader_group, trinity_token_file, cron=True, manifest_version=None,
+                      adopt_attest_cron=False):
         try:
             gid = grp.getgrnam(reader_group).gr_gid
         except KeyError:
@@ -626,6 +755,8 @@ class Applier:
             steps.append("user crontab: applier every minute (%s)" % ("added" if changed else "already there"))
         else:
             steps.append("user crontab not changed (--no-cron): run %s yourself" % self.apply_cron_line()[10:])
+        if adopt_attest_cron:
+            steps.append(self.adopt_attest_cron(argv))
         return steps
 
     # ---- --init ----------------------------------------------------------------------------------------------
@@ -742,6 +873,10 @@ def main(argv=None):
     ap.add_argument("--attest-cmd", help="rootless --init: the command that runs one attestation as this user")
     ap.add_argument("--reader-group", default="docker", help="rootless --init: group that may read addons.d")
     ap.add_argument("--no-cron", action="store_true", help="rootless --init: do not add the applier to the crontab")
+    ap.add_argument("--adopt-attest-cron", action="store_true",
+                    help="rootless --init: move crontab lines outside the managed block that run --attest-cmd into the "
+                         "managed entry, so 'Attest every N minutes' is the one schedule (it is refused while such a "
+                         "line exists, to never run attestation twice)")
     a = ap.parse_args(argv)
     if a.manifest is None:
         packaged = "/usr/local/lib/determinity/panel/addon-manifest.json"
@@ -749,7 +884,7 @@ def main(argv=None):
     ap_ = Applier(a)
     if a.init and a.rootless:
         for s in ap_.init_rootless(a.manifest, a.attest_cmd, a.reader_group, a.trinity_token_file, cron=not a.no_cron,
-                                   manifest_version=a.manifest_version):
+                                   manifest_version=a.manifest_version, adopt_attest_cron=a.adopt_attest_cron):
             print(s)
         return 0
     if a.init:
