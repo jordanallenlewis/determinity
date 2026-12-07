@@ -179,9 +179,9 @@ fi
 # 5. Manifest.
 manifest="$out/manifest.json"
 images_blob="$(for s in "${SERVICES[@]}"; do printf '%s=%s\n' "$s" "${image_id[$s]:-}"; done)"
-python3 - "$here" "$manifest" "$UPSTREAM_TAG" "$UPSTREAM_COMMIT" "$head_commit" "$preview" \
+AGENT_IMAGE="$agent_image" python3 - "$here" "$manifest" "$UPSTREAM_TAG" "$UPSTREAM_COMMIT" "$head_commit" "$preview" \
   "$test_backend" "$test_frontend" "$images_blob" "${patches[@]}" <<'PY'
-import hashlib, json, pathlib, subprocess, sys, datetime
+import hashlib, json, os, pathlib, subprocess, sys, datetime
 here, manifest, tag, commit, head, preview, tb, tf, images_blob, *patch_names = sys.argv[1:]
 here = pathlib.Path(here)
 meta = json.loads((here / "patches.json").read_text())
@@ -203,6 +203,15 @@ try:
                                   capture_output=True, text=True, check=True).stdout.strip()
 except Exception:
     addon_commit = None
+# The agent image is built when a patch touches docker/base-image (0021 does):
+# then the manifest names it, as images.agent-base does, never "not built".
+if os.environ.get("AGENT_IMAGE") != "1":
+    agent_base_image = "upstream's (not built)"
+elif "agent-base" in images:
+    agent_base_image = images["agent-base"]["tag"]
+else:
+    agent_base_image = (f"local/trinity-agent-base:{tag}-preview.{preview} "
+                        "(series changes docker/base-image; not built in this run)")
 doc = {
     "upstream": {"repo": "abilityai/trinity", "tag": tag, "commit": commit},
     "preview": int(preview) if preview else None,
@@ -212,7 +221,7 @@ doc = {
     "patches": patches,
     "tests": {"backend": tb, "frontend": tf},
     "images": images,
-    "agent_base_image": "upstream's (not built)",
+    "agent_base_image": agent_base_image,
 }
 pathlib.Path(manifest).write_text(json.dumps(doc, indent=2) + "\n")
 print("== manifest")
