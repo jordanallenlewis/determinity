@@ -2,7 +2,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/determinity-addon-hero-dark.png">
-    <img src="docs/assets/determinity-addon-hero-light.png" alt="Determinity around stock Trinity v1.1.0-rc1: Caddy and a sign-in gate in front of the web UI; Trinity's web UI, backend, scheduler, MCP server and agent containers in the middle; on the host, a gateway, a GitHub broker, and a review signer with a merge gate; below, an IPv4 network filter for the agent network (outbound is open by default), ops timers, and a compose override; a note says the hardening layers (hardened agent image, model gateway, egress proxy, firewall v2) are optional files you enable." width="100%">
+    <img src="docs/assets/determinity-addon-hero-light.png" alt="Determinity around stock Trinity v1.1.0-rc1: Caddy and a sign-in gate in front of the web UI; Trinity's web UI, backend, scheduler, MCP server and agent containers in the middle; on the host, a gateway, plus a GitHub broker and a review signer with a merge gate that are installed by hand; below, an IPv4 network filter for the agent network that is installed but loaded only with --load-firewall (outbound is open by default), ops timers, and a compose override; a note says the hardening layers (hardened agent image, model gateway, egress proxy, firewall v2) are optional files you enable." width="100%">
   </picture>
 </p>
 
@@ -25,6 +25,8 @@ sudo ./install.sh --trinity-dir /srv/trinity
 ```
 
 Check it later with `determinity-addon-check`. Remove it with `sudo ./install.sh --uninstall`.
+
+The uninstall does not unload firewall v2. If you turned it on, first run `sudo systemctl disable --now determinity-firewall`, `sudo determinity-firewall unpanic` and `sudo determinity-firewall remove`.
 
 Exit codes: 0 done (or a clean dry run); 2 usage error or refused (unknown component, not a stock Trinity
 directory, unsupported or unreadable `TRINITY_IMAGE_TAG` in pin mode, a partial set of image variables); 3 collisions with an older layer, in a dry run and a real run
@@ -65,7 +67,7 @@ deleted once upstream releases it. See `upstream-preview/README.md`.
 
 ## What was tested
 
-CI runs the `test` job on every push; it passed on main at `06cf161`, the commit this release was cut from.
+CI runs the `test` job on pull requests and on pushes to main. It passed on main at `06cf161`, the commit tagged 0.3.0 and the one the VM run below used.
 
 `[TK: VM run result]`
 
@@ -73,9 +75,9 @@ CI runs the `test` job on every push; it passed on main at `06cf161`, the commit
 
 These describe the default install. The optional hardening layers above change some of them, and each says how.
 
-- **By default it is not a sandbox.** Agents run Trinity's own agent image, and inside their container the agent user has passwordless `sudo`. The add-on's services run on the host, outside the containers. The optional hardened agent image removes `sudo` and setuid binaries, and its self-test refuses to start an image that has them.
-- **By default it does not close the internet.** The network filter drops private and link-local ranges; it is not an outbound allow-list. With the optional egress proxy and firewall v2 enabled, the agent bridge is default-deny and the only way out is the proxy's per-client allowlist.
-- **By default it filters IPv4 only.** Firewall v2 also drops IPv6 on the agent bridge.
+- **By default it is not a sandbox.** Agents run Trinity's own agent image, and inside their container the agent user has passwordless `sudo`. The add-on's services run outside the agent containers. The optional hardened agent image removes `sudo` and setuid binaries, and its self-test refuses to start an image that has them.
+- **By default it does not filter agent traffic.** The install puts the network filter (`agents.nft`) in place but does not load it; `--load-firewall`, or loading it by hand, turns it on. Once loaded, it drops private and link-local ranges; it is not an outbound allow-list. With the optional egress proxy and firewall v2 enabled, the agent bridge is default-deny: agents can reach out only through the proxy's per-client allowlist, the gateway, DNS on port 53 and any `ALLOW_TCP` pairs you list.
+- **The network filter covers IPv4 only.** Firewall v2 also drops IPv6 on the agent bridge.
 - **It does not update Trinity or itself.** Updating is manual. In pin mode the installer refuses a Trinity version it was not tested against; in override mode the image variables choose the version (see the top of this README).
 - **It changes Trinity's interface in one place only.** The `ui-mark` component (in the default set) adds a small "with Determinity" and the Determinity mark under "Trinity" in the top bar. Trinity's own name, logo, colours and screens stay as they are, and the stock frontend image is not changed (`layer/ui-mark/README.md`).
 - **It is single-server.** It was built for and run on one server.
