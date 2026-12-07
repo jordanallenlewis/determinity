@@ -151,7 +151,7 @@ class Panels(unittest.TestCase):
 
     def test_agents_from_latest_report(self):
         rows = block(dp.panel_agents(self.cfg), "agents")["payload"]["rows"]
-        self.assertEqual(rows, [["ops-bot", "trinity-agent:1.2", "python,kubectl", "1 / 0 / 0"]])
+        self.assertEqual(rows, [["ops-bot", "trinity-agent:1.2", "python,kubectl", "1 / 0 / 0 / 0"]])
 
     def test_tail_skips_cut_and_broken_lines(self):
         p = self.root + "/t.jsonl"
@@ -436,8 +436,10 @@ class Manifest(unittest.TestCase):
         props = m["settings"]["schema"]["properties"]
         self.assertEqual(set(props) - {"host"}, set(dp.SCHEMA))
         for k, rule in dp.SCHEMA.items():
-            for key in ("enum", "minimum", "maximum", "maxLength"):
+            for key in ("minimum", "maximum", "maxLength"):
                 self.assertEqual(props[k].get(key), rule.get(key), (k, key))
+            if "enum" in rule:  # the manifest also offers "not installed", a status the panel shows and never saves
+                self.assertEqual(props[k]["enum"], rule["enum"] + [dp.NOT_INSTALLED], k)
         for a in m["actions"]:
             self.assertEqual(a["path"], "/actions/" + a["id"])
             if a.get("danger"):
@@ -773,7 +775,7 @@ class TrinityCalls(unittest.TestCase):
             self.assertNotIn("test-token", json.dumps(call))  # the shared token itself never travels
             body = call["body"]
             self.assertEqual((body["agent_name"], body["report_type"]), ("ops-bot", "attestation.summary"))
-            self.assertEqual(body["payload"]["counts"], {"pass": 1, "fail": 0, "skip": 0})
+            self.assertEqual(body["payload"]["counts"], {"pass": 1, "fail": 0, "gap": 0, "skip": 0})
             self.assertEqual(dp.publish_attestation(self.cfg, "test-token")["published"], [])
             self.assertEqual(len(fake.calls), 1)
             wjson(self.cfg["attest_dir"] + "/attest-20261206T100000Z.json", report("2026-12-06T10:00:00Z", "fail", 1))
@@ -809,7 +811,7 @@ class TrinityCalls(unittest.TestCase):
             self.assertEqual(dp.publish_attestation(self.cfg, "test-token")["published"], ["ops-bot"])
             body = fake.calls[0]["body"]
             self.assertEqual(body["agent_name"], "ops-bot")
-            self.assertEqual(body["payload"]["counts"], {"pass": 1, "fail": 1, "skip": 0})
+            self.assertEqual(body["payload"]["counts"], {"pass": 1, "fail": 1, "gap": 0, "skip": 0})
         finally:
             fake.close()
 
@@ -1083,6 +1085,8 @@ class RootlessApply(RootlessBase):
         return json.load(open(os.path.join(self.base, "state", "applied.json")))
 
     def test_attest_interval_goes_to_the_user_crontab(self):
+        self.cron.text = "30 6 * * * $HOME/bin/backup.sh\n" + "\n".join(
+            l for l in self.cron.text.splitlines() if "attest-nightly" not in l) + "\n"
         for minutes, sched in ((30, "7-59/30 * * * *"), (15, "7-59/15 * * * *"), (120, "7 */2 * * *"), (1440, "7 0 * * *")):
             self.request("apply", {"attest_every_minutes": minutes})
             out = self.applier().process()
@@ -1090,7 +1094,7 @@ class RootlessApply(RootlessBase):
             line = next(l for l in self.cron.text.splitlines() if l.endswith("# determinity-panel:attest"))
             self.assertTrue(line.startswith(sched + " /home/u/bin/attest-nightly.sh --quiet"), line)
             self.assertEqual(self.cron.text.count("determinity-panel:attest"), 1)
-        self.assertIn("45 5 * * * $HOME/bin/attest-nightly.sh", self.cron.text, "unmanaged entries stay")
+        self.assertIn("30 6 * * * $HOME/bin/backup.sh", self.cron.text, "unmanaged entries stay")
         self.assertEqual(self.applied()["values"]["attest_every_minutes"], 1440)
 
     def test_interval_cron_cannot_express_is_refused(self):
@@ -1231,6 +1235,235 @@ class RootlessPanel(unittest.TestCase):
         tiles = {t["label"]: t for t in block(out, "status")["payload"]["tiles"]}
         self.assertEqual(tiles["Gateway writes"]["value"], "not installed")
         self.assertEqual({r[1] for r in block(out, "kill")["payload"]["rows"]}, {"not installed"})
+
+
+# ---- gaps, not-installed settings and the real rootless schedule ------------------------------------------------
+def gap_report(ts="2026-12-07T10:00:00Z"):
+    probes = [{"id": "agent.uid", "control": "C1", "target": "agent-ops-bot", "status": "pass", "evidence": "uid 1000", "ms": 1},
+              {"id": "agent.credentials", "control": "C3", "target": "agent-ops-bot", "status": "fail", "evidence": "1 credential", "ms": 1},
+              {"id": "agent.gateway", "control": "C3", "target": "agent-ops-bot", "status": "gap",
+               "evidence": "not installed on this host: no gateway here. Probe: unreachable", "ms": 1},
+              {"id": "agent.model-gateway-model", "control": "C26", "target": "agent-ops-bot", "status": "skip", "evidence": "off", "ms": 1}]
+    return {"schema": "determinity-attest/1", "generated_at": ts, "host": "agent-host", "result": "fail", "versions": {},
+            "agents": [{"name": "agent-ops-bot", "image": "trinity-agent:1.2"}],
+            "counts": {"pass": 1, "fail": 1, "gap": 1, "skip": 1}, "probes": probes,
+            "gaps": [{"component": "gateway", "what": "credential gateway (layer/gateway)", "reason": "no gateway here",
+                      "needs": "run layer/gateway as a container", "root": "no", "controls": ["C3"],
+                      "probes": ["agent.gateway"], "targets": 1}]}
+
+
+class GapStatus(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.cfg = make_fixture(self.root)
+        wjson(self.cfg["attest_dir"] + "/attest-20261207T100000Z.json", gap_report())
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def test_overview_counts_gaps_apart(self):
+        tile = {t["label"]: t for t in block(dp.panel_overview(self.cfg), "status")["payload"]["tiles"]}["Attestation"]
+        self.assertEqual(tile["hint"], "1 pass, 1 fail, 1 gap, 1 skip")
+        self.assertEqual(tile["status"], "bad")
+
+    def test_attestation_orders_failures_then_gaps_and_lists_what_is_not_installed(self):
+        out = dp.panel_attestation(self.cfg)
+        statuses = [r[3] for r in block(out, "probes")["payload"]["rows"]]
+        self.assertEqual(statuses, ["FAIL", "GAP", "SKIP", "PASS"])
+        self.assertIn("gap", [s["label"] for s in block(out, "trend")["payload"]["series"]])
+        self.assertIn("1 gap", block(out, "history")["payload"]["events"][0]["detail"])
+        rows = block(out, "gaps")["payload"]["rows"]
+        self.assertEqual(rows[0][0], "gateway")
+        self.assertIn("no gateway here", rows[0])
+        self.assertIn("run layer/gateway as a container", rows[0])
+
+    def test_agents_health_agent_panel_and_reports_count_gaps(self):
+        row = block(dp.panel_agents(self.cfg), "agents")["payload"]["rows"][0]
+        self.assertEqual(row[-1], "1 / 1 / 1 / 1")
+        self.assertIn("gap", block(dp.panel_agents(self.cfg), "agents")["payload"]["columns"][-1])
+        h = dp.health(self.cfg, now=dp.calendar.timegm(time.strptime("2026-12-07T10:05:00Z", "%Y-%m-%dT%H:%M:%SZ")))
+        self.assertIn("1 gap", h["compliance"]["summary"])
+        self.assertEqual(h["compliance"]["status"], "fail")
+        rows = block(dp.panel_agent_attestation(self.cfg, "ops-bot"), "agent-probes")["payload"]["rows"]
+        self.assertEqual([r[2] for r in rows], ["FAIL", "GAP", "SKIP", "PASS"])
+        rep = dp.attestation_reports_for_trinity(gap_report())[0]
+        self.assertEqual(rep["payload"]["counts"]["gap"], 1)
+        self.assertEqual([f["status"] for f in rep["payload"]["failures"]], ["fail", "gap"])
+
+    def test_only_gaps_is_not_a_pass_for_trinity(self):
+        rep = gap_report()
+        rep["probes"] = [p for p in rep["probes"] if p["status"] != "fail"]
+        self.assertEqual(dp.attestation_reports_for_trinity(rep)[0]["payload"]["result"], "fail")
+
+
+class NotInstalledSettings(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.cfg = make_fixture(self.root)
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def test_settings_say_not_installed_for_absent_components(self):
+        shutil.rmtree(self.cfg["etc"])
+        v = dp.current_settings(self.cfg)["values"]
+        self.assertEqual(v["gateway_writes"], dp.NOT_INSTALLED)
+        self.assertEqual(v["egress_mode"], dp.NOT_INSTALLED)
+
+    def test_gateway_without_its_catalogue_is_not_installed_even_with_the_control_directory(self):
+        os.remove(self.cfg["gateway_actions"])
+        os.remove(self.cfg["gateway_acl"])
+        self.assertEqual(dp.current_settings(self.cfg)["values"]["gateway_writes"], dp.NOT_INSTALLED)
+
+    def test_installed_components_keep_their_live_values(self):
+        v = dp.current_settings(self.cfg)["values"]
+        self.assertEqual((v["gateway_writes"], v["egress_mode"]), ("on", "observe"))
+
+    def test_not_installed_is_a_status_never_a_value_to_save(self):
+        for k in ("gateway_writes", "egress_mode"):
+            with self.assertRaises(dp.Invalid) as cm:
+                dp.validate({k: dp.NOT_INSTALLED})
+            self.assertIn("not installed", str(cm.exception))
+        self.assertFalse(apply_mod.Applier.check_value("gateway_writes", dp.NOT_INSTALLED))
+
+    def test_manifest_offers_the_status_for_display(self):
+        props = json.load(open(os.path.join(HERE, "addon-manifest.json")))["settings"]["schema"]["properties"]
+        for k in ("gateway_writes", "egress_mode"):
+            self.assertIn(dp.NOT_INSTALLED, props[k]["enum"])
+            self.assertIn("not installed", props[k]["description"])
+
+    def test_overview_and_health_say_not_installed(self):
+        shutil.rmtree(self.cfg["etc"])
+        checks = {c["name"]: c for c in dp.health(self.cfg)["checks"]}
+        self.assertEqual(checks["egress"]["message"], "not installed")
+        self.assertEqual(checks["gateway"]["message"], "not installed")
+
+
+class RootlessSchedule(RootlessBase):
+    """The panel's "Attest every N minutes" is the schedule that runs, read back from the user's crontab."""
+
+    def setUp(self):
+        super().setUp()
+        self.init(attest_cmd="/home/u/bin/attest-nightly.sh")
+        self.cron.writes = 0
+        self.home = mock.patch.dict(os.environ, {"HOME": "/home/u"})
+        self.home.start()
+        self.addCleanup(self.home.stop)
+
+    def schedule(self):
+        return json.load(open(os.path.join(self.base, "state", "schedule.json")))
+
+    def test_every_run_records_the_real_schedule(self):
+        self.applier().process()
+        s = self.schedule()
+        self.assertIsNone(s["managed"])
+        self.assertEqual(s["unmanaged"], [{"schedule": "45 5 * * *", "minutes": 1440}])
+        self.assertEqual(self.cron.writes, 0, "reading the schedule never writes the crontab")
+
+    def test_the_schedule_file_is_only_rewritten_when_it_changes(self):
+        self.applier().process()
+        p = os.path.join(self.base, "state", "schedule.json")
+        first = os.stat(p).st_mtime_ns
+        self.applier().process()
+        self.assertEqual(os.stat(p).st_mtime_ns, first)
+
+    def test_an_interval_is_refused_while_an_unmanaged_line_runs_the_same_command(self):
+        self.request("apply", {"attest_every_minutes": 60})
+        out = self.applier().process()
+        self.assertFalse(out[0]["ok"], out)
+        self.assertIn("45 5 * * *", out[0]["detail"])
+        self.assertIn("--adopt-attest-cron", out[0]["detail"])
+        self.assertEqual(self.cron.writes, 0, "never a second schedule beside the first")
+
+    def test_adopt_moves_the_unmanaged_line_into_the_managed_block_once(self):
+        steps = self.init(attest_cmd="/home/u/bin/attest-nightly.sh", adopt_attest_cron=True)
+        self.assertTrue(any("adopted" in s for s in steps), steps)
+        text = self.cron.text
+        self.assertNotIn("45 5 * * * $HOME/bin/attest-nightly.sh", text)
+        self.assertIn("30 6 * * * $HOME/bin/backup.sh", text)
+        lines = [l for l in text.splitlines() if "attest-nightly.sh" in l]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("7 0 * * * /home/u/bin/attest-nightly.sh"), lines[0])
+        self.assertTrue(lines[0].endswith("# determinity-panel:attest"))
+        applied = json.load(open(os.path.join(self.base, "state", "applied.json")))
+        self.assertEqual(applied["values"]["attest_every_minutes"], 1440)
+        writes = self.cron.writes
+        self.init(attest_cmd="/home/u/bin/attest-nightly.sh", adopt_attest_cron=True)
+        self.assertEqual(self.cron.text.count("attest-nightly.sh"), 1)
+        self.assertEqual(self.cron.writes, writes, "a second adopt changes nothing")
+        ev = [json.loads(l) for l in open(os.path.join(self.base, "apply-audit.jsonl"))]
+        self.assertIn("adopt attestation cron", [e["action"] for e in ev])
+
+    def test_after_adopting_the_setting_drives_the_one_schedule(self):
+        self.init(attest_cmd="/home/u/bin/attest-nightly.sh", adopt_attest_cron=True)
+        self.request("apply", {"attest_every_minutes": 60})
+        out = self.applier().process()
+        self.assertTrue(out[0]["ok"], out)
+        lines = [l for l in self.cron.text.splitlines() if "attest-nightly.sh" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("7 * * * * "), lines[0])
+        s = self.schedule()
+        self.assertEqual((s["managed"]["minutes"], s["unmanaged"]), (60, []))
+
+    def test_adopt_with_nothing_to_adopt_says_so(self):
+        self.cron.text = "30 6 * * * $HOME/bin/backup.sh\n"
+        steps = self.init(attest_cmd="/home/u/bin/attest-nightly.sh", adopt_attest_cron=True)
+        self.assertTrue(any("nothing to adopt" in s for s in steps), steps)
+
+    def test_minutes_of_common_schedules(self):
+        for sched, want in (("45 5 * * *", 1440), ("7 * * * *", 60), ("7 */2 * * *", 120), ("*/15 * * * *", 15),
+                            ("7-59/30 * * * *", 30), ("@daily", 1440), ("@hourly", 60), ("0 9 * * 1", None),
+                            ("5,35 * * * *", None)):
+            self.assertEqual(dp.cron_minutes(sched), want, sched)
+
+
+class RootlessScheduleDisplay(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.cfg = make_fixture(self.root)
+        self.cfg["profile"] = "rootless"
+        wjson(self.cfg["state"] + "/profile.json", {"profile": "rootless", "attest_cmd": ["attest"],
+                                                     "unavailable": dict(dp.ROOTLESS_UNAVAILABLE)})
+        self.panel = dp.Panel(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def sched(self, managed=None, unmanaged=()):
+        wjson(self.cfg["state"] + "/schedule.json", {"source": "user crontab", "read_at": "2026-12-07T10:00:00Z",
+                                                      "managed": managed, "unmanaged": list(unmanaged)})
+
+    def test_an_unmanaged_nightly_line_is_what_the_panel_shows(self):
+        self.sched(unmanaged=[{"schedule": "45 5 * * *", "minutes": 1440}])
+        out = dp.current_settings(self.cfg)
+        self.assertEqual(out["values"]["attest_every_minutes"], 1440)
+        self.assertIn("45 5 * * *", out["note"])
+        self.assertIn("not this setting", out["note"])
+
+    def test_saving_an_interval_is_refused_while_an_unmanaged_line_schedules_it(self):
+        self.sched(unmanaged=[{"schedule": "45 5 * * *", "minutes": 1440}])
+        with self.assertRaises(dp.Unavailable) as cm:
+            self.panel.put_settings({"attest_every_minutes": 60}, "admin")
+        self.assertIn("--adopt-attest-cron", str(cm.exception))
+        self.assertFalse(os.path.exists(self.cfg["state"] + "/requests/apply.request"))
+
+    def test_the_managed_entry_is_the_value(self):
+        self.sched(managed={"schedule": "7 * * * *", "minutes": 60})
+        wjson(self.cfg["state"] + "/applied.json", {"values": {"attest_every_minutes": 1440}, "applied_at": "2026-12-06T10:00:00.000Z"})
+        out = dp.current_settings(self.cfg)
+        self.assertEqual(out["values"]["attest_every_minutes"], 60)
+        self.assertIn("7 * * * *", out["note"])
+
+    def test_nothing_scheduled_says_so(self):
+        self.sched()
+        self.assertIn("not scheduled", dp.current_settings(self.cfg)["note"])
+
+    def test_health_freshness_follows_the_real_schedule(self):
+        self.sched(unmanaged=[{"schedule": "45 5 * * *", "minutes": 1440}])
+        wjson(self.cfg["attest_dir"] + "/attest-20261207T054500Z.json", report("2026-12-07T05:45:00Z"))
+        now = dp.calendar.timegm(time.strptime("2026-12-07T16:00:00Z", "%Y-%m-%dT%H:%M:%SZ"))
+        checks = {c["name"]: c for c in dp.health(self.cfg, now=now)["checks"]}
+        self.assertEqual(checks["attestation"]["status"], "ok", checks["attestation"])
 
 
 class RootlessHttp(unittest.TestCase):

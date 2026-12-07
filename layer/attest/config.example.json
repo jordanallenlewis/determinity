@@ -1,5 +1,5 @@
 {
-  "_comment": "determinity-attest config. Every key is optional; absent keys take the defaults shown here (determinity-attest --check-config). Replace the example addresses. A probe for a piece you have not deployed yet goes in skip with the reason, so the report says so instead of failing it.",
+  "_comment": "determinity-attest config. Every key is optional; absent keys take the defaults shown here (determinity-attest --check-config). Replace the example addresses. A component that is not installed on this host goes in not_installed with the reason: its failing probes are reported as gaps (still failing the run, listed apart with what installing needs). skip is for a probe that does not apply at all.",
   "host_label": "trinity-vm-1",
   "report_dir": "~/.local/state/determinity/attest",
   "audit_log": "",
@@ -7,6 +7,10 @@
   "skip": {
     "_example": "probe id -> reason (determinity-attest --list-probes)",
     "platform.backups": "backups are taken by the hypervisor snapshot schedule; evidence kept there"
+  },
+  "not_installed": {
+    "_example": "component -> why it is not installed on this host (determinity-attest --list-components); its failing probes are reported as gaps, which still fail the run",
+    "_firewall": "no root on this host: the agent bridge firewall cannot be loaded"
   },
   "versions": {
     "trinity": "",
@@ -31,6 +35,10 @@
       "TRINITY_*_TOKEN"
     ],
     "allow_paths": [],
+    "by_design": {
+      "CLAUDE_CODE_OAUTH_TOKEN": "Trinity injects its Claude subscription token into every agent so Claude Code can run; only the model gateway (C24) removes it",
+      "ANTHROPIC_API_KEY": "Trinity injects its Anthropic API key into every agent when one is configured; only the model gateway (C24) removes it"
+    },
     "skip_dirs": [
       "node_modules",
       ".cache",

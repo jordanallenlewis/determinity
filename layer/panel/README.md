@@ -113,12 +113,26 @@ What the rootless profile does, and what it refuses:
 
 | Setting or action | Rootless | How, or why not |
 |---|---|---|
-| Attest every (minutes) | yes | an entry in the marked crontab block. Cron must be able to run it evenly: 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440; other values are refused (422) |
+| Attest every (minutes) | yes | an entry in the marked crontab block. Cron must be able to run it evenly: 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440; other values are refused (422). The value shown is what runs (below) |
 | Navbar subtitle | yes | PUT to Trinity with the admin key file |
 | Run attestation now | yes, with `--attest-cmd` | started in the background; without `--attest-cmd` it is absent from the manifest and refused |
 | Gateway write actions | no | needs root: the kill switch is a root-owned file under `/etc/determinity` |
 | Egress mode | no | needs root: the egress-proxy config is root-owned and the proxy reloads through systemd |
 | Panic, Lift panic | no | needs root: kill switches, the host firewall block, stopping agents and schedules |
+
+**The schedule shown is the one that runs.** On every run (every minute, quietly) the applier reads your crontab
+and writes `state/schedule.json`: the managed attestation entry, and every line outside the block that runs the
+`--attest-cmd` (or `determinity-attest`). Settings shows that interval and says in its note where it comes from;
+Health judges freshness against it. A line outside the block that already runs the attestation (an older nightly
+job, say) is never edited, so saving an interval is refused while it exists (409 from the panel, refused again by
+the applier), because the attestation would run twice. To let the panel own it, run
+`determinity-panel-apply --init --rootless ... --adopt-attest-cron` once: it removes those lines from outside the
+block and puts one managed entry in their place, at the interval already applied or else the adopted line's
+(`45 5 * * *` becomes daily, `7 0 * * *`). Running it again changes nothing.
+
+Settings for components that are not on this host read **not installed** (Gateway write actions when there is no
+gateway catalogue or ACL; Egress mode when there is no egress-proxy config), never `on` or `enforce`. `not
+installed` is in the manifest's enum only so Trinity can show it; the panel and the applier refuse it as a value.
 
 Refused items fail closed at every layer: the manifest shows the two settings read-only (Trinity refuses a write
 with 422) and leaves the panic actions out; the panel answers 409 with the reason if anything asks anyway; the

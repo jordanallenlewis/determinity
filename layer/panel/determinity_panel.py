@@ -82,6 +82,37 @@ ATTEST_NO_CMD = ("No attestation command is configured on this host (determinity
 UNAVAILABLE_LABELS = {"gateway_writes": "Gateway write actions", "egress_mode": "Egress mode", "panic": "Panic",
                       "panic-undo": "Lift panic", "attest-now": "Run attestation now"}
 CRON_MINUTE = 7  # rootless attestation runs at minute 7, off the top of the hour
+NOT_INSTALLED = "not installed"  # shown for a setting whose component is absent on this host; never a value to save
+STATUS_ORDER = {"fail": 0, "gap": 1, "skip": 2, "pass": 3}
+SCHEDULE_FILE = "schedule.json"  # rootless: the attestation schedule the applier read from the user's crontab
+ADOPT_HINT = ("remove that line, or let the panel own it: determinity-panel-apply --init --rootless ... "
+              "--adopt-attest-cron")
+
+
+def cron_minutes(schedule):
+    """The interval in minutes of a simple crontab schedule (one run per N minutes or hours, or daily), else None."""
+    s = (schedule or "").split()
+    if len(s) == 1:
+        return {"@hourly": 60, "@daily": 1440, "@midnight": 1440}.get(s[0])
+    if len(s) != 5 or s[2:] != ["*", "*", "*"]:
+        return None
+    m, h = s[0], s[1]
+    if m.isdigit() and h.isdigit():
+        return 1440
+    if m.isdigit() and h == "*":
+        return 60
+    if m.isdigit() and h.startswith("*/") and h[2:].isdigit() and int(h[2:]) > 0:
+        return 60 * int(h[2:])
+    if h == "*" and "/" in m:
+        rng, step = m.split("/", 1)
+        if step.isdigit() and int(step) > 0 and (rng == "*" or (rng.split("-")[0].isdigit() and rng.endswith("-59"))):
+            return int(step)
+    return None
+
+
+def count_text(c):
+    c = c or {}
+    return "%d pass, %d fail, %d gap, %d skip" % (c.get("pass", 0), c.get("fail", 0), c.get("gap", 0), c.get("skip", 0))
 
 
 def cron_schedule(minutes):
@@ -192,6 +223,21 @@ def profile(cfg):
     return {"name": "rootless", "unavailable": un}
 
 
+def gateway_installed(cfg):
+    """True when the gateway's catalogue or ACL is on this host; its kill switch means nothing without them."""
+    return os.path.exists(cfg["gateway_actions"]) or os.path.exists(cfg["gateway_acl"])
+
+
+def schedule(cfg):
+    """The rootless attestation schedule the applier last read from the user's crontab, or None (not read yet)."""
+    s = read_json(os.path.join(cfg["state"], SCHEDULE_FILE), None)
+    if not isinstance(s, dict):
+        return None
+    s["managed"] = s.get("managed") if isinstance(s.get("managed"), dict) else None
+    s["unmanaged"] = [u for u in s.get("unmanaged") or [] if isinstance(u, dict)]
+    return s
+
+
 def egress_mode(cfg):
     """The egress proxy's mode, or None when no egress-proxy config exists on this host (not installed)."""
     if not os.path.exists(cfg["egress_config"]):
@@ -224,13 +270,13 @@ def panel_overview(cfg, now=None):
     if rep:
         c = rep.get("counts", {})
         tiles.append({"label": "Attestation", "value": str(rep.get("result", "?")).upper(),
-                      "status": "good" if rep.get("result") == "pass" else "bad",
-                      "hint": "%d pass, %d fail, %d skip" % (c.get("pass", 0), c.get("fail", 0), c.get("skip", 0))})
+                      "status": "good" if rep.get("result") == "pass" else "bad", "hint": count_text(c)})
     else:
         tiles.append({"label": "Attestation", "value": "none yet", "status": "warn", "hint": "no report in the attest directory"})
-    if not installed:
-        tiles.append({"label": "Gateway writes", "value": "not installed", "status": "warn",
-                      "hint": "no control directory (%s) on this host" % cfg["etc"]})
+    if not installed or not gateway_installed(cfg):
+        tiles.append({"label": "Gateway writes", "value": NOT_INSTALLED, "status": "warn",
+                      "hint": ("no control directory (%s) on this host" % cfg["etc"]) if not installed else
+                      "no gateway catalogue or ACL on this host"})
     else:
         tiles.append({"label": "Gateway writes", "value": "OFF" if ks["gateway"] else "on",
                       "status": "warn" if ks["gateway"] else "good", "hint": "kill switch file present" if ks["gateway"] else "kill switch clear"})
@@ -269,26 +315,30 @@ def panel_attestation(cfg):
         return {"blocks": [{"id": "none", "kind": "markdown", "payload": {"markdown":
                 "No attestation report found. Schedule `determinity-attest` (see layer/attest) or run one from Actions."}}]}
     rep = reps[0]
-    order = {"fail": 0, "skip": 1, "pass": 2}
-    probes = sorted(rep["probes"], key=lambda r: (order.get(r.get("status"), 3), r.get("control", ""), r.get("id", "")))
+    order = STATUS_ORDER
+    probes = sorted(rep["probes"], key=lambda r: (order.get(r.get("status"), 4), r.get("control", ""), r.get("id", "")))
     rows = [[r.get("control", ""), r.get("id", ""), r.get("target", ""), str(r.get("status", "")).upper(), short(r.get("evidence"))]
             for r in probes[:200]]
     hist = list(reversed(reps))
     chart = {"type": "stacked_bar", "labels": [r.get("generated_at") for r in hist],
              "series": [{"label": k, "color": c, "data": [r.get("counts", {}).get(k, 0) for r in hist]}
-                        for k, c in (("pass", "#16a34a"), ("fail", "#dc2626"), ("skip", "#9ca3af"))]}
+                        for k, c in (("pass", "#16a34a"), ("fail", "#dc2626"), ("gap", "#d97706"), ("skip", "#9ca3af"))]}
     events = [{"ts": r.get("generated_at"), "label": "%s on %s" % (str(r.get("result", "?")).upper(), r.get("host", "?")),
-               "detail": "%(pass)d pass, %(fail)d fail, %(skip)d skip" % {"pass": r.get("counts", {}).get("pass", 0),
-                                                                          "fail": r.get("counts", {}).get("fail", 0),
-                                                                          "skip": r.get("counts", {}).get("skip", 0)}}
-              for r in reps[:20]]
+               "detail": count_text(r.get("counts"))} for r in reps[:20]]
+    blocks = [{"id": "probes", "kind": "table", "title": "Latest run", "payload": {"columns": ["Control", "Probe", "Target", "Status", "Evidence"], "rows": rows}}]
+    gaps = [g for g in rep.get("gaps") or [] if isinstance(g, dict)]
+    if gaps:
+        blocks.append({"id": "gaps", "kind": "table", "title": "Not installed on this host (counts against the result)",
+                       "payload": {"columns": ["Component", "Controls", "Why not installed", "Installing it needs", "Needs root"],
+                                   "rows": [[str(g.get("component", "")), ", ".join(g.get("controls") or []),
+                                             short(g.get("reason"), 300), short(g.get("needs"), 300), str(g.get("root", ""))]
+                                            for g in gaps]}})
+    blocks += [{"id": "trend", "kind": "chart", "title": "Probe results per run", "payload": chart},
+               {"id": "history", "kind": "timeline", "title": "History", "payload": {"events": events}}]
     return {"updated_at": rep.get("generated_at"),
-            "summary": "%s: %d probes on %d agent(s); failures first." % (str(rep.get("result")).upper(), len(rep["probes"]), len(rep.get("agents", []))),
-            "blocks": [
-                {"id": "probes", "kind": "table", "title": "Latest run", "payload": {"columns": ["Control", "Probe", "Target", "Status", "Evidence"], "rows": rows}},
-                {"id": "trend", "kind": "chart", "title": "Probe results per run", "payload": chart},
-                {"id": "history", "kind": "timeline", "title": "History", "payload": {"events": events}},
-            ]}
+            "summary": "%s: %d probes on %d agent(s) (%s); failures first, then controls not installed here." % (
+                str(rep.get("result")).upper(), len(rep["probes"]), len(rep.get("agents", [])), count_text(rep.get("counts"))),
+            "blocks": blocks}
 
 
 def panel_gateway(cfg):
@@ -365,16 +415,16 @@ def panel_agents(cfg):
     for r in rep["probes"]:
         t = r.get("target")
         if t and t not in ("host", "docker", "*"):
-            s = per.setdefault(t, {"pass": 0, "fail": 0, "skip": 0})
+            s = per.setdefault(t, {"pass": 0, "fail": 0, "gap": 0, "skip": 0})
             s[r.get("status", "skip")] = s.get(r.get("status", "skip"), 0) + 1
     rows = []
     for a in rep.get("agents", []):
         s = per.get(a.get("name"), {})
         rows.append([a.get("name", ""), a.get("image", ""), a.get("profiles") or "default",
-                     "%d / %d / %d" % (s.get("pass", 0), s.get("fail", 0), s.get("skip", 0))])
+                     "%d / %d / %d / %d" % (s.get("pass", 0), s.get("fail", 0), s.get("gap", 0), s.get("skip", 0))])
     return {"updated_at": rep.get("generated_at"), "summary": "%d agent container(s) at the last attestation." % len(rows),
             "blocks": [{"id": "agents", "kind": "table", "title": "Agent containers",
-                        "payload": {"columns": ["Agent", "Image", "Profiles", "Pass / fail / skip"], "rows": rows}}]}
+                        "payload": {"columns": ["Agent", "Image", "Profiles", "Pass / fail / gap / skip"], "rows": rows}}]}
 
 
 PANELS = {"overview": panel_overview, "attestation": panel_attestation, "gateway": panel_gateway,
@@ -412,6 +462,9 @@ def validate(values):
         else:
             if not isinstance(v, str):
                 raise Invalid("%s: must be text" % k)
+            if "enum" in rule and v == NOT_INSTALLED:
+                raise Invalid("%s: \"not installed\" is shown when the component is absent on this host; it is not "
+                              "a value to set" % k)
             if "enum" in rule and v not in rule["enum"]:
                 raise Invalid("%s: one of %s" % (k, ", ".join(rule["enum"])))
             if "maxLength" in rule:
@@ -427,11 +480,19 @@ def current_settings(cfg):
     applied = read_json(os.path.join(cfg["state"], "applied.json"), {}) or {}
     dv = desired.get("values", {}) if isinstance(desired, dict) else {}
     reps = attest_reports(cfg["attest_dir"], 1)
+    rootless = profile(cfg)["name"] == "rootless"
+    sched = schedule(cfg) if rootless else None
+    every = int(dv.get("attest_every_minutes", applied.get("values", {}).get("attest_every_minutes", 60)))
+    if sched and sched["managed"] and isinstance(sched["managed"].get("minutes"), int):
+        every = sched["managed"]["minutes"]  # what runs, not what was asked for
+    elif sched and not sched["managed"]:
+        every = next((u["minutes"] for u in sched["unmanaged"] if isinstance(u.get("minutes"), int)), every)
     values = {
-        # live state where the control itself says it; the desired value otherwise
-        "gateway_writes": "off" if kill_switches(cfg["etc"])["gateway"] else "on",
-        "egress_mode": egress_mode(cfg) or "enforce",  # the schema default; Overview says "not installed"
-        "attest_every_minutes": int(dv.get("attest_every_minutes", applied.get("values", {}).get("attest_every_minutes", 60))),
+        # live state where the control itself says it; "not installed" when the component is absent on this host
+        "gateway_writes": NOT_INSTALLED if not (os.path.isdir(cfg["etc"]) and gateway_installed(cfg))
+        else "off" if kill_switches(cfg["etc"])["gateway"] else "on",
+        "egress_mode": egress_mode(cfg) or NOT_INSTALLED,
+        "attest_every_minutes": every,
         "nav_subtitle": str(dv.get("nav_subtitle", applied.get("values", {}).get("nav_subtitle", "with Determinity"))),
         "host": reps[0].get("host", "") if reps else "",
     }
@@ -443,9 +504,29 @@ def current_settings(cfg):
                                                   ("; not applied: " + ", ".join(sorted(failed))) if failed else "")
     else:
         note = "Changes are applied by the host (determinity-panel-apply) within a minute."
-    if profile(cfg)["name"] == "rootless":
-        note = short("Rootless profile: gateway writes and egress mode are read-only here (they need root). " + note, 300)
+    if rootless:
+        note = short(schedule_note(sched) + " Rootless profile: gateway writes and egress mode need root. " + note, 300)
     return {"values": values, "note": note}
+
+
+def schedule_note(sched):
+    """One sentence on when attestation really runs in the rootless profile."""
+    if sched is None:
+        return "The host has not reported the attestation schedule yet (the applier reads your crontab every minute)."
+    if sched.get("error"):
+        return short("The host could not read your crontab: %s." % sched["error"], 160)
+    m, un = sched["managed"], sched["unmanaged"]
+    outside = ", ".join("`%s`" % u.get("schedule", "?") for u in un)
+    if m and un:
+        return "Attestation runs from your crontab twice: `%s` (this setting) and %s outside the managed block; %s." % (
+            m.get("schedule", "?"), outside, ADOPT_HINT)
+    if m:
+        return "Attestation runs every %s minutes from your crontab (`%s`), set by this setting." % (
+            m.get("minutes", "?"), m.get("schedule", "?"))
+    if un:
+        return "Attestation runs from a crontab line outside the managed block (%s), not this setting; to change it, %s." % (
+            outside, ADOPT_HINT)
+    return "Attestation is not scheduled: no crontab line runs it. Saving an interval schedules it."
 
 
 def write_atomic(path, data):
@@ -578,6 +659,11 @@ class Panel:
                 cron_schedule(clean["attest_every_minutes"])
             except ValueError as exc:
                 raise Invalid("attest_every_minutes: %s" % exc)
+            sched = schedule(self.cfg)
+            if sched and sched["unmanaged"]:
+                raise Unavailable("attest_every_minutes: attestation already runs from a crontab line outside the "
+                                  "managed block (%s); a second schedule would run it twice. To change it, %s." % (
+                                      ", ".join(u.get("schedule", "?") for u in sched["unmanaged"]), ADOPT_HINT))
         with self.lock:
             path = os.path.join(self.cfg["state"], "desired.json")
             desired = read_json(path, {}) or {}
@@ -652,10 +738,9 @@ def health(cfg, audit_writable=True, now=None):
         checks.append({"name": "attestation", "status": "degraded", "message": "no attestation report yet"})
         compliance = {"status": "unknown", "summary": "no attestation report yet"}
     else:
-        c = rep.get("counts", {})
-        summary = "%s on %s at %s: %d pass, %d fail, %d skip" % (
+        summary = "%s on %s at %s: %s" % (
             str(rep.get("result", "?")).upper(), rep.get("host", "?"), ts_label(rep.get("generated_at")),
-            c.get("pass", 0), c.get("fail", 0), c.get("skip", 0))
+            count_text(rep.get("counts")))
         compliance = {"status": "pass" if rep.get("result") == "pass" else "fail", "summary": short(summary, 300)}
         try:
             age = now - calendar.timegm(time.strptime(rep.get("generated_at", "")[:19], "%Y-%m-%dT%H:%M:%S"))
@@ -666,9 +751,13 @@ def health(cfg, audit_writable=True, now=None):
                            "message": "latest report is older than three runs (every %d min)" % every})
         else:
             checks.append({"name": "attestation", "status": "ok", "message": "fresh"})
+    gw = gateway_installed(cfg) and os.path.isdir(cfg["etc"])
+    off = gw and kill_switches(cfg["etc"])["gateway"]
+    checks.append({"name": "gateway", "status": "ok" if gw and not off else "degraded",
+                   "message": NOT_INSTALLED if not gw else ("write actions off (kill switch)" if off else "write actions on")})
     mode = egress_mode(cfg)
     checks.append({"name": "egress", "status": "ok" if mode == "enforce" else "degraded",
-                   "message": "not installed" if mode is None else mode})
+                   "message": NOT_INSTALLED if mode is None else mode})
     panic = read_json(cfg["panic_state"], {}) or {}
     checks.append({"name": "panic", "status": "degraded" if panic.get("active") else "ok",
                    "message": ("in force since " + ts_label(panic.get("at"))) if panic.get("active") else "clear"})
@@ -733,15 +822,17 @@ def panel_agent_attestation(cfg, agent):
         return {"updated_at": rep.get("generated_at"), "summary": "%s was not in the latest attestation." % agent,
                 "blocks": []}
     fails = sum(1 for r in mine if r.get("status") == "fail")
-    order = {"fail": 0, "skip": 1, "pass": 2}
+    gaps = sum(1 for r in mine if r.get("status") == "gap")
     rows = [[r.get("control", ""), r.get("id", ""), str(r.get("status", "")).upper(), short(r.get("evidence"))]
-            for r in sorted(mine, key=lambda r: (order.get(r.get("status"), 3), r.get("id", "")))]
+            for r in sorted(mine, key=lambda r: (STATUS_ORDER.get(r.get("status"), 4), r.get("id", "")))]
     tiles = [{"label": "Probes", "value": str(len(mine))},
-             {"label": "Failures", "value": str(fails), "status": "bad" if fails else "good"}]
+             {"label": "Failures", "value": str(fails), "status": "bad" if fails else "good"},
+             {"label": "Not installed", "value": str(gaps), "status": "bad" if gaps else "good"}]
     if info:
         tiles.append({"label": "Image", "value": short(info.get("image"), 60)})
     return {"updated_at": rep.get("generated_at"),
-            "summary": "%d probe(s), %d failing, from the run at %s." % (len(mine), fails, ts_label(rep.get("generated_at"))),
+            "summary": "%d probe(s), %d failing, %d not installed here, from the run at %s." % (
+                len(mine), fails, gaps, ts_label(rep.get("generated_at"))),
             "blocks": [{"id": "agent-kpi", "kind": "kpi", "title": "Attestation", "payload": {"tiles": tiles}},
                        {"id": "agent-probes", "kind": "table", "title": "Probes",
                         "payload": {"columns": ["Control", "Probe", "Status", "Evidence"], "rows": rows}}]}
@@ -798,16 +889,16 @@ def attestation_reports_for_trinity(rep):
             continue
         mine = [r for r in rep.get("probes", []) if r.get("target") == name]
         name = trinity_agent_name(name)
-        counts = {k: sum(1 for r in mine if r.get("status") == k) for k in ("pass", "fail", "skip")}
-        result = "fail" if counts["fail"] else "pass"
+        counts = {k: sum(1 for r in mine if r.get("status") == k) for k in ("pass", "fail", "gap", "skip")}
+        result = "fail" if counts["fail"] or counts["gap"] else "pass"
         out.append({"agent_name": str(name)[:64], "report_type": "attestation.summary",
                     "title": short("Attestation %s on %s (%s)" % (result.upper(), rep.get("host", "?"),
                                                                 ts_label(rep.get("generated_at"))), 300),
                     "payload": {"result": result, "host": rep.get("host"), "generated_at": rep.get("generated_at"),
                                 "image": a.get("image"), "counts": counts,
-                                "failures": [{"control": r.get("control"), "probe": r.get("id"),
+                                "failures": [{"control": r.get("control"), "probe": r.get("id"), "status": r.get("status"),
                                               "evidence": short(r.get("evidence"), 300)}
-                                             for r in mine if r.get("status") == "fail"][:50]}})
+                                             for r in mine if r.get("status") in ("fail", "gap")][:50]}})
     return out
 
 

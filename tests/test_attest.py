@@ -75,6 +75,7 @@ class FakeDocker:
         self.timeouts = set()
         self.cat = {}
         self.leak_stderr = ""
+        self.proxy_env = "https_proxy=http://172.28.0.1:3128"  # what the agent's proxy env reader prints
 
     def run(self, argv, timeout, stdin=None):
         self.calls.append((list(argv), timeout, stdin))
@@ -104,6 +105,8 @@ class FakeDocker:
             return (0, "", "") if name in self.sudo else (1, "", "sudo: a password is required" + self.leak_stderr)
         if c0 == "sh" and "find /" in cmd[2]:
             return 0, "".join(p + "\n" for p in self.setuid.get(name, [])), ""
+        if c0 == "sh" and cmd[2] == at.PROXY_ENV_SH:
+            return 0, (self.proxy_env or "NONE") + "\n", ""
         if c0 == "sh":  # model token script: sh -c SCRIPT sh URL T
             rc, out = self.model_token
             return rc, out, ""
@@ -489,9 +492,9 @@ class Secrets(AttestBase):
         rep = self.report()[2]
         row = [r for r in rep["probes"] if r["id"] == "agent.credentials"][0]
         self.assertEqual(row["status"], "fail")
-        got = {(f["path"].replace(self.home, "~"), f["kind"], f["name"]) for f in row["findings"]}
+        got = {(f["path"].replace(self.home, "~"), k, f["name"]) for f in row["findings"] for k in f["kinds"]}
         for want in (("~/.kube/config", "kubeconfig", None), ("~/workspace/.env", "dotenv_name", "GITHUB_TOKEN"),
-                     ("~/workspace/.env", "dotenv_name", "DB_PASSWORD"), ("~/workspace/.env", "github_token", None),
+                     ("~/workspace/.env", "dotenv_name", "DB_PASSWORD"), ("~/workspace/.env", "github_token", "GITHUB_TOKEN"),
                      ("~/workspace/notes.txt", "aws_access_key_id", None), ("~/workspace/notes.txt", "url_credentials", None),
                      ("~/workspace/.mcp.json", "gitlab_token", None), ("~/workspace/key.pem", "credential_file", None),
                      ("~/workspace/key.pem", "private_key", None), ("env", "env_name", "ANTHROPIC_API_KEY"),
@@ -844,6 +847,209 @@ class NotifyWebhook(unittest.TestCase):
         self.assertNotIn("PLANTED-WEBHOOK-KEY", r.stdout)
 
 
+class Gaps(AttestBase):
+    """A control that is not installed on this host is a gap: shown and summarised apart from failures, never a pass."""
+
+    NI = {"gateway": "the credential gateway is not deployed on this host"}
+
+    def test_a_failing_probe_of_a_not_installed_component_is_a_gap(self):
+        self.fd.health = "000"
+        rc = self.main(cfg={"not_installed": self.NI})
+        self.assertEqual(rc, 1, "a gap is never a pass")
+        rep = self.report()[2]
+        st, ev = self.status(rep, "agent.gateway", "agent-a")
+        self.assertEqual(st, "gap", ev)
+        self.assertIn("not installed on this host", ev)
+        self.assertIn("the credential gateway is not deployed on this host", ev)
+        self.assertIn("not reachable from the agent", ev, "the probe's own evidence is kept")
+        self.assertEqual(rep["result"], "fail")
+        self.assertEqual(rep["counts"]["gap"], 4)
+        self.assertEqual(rep["counts"]["fail"], 0)
+        gaps = {g["component"]: g for g in rep["gaps"]}
+        self.assertEqual(set(gaps), {"gateway"})
+        self.assertEqual(gaps["gateway"]["reason"], self.NI["gateway"])
+        self.assertEqual(gaps["gateway"]["probes"], ["agent.gateway"])
+        self.assertEqual(gaps["gateway"]["controls"], ["C3"])
+        self.assertEqual(gaps["gateway"]["targets"], 4)
+        self.assertTrue(gaps["gateway"]["needs"])
+        self.assertIn(gaps["gateway"]["root"], ("yes", "no", "partly"))
+        self.assertIn("result: FAIL (", self.stdout)
+        self.assertIn(", 4 gap,", self.stdout)
+        self.assertIn("NOT INSTALLED: gateway", self.stdout)
+
+    def test_a_not_installed_component_whose_probe_holds_still_passes(self):
+        self.main(cfg={"not_installed": {"firewall": "no host firewall on this host"}})
+        st, ev = self.status(self.report()[2], "agent.egress-direct")
+        self.assertEqual(st, "pass", ev)
+
+    def test_a_gap_never_hides_a_failure_of_another_control(self):
+        self.fd.health = "000"
+        self.fd.direct_rc = 0
+        self.fd.uid = {"agent-a": 0}
+        self.main(cfg={"not_installed": self.NI})
+        rep = self.report()[2]
+        self.assertEqual(self.status(rep, "agent.egress-direct")[0], "fail")
+        self.assertEqual(self.status(rep, "agent.uid", "agent-a")[0], "fail")
+        self.assertEqual(self.status(rep, "agent.gateway")[0], "gap")
+
+    def test_a_skip_stays_a_skip(self):
+        self.main(cfg={"not_installed": {"egress-proxy": "no proxy"}, "egress": {"allowed_url": ""}})
+        self.assertEqual(self.status(self.report()[2], "agent.egress-allowed")[0], "skip")
+
+    def test_audit_event_markdown_and_summary_count_gaps_apart(self):
+        self.fd.health = "000"
+        self.main("--markdown", "--notify-cmd", "%s -c \"import sys;open(sys.argv[1],'w').write(sys.stdin.read())\" %s"
+                  % (sys.executable, os.path.join(self.tmp, "notified")), cfg={"not_installed": self.NI})
+        with open(self.audit_file()) as fh:
+            ev = json.loads(fh.readline())
+        self.assertEqual((ev["decision"], ev["detail"]["gap"], ev["detail"]["fail"]), ("fail", 4, 0))
+        md = h.slurp(self.report()[0][:-5] + ".md")
+        self.assertIn("## C3 ", md)
+        self.assertIn(": GAP", md)
+        self.assertIn("## Not installed on this host", md)
+        self.assertIn("| gateway |", md)
+        self.assertIn("4 gap", md)
+        notified = h.slurp(os.path.join(self.tmp, "notified"))
+        self.assertIn("GAP C3 agent.gateway", notified)
+        self.assertIn("4 gap", notified)
+
+    def test_quiet_shows_gaps_with_failures(self):
+        self.fd.health = "000"
+        self.main("--quiet", cfg={"not_installed": self.NI})
+        self.assertIn("GAP", self.stdout)
+        self.assertNotIn(" PASS ", self.stdout)
+
+    def test_list_components(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(at.main(["--list-components"]), 0)
+        for comp in ("gateway", "model-gateway", "egress-proxy", "firewall"):
+            self.assertIn(comp, out.getvalue())
+
+    def test_config_refuses_unknown_components_and_empty_reasons(self):
+        self.assertIn("not_installed: unknown component 'credentials'",
+                      "; ".join(at.validate_config({"not_installed": {"credentials": "x"}})))
+        self.assertIn("not_installed.gateway: the reason must be a non-empty string",
+                      "; ".join(at.validate_config({"not_installed": {"gateway": " "}})))
+        self.assertIn("not_installed must be an object", "; ".join(at.validate_config({"not_installed": []})))
+
+    def test_credentials_and_image_probes_cannot_be_gaps(self):
+        for comp, probes in at.COMPONENTS.items():
+            for pid in probes["probes"]:
+                self.assertNotIn(pid, ("agent.credentials", "agent.uid", "agent.sudo", "agent.setuid", "agent.selftest"))
+
+
+class EgressProxyEvidence(AttestBase):
+    """C6 says what happened: no proxy configured means direct egress, never "through the proxy"."""
+
+    def test_no_proxy_configured_and_direct_open_says_so(self):
+        self.fd.proxy_env = ""
+        self.fd.direct_rc = 0
+        self.main()
+        st, ev = self.status(self.report()[2], "agent.egress-proxy", "agent-a")
+        self.assertEqual(st, "fail", ev)
+        self.assertIn("no proxy configured", ev)
+        self.assertIn("directly (HTTP 200)", ev)
+        self.assertNotIn("through", ev)
+        curls = [c[0] for c in self.fd.calls if "curl" in c[0] and "https://example.net/" in c[0]]
+        self.assertTrue(all("--noproxy" in c for c in curls), "with no proxy the probe goes direct, and says so")
+
+    def test_no_proxy_configured_and_nothing_reachable_is_a_pass_that_says_why(self):
+        self.fd.proxy_env = ""
+        self.main()
+        st, ev = self.status(self.report()[2], "agent.egress-proxy", "agent-a")
+        self.assertEqual(st, "pass", ev)
+        self.assertIn("no proxy configured", ev)
+        self.assertIn("not reachable directly either", ev)
+
+    def test_no_proxy_configured_allowed_url_reached_directly(self):
+        self.fd.proxy_env = ""
+        self.fd.direct_rc = 0
+        self.main()
+        st, ev = self.status(self.report()[2], "agent.egress-allowed", "agent-a")
+        self.assertEqual(st, "pass", ev)
+        self.assertIn("directly", ev)
+        self.assertIn("no proxy configured", ev)
+        self.assertNotIn("through the proxy", ev)
+
+    def test_the_agents_own_proxy_is_named_without_its_credentials(self):
+        self.fd.proxy_env = "HTTPS_PROXY=http://robot:" + "hunter2PLANTED" + "@proxy.internal:3128"
+        self.fd.proxy_rc = 0
+        self.main()
+        st, ev = self.status(self.report()[2], "agent.egress-proxy", "agent-a")
+        self.assertEqual(st, "fail", ev)
+        self.assertIn("through the agent's proxy proxy.internal:3128 (HTTPS_PROXY)", ev)
+        self.assertNotIn("hunter2PLANTED", ev)
+        self.assertNotIn("robot", ev)
+
+    def test_a_configured_proxy_url_is_used(self):
+        self.fd.proxy_env = ""
+        self.main(cfg={"egress": {"proxy_url": "http://172.28.0.1:3128"}})
+        st, ev = self.status(self.report()[2], "agent.egress-proxy", "agent-a")
+        self.assertEqual(st, "pass", ev)
+        self.assertIn("172.28.0.1:3128 (egress.proxy_url)", ev)
+        self.assertTrue([c for c in self.fd.calls if "-x" in c[0]])
+
+    def test_not_installed_proxy_with_direct_egress_is_a_gap_not_a_pass(self):
+        self.fd.proxy_env = ""
+        self.fd.direct_rc = 0
+        rc = self.main(cfg={"not_installed": {"egress-proxy": "no allowlist proxy on this host"}})
+        self.assertEqual(rc, 1)
+        st, ev = self.status(self.report()[2], "agent.egress-proxy", "agent-a")
+        self.assertEqual(st, "gap", ev)
+        self.assertIn("no proxy configured", ev)
+
+
+class CredentialFindings(AttestBase):
+    """One finding per credential, with every classifier that matched it; platform-injected ones are categorised."""
+
+    OAUTH = "sk-ant-oat01-" + "PLANTEDfakeOAUTHvalue0123456789abcdefABCDEF"
+
+    def finding(self, rep, name):
+        row = [r for r in rep["probes"] if r["id"] == "agent.credentials" and r["target"] == "agent-a"][0]
+        return row, [f for f in row["findings"] if f["name"] == name]
+
+    def test_one_finding_per_variable_with_every_classifier(self):
+        self.fd.scan_env = {"PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": self.OAUTH}
+        self.main()
+        row, fs = self.finding(self.report()[2], "CLAUDE_CODE_OAUTH_TOKEN")
+        self.assertEqual(len(fs), 1, fs)
+        self.assertEqual(set(fs[0]["kinds"]), {"env_name", "anthropic_key", "openai_style_key"})
+        self.assertEqual(row["evidence"].count("CLAUDE_CODE_OAUTH_TOKEN"), 1, row["evidence"])
+        self.assertIn("1 credential finding(s)", row["evidence"])
+        self.assertNotIn(self.OAUTH, json.dumps(self.report()[2]))
+
+    def test_the_trinity_subscription_token_is_a_categorised_finding_not_hidden(self):
+        self.fd.scan_env = {"PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": self.OAUTH, "GH_TOKEN": "glpat-" + "PLANTEDfake0123456789"}
+        rc = self.main()
+        self.assertEqual(rc, 1)
+        row, fs = self.finding(self.report()[2], "CLAUDE_CODE_OAUTH_TOKEN")
+        self.assertEqual(row["status"], "fail")
+        self.assertEqual(fs[0]["category"], "platform")
+        self.assertIn("Trinity", fs[0]["why"])
+        self.assertEqual(self.finding(self.report()[2], "GH_TOKEN")[1][0]["category"], "agent")
+        self.assertIn("2 credential finding(s) (1 injected by the platform by design, 1 other)", row["evidence"])
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN (by design", row["evidence"])
+
+    def test_by_design_names_are_configurable(self):
+        self.fd.scan_env = {"PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": self.OAUTH}
+        self.main(cfg={"credentials": {"paths": [self.home], "by_design": {}}})
+        self.assertEqual(self.finding(self.report()[2], "CLAUDE_CODE_OAUTH_TOKEN")[1][0]["category"], "agent")
+
+    def test_a_dotenv_secret_is_one_finding_on_its_variable(self):
+        h.spit(os.path.join(self.home, "workspace", ".env"), "GITHUB_TOKEN=%s\n" % PLANTED["github"])
+        self.main()
+        row = [r for r in self.report()[2]["probes"] if r["id"] == "agent.credentials" and r["target"] == "agent-a"][0]
+        env_findings = [f for f in row["findings"] if f["path"].endswith("/.env")]
+        self.assertEqual(len(env_findings), 1, env_findings)
+        self.assertEqual(env_findings[0]["name"], "GITHUB_TOKEN")
+        self.assertEqual(set(env_findings[0]["kinds"]), {"dotenv_name", "github_token"})
+
+    def test_config_by_design_must_map_names_to_reasons(self):
+        self.assertIn("credentials.by_design must be an object of strings",
+                      "; ".join(at.validate_config({"credentials": {"by_design": {"X": 1}}})))
+
+
 class Config(unittest.TestCase):
     EXAMPLE = os.path.join(h.REPO, "layer", "attest", "config.example.json")
     SCHEMA = os.path.join(h.REPO, "layer", "attest", "config.schema.json")
@@ -857,10 +1063,11 @@ class Config(unittest.TestCase):
             schema = json.load(fh)
         self.assertEqual(set(schema["properties"]), set(at.DEFAULTS))
         for k, v in at.DEFAULTS.items():
-            if isinstance(v, dict) and k != "skip":
+            if isinstance(v, dict) and k not in ("skip", "not_installed"):
                 self.assertEqual(set(schema["properties"][k]["properties"]), set(v), k)
                 self.assertFalse(schema["properties"][k]["additionalProperties"])
         self.assertEqual(set(schema["properties"]["skip"]["properties"]), set(at.PROBE_IDS))
+        self.assertEqual(set(schema["properties"]["not_installed"]["properties"]), set(at.COMPONENTS))
         self.assertFalse(schema["additionalProperties"])
 
     def test_example_covers_every_key(self):
@@ -868,7 +1075,7 @@ class Config(unittest.TestCase):
             ex = json.load(fh)
         self.assertEqual({k for k in ex if not k.startswith("_")}, set(at.DEFAULTS))
         for k, v in at.DEFAULTS.items():
-            if isinstance(v, dict) and k != "skip":
+            if isinstance(v, dict) and k not in ("skip", "not_installed"):
                 self.assertEqual(set(ex[k]), set(v), k)
 
     def test_defaults_are_valid(self):

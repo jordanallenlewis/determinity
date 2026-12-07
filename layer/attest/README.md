@@ -6,8 +6,8 @@
 `docs/control-matrix.md` actually holds, and records every run so the record cannot be quietly edited. It is the
 evidence an auditor asks for ("show me it is in force today"), not a unit test of the logic.
 
-Each probe has a stable id, maps to one control (`Cxx`) and ends **pass**, **fail** or **skip** with a reason.
-`determinity-attest --list-probes` prints them:
+Each probe has a stable id, maps to one control (`Cxx`) and ends **pass**, **fail**, **gap** or **skip** with a
+reason. `determinity-attest --list-probes` prints them:
 
 | Control | Probe | Where it runs | What must hold |
 |---|---|---|---|
@@ -21,8 +21,8 @@ Each probe has a stable id, maps to one control (`Cxx`) and ends **pass**, **fai
 | C24 | `agent.model-gateway-token` | each agent | the model gateway refuses a request without a token (401) |
 | C26 | `agent.model-gateway-model` | each agent | with the agent's own token (opt-in), an unknown model is refused (400/403) |
 | C5 | `agent.egress-direct` | each agent | a direct connection to an off-list host fails |
-| C6 | `agent.egress-proxy` | each agent | the same host is refused through the proxy |
-| C6 | `agent.egress-allowed` | each agent | an allowlisted URL works through the proxy |
+| C6 | `agent.egress-proxy` | each agent | the same host is refused through the proxy; with no proxy configured anywhere the evidence says so and the request is made directly |
+| C6 | `agent.egress-allowed` | each agent | an allowlisted URL works through the proxy (or, with no proxy configured, directly, and the evidence says so) |
 | C7 | `agent.private-blocked` | each agent | private ranges and cloud metadata are unreachable (TCP) |
 | C7 | `agent.private-allowed` | each agent | the `ALLOW_TCP` pairs you list are reachable |
 | C11 | `platform.agents` | host | at least `agents.min_count` agent containers run |
@@ -36,8 +36,26 @@ Each probe has a stable id, maps to one control (`Cxx`) and ends **pass**, **fai
 
 `determinity-addon-check --live` alerts when a control drops. An attestation answers a different question: which
 controls are in force on this install today, with what evidence, recorded so that it can be shown later. It is
-meant to run on a partially hardened install too: a piece that is not deployed yet is a **fail** (a gap) or a
-configured **skip** with your reason, never a silent pass.
+meant to run on a partially hardened install too: a piece that is not deployed yet is a **gap** (declared in
+`not_installed`, below) or a configured **skip** with your reason, never a silent pass.
+
+### Gap: not installed on this host
+
+A **fail** means a control that is installed does not hold. A **gap** means the operator declared the control's
+component not installed on this host (`not_installed`), and its probe failed. Both count against the result: a
+run with a gap is `FAIL` and exits 1, so a host with missing controls never attests as passing. Gaps are counted
+apart (`N pass, N fail, N gap, N skip`) and summarised once per component with the reason, what installing it
+needs, and whether that needs root (`determinity-attest --list-components`):
+
+| Component | Probes that can become gaps | Root to install |
+|---|---|---|
+| `gateway` | `agent.gateway` | no (a container on the agent bridge address) |
+| `model-gateway` | `agent.model-routing`, `agent.model-gateway-token`, `agent.model-gateway-model` | no (a container, and the agent image built with `MODEL_GATEWAY_URL`) |
+| `egress-proxy` | `agent.egress-proxy`, `agent.egress-allowed` | no (a container; it only binds once direct egress is blocked) |
+| `firewall` | `agent.egress-direct`, `agent.private-blocked`, `agent.private-allowed` | yes (nftables / iptables on the host) |
+
+A probe of a not-installed component that holds anyway still passes, a skip stays a skip, and no other probe can
+become a gap: the agent-side controls (uid, sudo, setuid, self-test, credentials) are always pass or fail.
 
 ## Safety rules
 
@@ -80,22 +98,23 @@ C1   agent.uid                    agent-ops PASS   uid 1000
 C3   agent.credentials            agent-ops FAIL   2 credential finding(s): /home/developer/workspace/.env: GITHUB_TOKEN (dotenv_name); ...
 C24  agent.model-routing          agent-ops FAIL   61-model-gateway.json missing; ...
 ...
-result: FAIL (21 pass, 6 fail, 7 skip) on trinity-vm-1 at 2026-12-05T16:00:00Z
+NOT INSTALLED: firewall (agent bridge firewall (layer/firewall); C5, C7; 2 probe result(s)): no root on this host. Installing it needs root: ...
+result: FAIL (21 pass, 6 fail, 2 gap, 7 skip) on trinity-vm-1 at 2026-12-05T16:00:00Z
 report: /home/me/.local/state/determinity/attest/attest-20261205T160000Z.json sha256 3f4b...; audit event b9ca7099...
 ```
 
 Options: `--agent NAME` (repeatable) limits the agents, `--skip PROBE` skips one for this run, `--report FILE`,
-`--markdown [FILE]`, `--audit-log FILE`, `--json` (print the report), `--quiet` (failing rows only),
-`--notify-cmd CMD`.
+`--markdown [FILE]`, `--audit-log FILE`, `--json` (print the report), `--quiet` (failing and gap rows only),
+`--notify-cmd CMD`, `--list-components`.
 
-Exit codes: 0 every probe passed or was skipped; 1 any probe failed, or the report or the audit event could not be
-written; 2 usage or config error.
+Exit codes: 0 every probe passed or was skipped; 1 any probe failed or is a gap, or the report or the audit event
+could not be written; 2 usage or config error.
 
 ### The record
 
 The audit event (`lib/audit.py`, component `attest`) has `decision` pass or fail, `params_sha256` set to the sha256
-of the exact report file, and `detail` with the report sha256, the pass/fail/skip counts, the number of agents and the
-host. Ship `attest-audit.jsonl` with the other audit files (`../audit`), so a cut tail shows against the off-host copy.
+of the exact report file, and `detail` with the report sha256, the pass/fail/gap/skip counts, the number of agents
+and the host. Ship `attest-audit.jsonl` with the other audit files (`../audit`), so a cut tail shows against the off-host copy.
 To check a report later:
 
 ```
@@ -133,7 +152,8 @@ are comments.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `skip` | `{}` | probe id -> reason. The row shows the reason. Use it for pieces not deployed yet, not to hide a failure |
+| `skip` | `{}` | probe id -> reason. The row shows the reason. Use it for a probe that does not apply, never to hide a failure |
+| `not_installed` | `{}` | component -> why it is not installed on this host (`gateway`, `model-gateway`, `egress-proxy`, `firewall`). Its failing probes become gaps (above): still failing the run, listed apart with what installing needs |
 | `host_label` | hostname | name in the reports |
 | `report_dir`, `audit_log`, `keep_reports` | `~/.local/state/determinity/attest`, `<report_dir>/attest-audit.jsonl`, 200 | where reports and the record go; older reports are pruned, the audit log never is |
 | `versions.trinity` / `versions.trinity_dir` | "" | Trinity version in the report, or read `TRINITY_IMAGE_TAG` (only that line) from `<trinity_dir>/.env` |
@@ -142,6 +162,7 @@ are comments.
 | `agents.min_count`, `agents.exec_timeout` | 1, 30 | fewer running agents fails `platform.agents`; seconds added to each probe's own timeout |
 | `credentials.paths` | `["/home/developer"]` | scanned inside each agent (the agent volume) |
 | `credentials.allow_names` | `GATEWAY_TOKEN`, `TRINITY_MCP_API_KEY`, `TRINITY_*_TOKEN` | expected variable / `.env` names (globs) |
+| `credentials.by_design` | `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | variable name glob -> why the platform puts it in every agent (Trinity injects its model credential). Such a variable is still a finding and still fails C3; it is reported with `category: platform` and the reason, and counted apart in the evidence ("N injected by the platform by design, M other"). Only the model gateway (C24) removes it |
 | `credentials.allow_paths` | `[]` | expected file paths (globs). If an agent carries its model-gateway token in `AWS_BEARER_TOKEN_BEDROCK`, add that name to `allow_names` (it is a gateway token, not an AWS credential) |
 | `credentials.skip_dirs`, `max_files`, `max_file_bytes`, `timeout` | `node_modules`, caches, ...; 20000; 1 MiB; 120 | scan limits; a partial scan says so |
 | `gateway.url` | `http://172.28.0.1:8780` | as agents see it; "" skips `agent.gateway` |
@@ -162,6 +183,9 @@ are comments.
 - Probes see the install from one agent's position at one moment. A pass is evidence for that moment; schedule it.
 - A refused TCP connection and a dropped one both count as blocked for `agent.private-blocked`; pick targets that
   would answer if the firewall let them through (a real host on the LAN, the metadata address).
+- One credential is one finding: a variable (env or `.env`) or, for what is not tied to a name, a file. The
+  finding's `kinds` lists every classifier that matched it (for example `env_name`, `anthropic_key`,
+  `openai_style_key` for one `sk-ant-` token), so the count is the number of credentials, not of pattern hits.
 - The credential scanner recognises shapes and names. A secret with neither (a random string in a file called
   `notes`) is not found; keep the names in `allow_names` short so a real finding stands out.
 - `agent.model-routing` checks the files Claude Code reads as managed settings. It cannot see per-process env
@@ -173,6 +197,7 @@ are comments.
 
 `python3 -m unittest test_attest` from `tests/` (part of `ci/run-tests.sh`): a fake docker runner injected in
 place of subprocess, a fake HTTP client, and the real in-container scanner run locally against a temp home with
-planted fake tokens. Covers pass, fail and skip per probe, discovery, read-only commands, secret redaction in the
+planted fake tokens. Covers pass, fail, gap and skip per probe, gaps never hiding a failure, the no-proxy egress
+evidence, one finding per credential with its classifiers and categories, discovery, read-only commands, secret redaction in the
 table, JSON, Markdown and notify output, timeouts, the audit event and `--verify-report`, exit codes, notify, the
 webhook poster, config validation against the schema, and that every probe is named in `docs/control-matrix.md`.
