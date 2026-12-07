@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/jordanallenlewis/determinity/layer/attest/config.schema.json",
   "title": "determinity-attest config",
-  "description": "bin/determinity-attest validate_config() enforces the same rules plus: egress.blocked_url is https, URLs are http(s), firewall entries are host:port, trinity_audit.token_file is set with trinity_audit.url, sso.expect_status has no 200. Keys starting with _ are comments.",
+  "description": "bin/determinity-attest validate_config() enforces the same rules plus: egress.blocked_url is https, URLs are http(s), firewall entries are host:port, trinity_audit.token_file is set with trinity_audit.url, sso.expect_status has no 200. not_installed names only known components (gateway, model-gateway, egress-proxy, firewall). Keys starting with _ are comments.",
   "type": "object",
   "additionalProperties": false,
   "patternProperties": {
@@ -116,6 +116,36 @@
         }
       }
     },
+    "not_installed": {
+      "type": "object",
+      "description": "component -> why it is not installed on this host (determinity-attest --list-components). A failing probe of that component is reported as gap: it still fails the run, but is summarised apart from failures, with what installing it needs. Probes that hold still pass.",
+      "patternProperties": {
+        "^_": {}
+      },
+      "additionalProperties": false,
+      "properties": {
+        "gateway": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "model-gateway": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "egress-proxy": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "firewall": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
     "versions": {
       "type": "object",
       "additionalProperties": false,
@@ -203,6 +233,14 @@
             "type": "string"
           },
           "description": "expected file paths (globs)"
+        },
+        "by_design": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "variable name glob -> why the platform puts it in every agent. Such env findings still fail C3; they are reported in category platform with this reason. Default: CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_API_KEY (Trinity's model credentials)."
         },
         "skip_dirs": {
           "type": "array",

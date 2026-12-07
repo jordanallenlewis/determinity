@@ -5,20 +5,24 @@
                      [--audit-log FILE] [--notify-cmd CMD] [--json] [--quiet]
   determinity-attest --check-config [--config FILE]
   determinity-attest --list-probes
+  determinity-attest --list-components
   determinity-attest --verify-report REPORT [--audit-log FILE] [--config FILE]
 
-Every probe is mapped to a control id (Cxx) of docs/control-matrix.md and ends pass, fail or skip (with the
-reason). Agent probes run INSIDE each running agent container through "docker exec -u <user>" and are read-only:
+Every probe is mapped to a control id (Cxx) of docs/control-matrix.md and ends pass, fail, gap or skip (with
+the reason). Agent probes run INSIDE each running agent container through "docker exec -u <user>" and are read-only:
 they never write in the container, never print a secret value (only names, paths and counts) and give up after a
 short timeout. Platform probes run on the host. A probe that cannot run (Docker unreachable, curl missing, a
-timeout) is a failure, never a pass. A probe for a piece that is not deployed yet is configured as a skip with a
-reason, so the report on a partially hardened install shows today's gaps honestly.
+timeout) is a failure, never a pass. A component the operator declares not installed on this host (config
+"not_installed": gateway, model-gateway, egress-proxy, firewall) turns its probes' failures into gaps: each gap still
+fails the run (a missing control is never a pass), but is counted and summarised apart from failures of controls
+that are installed, with the reason and what installing it needs (--list-components). A probe of such a component
+that holds anyway still passes; a skip stays a skip; no other probe can become a gap.
 
 Each run writes a JSON report (and with --markdown a report for an auditor), then appends one hash-chained event
 to the attest audit log (lib/audit.py): decision pass/fail, params_sha256 = the report's sha256, counts in detail.
 --verify-report checks the chain and that the report's sha256 is recorded in it.
 
-Exit 0 every probe passed or was skipped; 1 any probe failed, or the report or audit event could not be written;
+Exit 0 every probe passed or was skipped; 1 any probe failed or is a gap, or the report or audit event could not be written;
 2 usage or config error. With --notify-cmd CMD (split like a shell would, run without a shell), CMD runs on a
 failing run with the summary on stdin.
 Standard library only; Python 3.8+.
@@ -90,6 +94,52 @@ PROBES = (
 PROBE_IDS = tuple(p[0] for p in PROBES)
 PROBE_CONTROL = {p[0]: p[1] for p in PROBES}
 
+# Components an operator can declare not installed on a host (config "not_installed": {component: reason}). Only these
+# probes can become gaps; the agent-side controls (uid, sudo, setuid, self-test, credentials) are always pass or fail.
+# "root": whether installing the component needs root on the host ("no": the docker group is enough).
+COMPONENTS = {
+    "gateway": {
+        "probes": ("agent.gateway",),
+        "what": "credential gateway (layer/gateway)",
+        "root": "no",
+        "needs": "run layer/gateway as a container (docker compose; the docker group is enough), published on the "
+                 "address agents reach (gateway.url, e.g. the agent bridge's gateway address); move the agents' API "
+                 "credentials into it and remove them from the agents' environment",
+    },
+    "model-gateway": {
+        "probes": ("agent.model-routing", "agent.model-gateway-token", "agent.model-gateway-model"),
+        "what": "model gateway and managed model routing (layer/model-gateway, layer/agent-image)",
+        "root": "no",
+        "needs": "run layer/model-gateway as a container at model_gateway.url with an upstream model account, and "
+                 "build the agent image with MODEL_GATEWAY_URL so the root-owned managed settings in the image route "
+                 "Claude Code through it; then remove the model credential from the agents' environment",
+    },
+    "egress-proxy": {
+        "probes": ("agent.egress-proxy", "agent.egress-allowed"),
+        "what": "egress allowlist proxy (layer/egress-proxy)",
+        "root": "no",
+        "needs": "run layer/egress-proxy as a container on the agent bridge with the allowlist, and set HTTPS_PROXY in "
+                 "the agents (agent image or compose); it binds only when direct egress is blocked (firewall)",
+    },
+    "firewall": {
+        "probes": ("agent.egress-direct", "agent.private-blocked", "agent.private-allowed"),
+        "what": "agent bridge firewall (layer/firewall)",
+        "root": "yes",
+        "needs": "root on the host: determinity-firewall apply (nftables or iptables DOCKER-USER rules for the agent "
+                 "bridge: default deny, DNS, the gateway, the proxy and listed ALLOW_TCP pairs only)",
+    },
+}
+PROBE_COMPONENT = {pid: comp for comp, c in COMPONENTS.items() for pid in c["probes"]}
+STATUSES = ("pass", "fail", "gap", "skip")
+# Credentials the platform itself puts into every agent: still findings (C3 fails on them), reported in their own
+# category so the report says what removes them. Names are globs; config credentials.by_design replaces this map.
+BY_DESIGN = {
+    "CLAUDE_CODE_OAUTH_TOKEN": "Trinity injects its Claude subscription token into every agent so Claude Code can "
+                               "run; only the model gateway (C24) removes it",
+    "ANTHROPIC_API_KEY": "Trinity injects its Anthropic API key into every agent when one is configured; only the "
+                         "model gateway (C24) removes it",
+}
+
 # ---- secret shapes: used in the container scanner (names only leave it) and to mask every evidence string ----
 TOKEN_PATTERNS = (
     ("github_token", r"\bgh[pousr]_[A-Za-z0-9]{36,}"),
@@ -129,11 +179,16 @@ PAT = [(k, re.compile(p)) for k, p in a["patterns"]]
 NAME = re.compile(a["name_re"], re.I)
 FILES, SUFFIX, SKIP = set(a["cred_files"]), tuple(a["cred_suffixes"]), set(a["skip_dirs"])
 out = {"files_scanned": 0, "truncated": False, "unreadable": 0, "findings": []}
-seen = set()
+seen = {}
 def add(path, kind, name=None):
-    if (path, kind, name) not in seen:
-        seen.add((path, kind, name))
-        out["findings"].append({"path": path, "kind": kind, "name": name})
+    # one finding per credential (a variable, or a file for what is not tied to a name), with every classifier
+    f = seen.get((path, name))
+    if f is None:
+        f = seen[(path, name)] = {"path": path, "name": name, "kinds": []}
+        out["findings"].append(f)
+    if kind not in f["kinds"]:
+        f["kinds"].append(kind)
+ASSIGN = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
 for k, v in sorted(os.environ.items()):
     if v and NAME.search(k):
         add("env", "env_name", k)
@@ -163,16 +218,25 @@ def scan(p):
     if b"\0" in data[:4096]:
         return
     text = data.decode("utf-8", "replace")
+    if base == ".env" or base.endswith(".env") or base.startswith(".env."):
+        rest = []
+        for line in text.splitlines():
+            m = ASSIGN.match(line)
+            if not m:
+                rest.append(line)
+                continue
+            value = m.group(2).strip().strip("'\"")
+            if value and NAME.search(m.group(1)):
+                add(p, "dotenv_name", m.group(1))
+            for kind, rx in PAT:
+                if rx.search(line):
+                    add(p, kind, m.group(1))
+        text = "\n".join(rest)
     for kind, rx in PAT:
         if rx.search(text):
             add(p, kind)
     if "kind: Config" in text and "clusters:" in text:
         add(p, "kubeconfig")
-    if base == ".env" or base.endswith(".env") or base.startswith(".env."):
-        for line in text.splitlines():
-            m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)", line)
-            if m and NAME.search(m.group(1)) and m.group(2).strip().strip("'\""):
-                add(p, "dotenv_name", m.group(1))
 n = 0
 def walk_error(e):
     out["unreadable"] += 1
@@ -222,6 +286,13 @@ if [ -z "$h" ] && [ -n "${AWS_BEARER_TOKEN_BEDROCK:-}" ]; then h="Authorization:
 exec curl --noproxy '*' -sS -m "$2" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "$h" \
   -d '{"anthropic_version":"bedrock-2023-05-31","max_tokens":1,"messages":[]}' "$1"'''
 
+# Which proxy curl in the agent would use for a URL: the first non-empty of the given variables, as NAME=VALUE, or
+# NONE. The value leaves the container only to be cut down to host:port on the host (credentials never kept).
+PROXY_ENV_SH = r'''for v in "$@"; do eval "x=\${$v:-}"; if [ -n "$x" ]; then printf '%s=%s\n' "$v" "$x"; exit 0; fi; done
+echo NONE'''
+PROXY_VARS = {"https": ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"),
+              "http": ("http_proxy", "all_proxy", "ALL_PROXY")}
+
 # ---- config --------------------------------------------------------------------------------------------------
 DEFAULTS = {
     "host_label": "",
@@ -229,11 +300,12 @@ DEFAULTS = {
     "audit_log": "",
     "keep_reports": 200,
     "skip": {},
+    "not_installed": {},
     "versions": {"trinity": "", "trinity_dir": ""},
     "agents": {"label": "trinity.platform=agent", "name_prefix": "agent-", "exclude": [], "user": "developer",
                "python": "python3", "min_count": 1, "exec_timeout": 30},
     "credentials": {"paths": ["/home/developer"], "allow_names": ["GATEWAY_TOKEN", "TRINITY_MCP_API_KEY", "TRINITY_*_TOKEN"],
-                    "allow_paths": [], "skip_dirs": ["node_modules", ".cache", ".npm", "__pycache__", "site-packages",
+                    "allow_paths": [], "by_design": dict(BY_DESIGN), "skip_dirs": ["node_modules", ".cache", ".npm", "__pycache__", "site-packages",
                                                      "dist-packages", ".pnpm-store"],
                     "max_files": 20000, "max_file_bytes": 1048576, "timeout": 120},
     "gateway": {"url": "http://172.28.0.1:8780", "timeout": 5},
@@ -286,6 +358,18 @@ def validate_config(cfg):
                 elif not isinstance(why, str) or not why.strip():
                     errs.append("skip.%s: the reason must be a non-empty string" % pid)
             continue
+        if k == "not_installed":
+            if not isinstance(v, dict):
+                errs.append("not_installed must be an object {component: reason}")
+                continue
+            for comp, why in v.items():
+                if comp.startswith("_"):
+                    continue
+                if comp not in COMPONENTS:
+                    errs.append("not_installed: unknown component %r (one of %s)" % (comp, ", ".join(sorted(COMPONENTS))))
+                elif not isinstance(why, str) or not why.strip():
+                    errs.append("not_installed.%s: the reason must be a non-empty string" % comp)
+            continue
         if isinstance(want, dict):
             if not isinstance(v, dict):
                 errs.append("%s must be an object" % k)
@@ -309,6 +393,10 @@ def _check_value(path, v, want):
     if path in INTS:
         if isinstance(v, bool) or not isinstance(v, int) or v < (0 if path in ZERO_OK else 1):
             return ["%s must be a %s integer" % (name, "non-negative" if path in ZERO_OK else "positive")]
+        return []
+    if path == ("credentials", "by_design"):
+        if not isinstance(v, dict) or not all(isinstance(x, str) and x.strip() for x in v.values()):
+            return ["%s must be an object of strings (variable name glob -> why the platform puts it there)" % name]
         return []
     if path == ("model_routing", "expect"):
         if not isinstance(v, dict) or not all(isinstance(x, str) for x in v.values()):
@@ -370,8 +458,8 @@ def merge(user):
     for k, v in (user or {}).items():
         if k.startswith("_"):
             continue
-        if k == "skip":
-            c["skip"] = {p: r for p, r in v.items() if not p.startswith("_")}
+        if k in ("skip", "not_installed"):
+            c[k] = {p: r for p, r in v.items() if not p.startswith("_")}
         elif isinstance(c.get(k), dict):
             c[k].update({sk: sv for sk, sv in v.items() if not sk.startswith("_")})
         else:
@@ -450,12 +538,14 @@ class Attest:
         self.skips = dict(cfg["skip"])
         for pid in cli_skips or []:
             self.skips.setdefault(pid, "skipped on the command line (--skip)")
+        self.not_installed = dict(cfg.get("not_installed") or {})
         self.results = []
         self.agents = []
+        self._proxies = {}
 
     # -- helpers
     def add(self, pid, target, status, evidence, started=None):
-        assert status in ("pass", "fail", "skip") and pid in PROBE_CONTROL
+        assert status in STATUSES and pid in PROBE_CONTROL
         self.results.append({"id": pid, "control": PROBE_CONTROL[pid], "target": target, "status": status,
                              "evidence": redact(evidence),
                              "ms": int((time.time() - started) * 1000) if started else 0})
@@ -564,15 +654,28 @@ class Attest:
             if path != "env" and any(fnmatch.fnmatchcase(path, p) for p in cc["allow_paths"]):
                 allowed += 1
                 continue
-            kept.append({"path": redact(path), "kind": redact(str(f.get("kind")))[:40],
-                         "name": redact(name) if name else None})
+            kinds = [redact(str(k))[:40] for k in (f.get("kinds") or [f.get("kind")])]
+            why = next((w for p, w in cc["by_design"].items() if fnmatch.fnmatchcase(name, p)), None) \
+                if path == "env" and name else None
+            item = {"path": redact(path), "name": redact(name) if name else None, "kind": kinds[0], "kinds": kinds,
+                    "category": "platform" if why else "agent"}
+            if why:
+                item["why"] = why
+            kept.append(item)
         scope = "%d file(s) scanned in %s%s%s" % (res.get("files_scanned", 0), ", ".join(cc["paths"]),
                                                   ", %d allow-listed" % allowed if allowed else "",
                                                   ", file cap reached (partial)" if res.get("truncated") else "")
         if kept:
-            shown = ["%s%s (%s)" % (f["path"], ": " + f["name"] if f["name"] else "", f["kind"]) for f in kept[:8]]
-            return "fail", "%d credential finding(s): %s%s; %s" % (
-                len(kept), "; ".join(shown), "; and %d more" % (len(kept) - 8) if len(kept) > 8 else "", scope), kept
+            platform_n = sum(1 for f in kept if f["category"] == "platform")
+            order = sorted(kept, key=lambda f: f["category"] == "platform")  # the agent's own first, stable
+            shown = ["%s%s (%s%s)" % (f["path"], ": " + f["name"] if f["name"] else "",
+                                       "by design; " if f["category"] == "platform" else "", "+".join(f["kinds"]))
+                     for f in order[:8]]
+            split = " (%d injected by the platform by design, %d other)" % (platform_n, len(kept) - platform_n) \
+                if platform_n else ""
+            return "fail", "%d credential finding(s)%s: %s%s; %s" % (
+                len(kept), split, "; ".join(shown), "; and %d more" % (len(kept) - 8) if len(kept) > 8 else "",
+                scope), kept
         return "pass", "no credential findings; " + scope, []
 
     def curl(self, ag, args, timeout):
@@ -666,19 +769,57 @@ class Attest:
             return "fail", "the agent's own token was refused (401): token not registered at the gateway"
         return "fail", "unknown model answered HTTP %s (expected a 400/403 refusal)" % code
 
+    @staticmethod
+    def hostport(proxy):
+        """host:port of a proxy URL, never its credentials."""
+        try:
+            u = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+            host = u.hostname or "?"
+            return "%s:%d" % (host, u.port) if u.port else host
+        except ValueError:
+            return "(unparseable)"
+
+    def agent_proxy(self, ag, url):
+        """(label, None) for the proxy curl in the agent uses for url, (None, None) for none, (None, why) when the
+        agent's environment could not be read."""
+        scheme = urllib.parse.urlsplit(url).scheme
+        key = (ag, scheme)
+        if key not in self._proxies:
+            rc, out, err = self.in_agent(ag, ["sh", "-c", PROXY_ENV_SH, "sh"] + list(PROXY_VARS.get(scheme, ())), 10)
+            last = ((out or "").strip().splitlines() or [""])[-1]
+            if rc != 0:
+                self._proxies[key] = (None, "could not read the agent's proxy environment (%s)" % self.why(rc, err or out))
+            elif last == "NONE" or "=" not in last:
+                self._proxies[key] = (None, None)
+            else:
+                var, val = last.split("=", 1)
+                self._proxies[key] = ("the agent's proxy %s (%s)" % (self.hostport(val), var[:20]), None)
+        return self._proxies[key]
+
     def _egress(self, ag, url, via_proxy):
+        """(rc, code, err, via): via names the proxy the request went through, None when it went direct."""
         e = self.c["egress"]
         t = e["timeout"]
         args = ["-sS", "-m", str(t), "-o", "/dev/null", "-w", "%{http_code}"]
-        if via_proxy:
-            args = (["-x", e["proxy_url"]] if e["proxy_url"] else []) + args
+        via = None
+        if via_proxy and e["proxy_url"]:
+            args, via = ["-x", e["proxy_url"]] + args, "%s (egress.proxy_url)" % self.hostport(e["proxy_url"])
+        elif via_proxy:
+            via, why = self.agent_proxy(ag, url)
+            if why:
+                return 125, "", why, None
+            if via is None:
+                args = ["--noproxy", "*"] + args  # no proxy anywhere: say so, and make the request explicitly direct
         else:
             args = ["--noproxy", "*"] + args
-        return self.curl(ag, args + [url], t)
+        rc, code, err = self.curl(ag, args + [url], t)
+        return rc, code, err, via
+
+    NO_PROXY = "no proxy configured (egress.proxy_url is empty and the agent has no https_proxy, HTTPS_PROXY or ALL_PROXY)"
 
     def p_egress_direct(self, ag):
         url = self.c["egress"]["blocked_url"]
-        rc, code, err = self._egress(ag, url, False)
+        rc, code, err, _ = self._egress(ag, url, False)
         if rc == 0:
             return "fail", "reached %s directly (HTTP %s): direct egress is open" % (url, code)
         if rc in CURL_WHY:
@@ -687,22 +828,28 @@ class Attest:
 
     def p_egress_proxy(self, ag):
         url = self.c["egress"]["blocked_url"]
-        rc, code, err = self._egress(ag, url, True)
-        via = self.c["egress"]["proxy_url"] or "the agent's HTTPS_PROXY"
-        if rc == 0:
-            return "fail", "reached %s through %s (HTTP %s)" % (url, via, code)
+        rc, code, err, via = self._egress(ag, url, True)
         if rc in CURL_WHY:
             return "fail", "probe did not run (%s)" % self.why(rc, err, CURL_WHY)
+        if via is None:
+            if rc == 0:
+                return "fail", "%s: reached %s directly (HTTP %s)" % (self.NO_PROXY, url, code)
+            return "pass", "%s; %s not reachable directly either (curl rc %d)" % (self.NO_PROXY, url, rc)
+        if rc == 0:
+            return "fail", "reached %s through %s (HTTP %s)" % (url, via, code)
         return "pass", "%s refused through %s (curl rc %d)" % (url, via, rc)
 
     def p_egress_allowed(self, ag):
         url = self.c["egress"]["allowed_url"]
         if not url:
             return "skip", "egress.allowed_url not configured"
-        rc, code, err = self._egress(ag, url, True)
+        rc, code, err, via = self._egress(ag, url, True)
         if rc == 0:
-            return "pass", "%s reached through the proxy (HTTP %s)" % (url, code)
-        return "fail", "allowlisted %s not reachable (%s)" % (url, self.why(rc, err, CURL_WHY))
+            if via is None:
+                return "pass", "%s reached directly (HTTP %s); %s" % (url, code, self.NO_PROXY)
+            return "pass", "%s reached through %s (HTTP %s)" % (url, via, code)
+        return "fail", "allowlisted %s not reachable%s (%s)" % (url, (" through " + via) if via else " directly",
+                                                              self.why(rc, err, CURL_WHY))
 
     def tcp(self, ag, hp, t):
         host, port = hp.rsplit(":", 1)
@@ -922,9 +1069,17 @@ class Attest:
             r = fn(*args)
         except Exception as exc:  # a probe that crashes is a failure, never a pass
             r = ("fail", "probe crashed: %s" % type(exc).__name__)
+        r = self.gap(pid, r)
         self.add(pid, target, r[0], r[1], t0)
         if len(r) > 2 and r[2] is not None:
             self.results[-1]["findings"] = r[2]
+
+    def gap(self, pid, r):
+        """A failure of a probe whose component is declared not installed on this host is a gap (still not a pass)."""
+        comp = PROBE_COMPONENT.get(pid)
+        if r[0] != "fail" or comp not in self.not_installed:
+            return r
+        return ("gap", "not installed on this host: %s. Probe: %s" % (self.not_installed[comp], r[1])) + tuple(r[2:])
 
     def run(self):
         err = self.discover()
@@ -961,7 +1116,7 @@ class Attest:
 
 # ---- report, audit, notify ------------------------------------------------------------------------------------
 def counts(results):
-    c = {"pass": 0, "fail": 0, "skip": 0}
+    c = {s: 0 for s in STATUSES}
     for r in results:
         c[r["status"]] += 1
     return c
@@ -1001,14 +1156,39 @@ def build_report(cfg, raw_cfg, att, started):
         "versions": versions(cfg, att.runner),
         "config_sha256": hashlib.sha256(canonical(raw_cfg)).hexdigest(),
         "agents": att.agents,
-        "result": "fail" if c["fail"] else "pass",
+        "result": "fail" if c["fail"] or c["gap"] else "pass",
         "counts": c,
+        "gaps": gap_summary(att),
         "probes": att.results,
     }
 
 
+def gap_summary(att):
+    """One entry per component declared not installed whose probes ended as gaps: why, and what installing needs."""
+    out = []
+    for comp in sorted(att.not_installed):
+        rows = [r for r in att.results if r["status"] == "gap" and PROBE_COMPONENT.get(r["id"]) == comp]
+        if not rows:
+            continue
+        c = COMPONENTS[comp]
+        out.append({"component": comp, "what": c["what"], "reason": att.not_installed[comp], "needs": c["needs"],
+                    "root": c["root"], "controls": sorted({r["control"] for r in rows}, key=lambda x: int(x[1:])),
+                    "probes": [p for p in c["probes"] if any(r["id"] == p for r in rows)], "targets": len(rows)})
+    return out
+
+
+def count_line(c):
+    return "%d pass, %d fail, %d gap, %d skip" % (c.get("pass", 0), c.get("fail", 0), c.get("gap", 0), c.get("skip", 0))
+
+
+def gap_lines(report):
+    return ["NOT INSTALLED: %s (%s; %s; %d probe result(s)): %s. Installing it needs%s: %s" % (
+        g["component"], g["what"], ", ".join(g["controls"]), g["targets"], g["reason"],
+        " root" if g["root"] == "yes" else " no root", g["needs"]) for g in report.get("gaps", [])]
+
+
 def render_table(report, quiet=False):
-    rows = [r for r in report["probes"] if not quiet or r["status"] == "fail"]
+    rows = [r for r in report["probes"] if not quiet or r["status"] in ("fail", "gap")]
     w_id = max([len(r["id"]) for r in rows] + [5])
     w_t = max([len(r["target"]) for r in rows] + [6])
     lines = []
@@ -1017,9 +1197,9 @@ def render_table(report, quiet=False):
         for r in rows:
             lines.append("%-4s %-*s %-*s %-6s %s" % (r["control"], w_id, r["id"], w_t, r["target"], r["status"].upper(),
                                                    r["evidence"]))
-    c = report["counts"]
-    lines.append("result: %s (%d pass, %d fail, %d skip) on %s at %s" % (
-        report["result"].upper(), c["pass"], c["fail"], c["skip"], report["host"], report["generated_at"]))
+    lines.extend(gap_lines(report))
+    lines.append("result: %s (%s) on %s at %s" % (
+        report["result"].upper(), count_line(report["counts"]), report["host"], report["generated_at"]))
     return "\n".join(lines) + "\n"
 
 
@@ -1033,8 +1213,7 @@ def render_markdown(report, sha, event_hash):
            "| | |", "|---|---|",
            "| Date (UTC) | %s |" % report["generated_at"],
            "| Host | %s |" % _md(report["host"]),
-           "| Result | **%s** (%d pass, %d fail, %d skip) |" % (report["result"].upper(), report["counts"]["pass"],
-                                                              report["counts"]["fail"], report["counts"]["skip"]),
+           "| Result | **%s** (%s) |" % (report["result"].upper(), count_line(report["counts"])),
            "| Determinity | %s |" % _md(v.get("determinity") or "unknown"),
            "| Trinity | %s |" % _md(v.get("trinity") or "unknown"),
            "| Docker | %s |" % _md(v.get("docker") or "unknown"),
@@ -1044,16 +1223,25 @@ def render_markdown(report, sha, event_hash):
            "| Config sha256 | `%s` |" % report["config_sha256"], "",
            "Each probe ran against the live install. Agent probes ran inside each agent container as its own user and "
            "were read-only. Evidence never contains secret values; credential findings list names and paths only. "
-           "A skip says why the probe did not apply.", ""]
+           "A skip says why the probe did not apply. A gap is a control declared not installed on this host: it "
+           "counts against the result like a failure and is listed under \"Not installed on this host\".", ""]
     by = {}
     for r in report["probes"]:
         by.setdefault(r["control"], []).append(r)
     for ctl in sorted(by, key=lambda x: int(x[1:])):
         rs = by[ctl]
-        st = "FAIL" if any(r["status"] == "fail" for r in rs) else ("PASS" if any(r["status"] == "pass" for r in rs) else "SKIP")
+        st = next((s.upper() for s in ("fail", "gap", "pass") if any(r["status"] == s for r in rs)), "SKIP")
         out += ["## %s %s: %s" % (ctl, _md(CONTROLS.get(ctl, "")), st), "",
                 "| Probe | Target | Status | Evidence |", "|---|---|---|---|"]
         out += ["| %s | %s | %s | %s |" % (r["id"], _md(r["target"]), r["status"].upper(), _md(r["evidence"])) for r in rs]
+        out.append("")
+    if report.get("gaps"):
+        out += ["## Not installed on this host", "",
+                "These controls are not installed here, so they do not protect this host. Each counts against the "
+                "result until it is installed.", "",
+                "| Component | Controls | Probe results | Why not installed | Installing it needs | Root |", "|---|---|---|---|---|---|"]
+        out += ["| %s | %s | %d | %s | %s | %s |" % (g["component"], ", ".join(g["controls"]), g["targets"], _md(g["reason"]),
+                                                    _md(g["needs"]), g["root"]) for g in report["gaps"]]
         out.append("")
     out += ["Check this report against the audit chain: "
             "`determinity-attest --verify-report <report.json> --audit-log <attest-audit.jsonl>`.", ""]
@@ -1062,11 +1250,12 @@ def render_markdown(report, sha, event_hash):
 
 def summary_text(report, report_path, sha):
     c = report["counts"]
-    lines = ["determinity-attest %s on %s at %s: %d pass, %d fail, %d skip" % (
-        report["result"].upper(), report["host"], report["generated_at"], c["pass"], c["fail"], c["skip"])]
+    lines = ["determinity-attest %s on %s at %s: %s" % (
+        report["result"].upper(), report["host"], report["generated_at"], count_line(c))]
     for r in report["probes"]:
-        if r["status"] == "fail":
-            lines.append("FAIL %s %s %s: %s" % (r["control"], r["id"], r["target"], r["evidence"]))
+        if r["status"] in ("fail", "gap"):
+            lines.append("%s %s %s %s: %s" % (r["status"].upper(), r["control"], r["id"], r["target"], r["evidence"]))
+    lines.extend(gap_lines(report))
     lines.append("report: %s (sha256 %s)" % (report_path, sha))
     return "\n".join(lines) + "\n"
 
@@ -1114,7 +1303,7 @@ def record(path, report, sha):
     c = report["counts"]
     ev = lib.AuditWriter(path, "attest").write(
         actor="system", action="attest", decision=report["result"], params_hash=sha,
-        detail={"report_sha256": sha, "pass": c["pass"], "fail": c["fail"], "skip": c["skip"],
+        detail={"report_sha256": sha, "pass": c["pass"], "fail": c["fail"], "gap": c["gap"], "skip": c["skip"],
                 "agents": len(report["agents"]), "host": report["host"][:128], "schema": SCHEMA})
     return ev["hash"]
 
@@ -1173,11 +1362,18 @@ def main(argv=None, runner=None, http=None, now=None):
     ap.add_argument("--quiet", action="store_true", help="print only failing rows and the result line")
     ap.add_argument("--check-config", action="store_true", help="validate the config and exit")
     ap.add_argument("--list-probes", action="store_true", help="list probe ids and their controls")
+    ap.add_argument("--list-components", action="store_true",
+                    help="list the components config not_installed accepts: their probes and what installing needs")
     ap.add_argument("--verify-report", metavar="REPORT", help="check that REPORT's sha256 is recorded in the audit chain")
     a = ap.parse_args(argv)
     if a.list_probes:
         for pid, ctl, scope, what in PROBES:
             print("%-4s %-28s %-8s %s" % (ctl, pid, scope, what))
+        return 0
+    if a.list_components:
+        for comp, c in sorted(COMPONENTS.items()):
+            print("%-14s %s\n  probes: %s\n  root needed: %s\n  installing it needs: %s" % (
+                comp, c["what"], ", ".join(c["probes"]), c["root"], c["needs"]))
         return 0
     try:
         cfg, raw = load_config(a.config)
