@@ -28,11 +28,14 @@ So agents never hold a refresh token:
   call the login's temp file is filled with the current login, padded to
   twice its size, so an unwritable directory or a full disk fails with the
   old token unspent and the new login is written over space already taken.
-  If the new login cannot replace auth.json after the refresh, it is kept in
-  a mode-600 file named on stderr (exit 3, no token printed); the next run
-  adopts it under the lock before any network call, or exits 3 again without
-  sending the spent token. The 1 h floor holds only while the access token
-  has time left, and a last_refresh in the future is ignored. It refuses a
+  If the new login cannot replace auth.json after the refresh (a failed
+  fsync of the written temp file included), it is kept in a mode-600 file
+  named on stderr (exit 3, no token printed); the next run adopts it under
+  the lock before any network call, or exits 3 again without sending the
+  spent token. Only a regular file owned by the same user is adopted. The
+  1 h floor holds only while the access token has time left, and a
+  last_refresh in the future is ignored, also when comparing auth.json with
+  a kept login. It refuses a
   view directory that is the login directory or a symlink (trailing slash
   included), writes the agents' copy through a directory handle opened
   without following links, and fixes its owner and mode on every run.
@@ -67,14 +70,14 @@ So agents never hold a refresh token:
  docker/base-image/startup.sh                  |  30 +-
  docs/memory/architecture/api-endpoints.md     |   2 +-
  docs/memory/requirements/runtimes.md          |  53 +-
- scripts/deploy/codex-auth-refresh.py          | 622 ++++++++++++++++++
+ scripts/deploy/codex-auth-refresh.py          | 631 ++++++++++++++++
  src/backend/routers/agent_config.py           |  64 +-
  .../services/agent_service/lifecycle.py       |   7 +
  .../test_4284_no_exception_text_in_5xx.py     |   2 +-
- tests/unit/test_codex_auth_refresh.py         | 608 +++++++++++++++++
- tests/unit/test_codex_guardrails.py           | 391 +++++++++++
+ tests/unit/test_codex_auth_refresh.py         | 676 ++++++++++++++++++
+ tests/unit/test_codex_guardrails.py           | 409 +++++++++++
  tests/unit/test_runtime_switch.py             | 126 +++-
- 15 files changed, 2089 insertions(+), 81 deletions(-)
+ 15 files changed, 2184 insertions(+), 81 deletions(-)
  create mode 100644 scripts/deploy/codex-auth-refresh.py
  create mode 100644 tests/unit/test_codex_auth_refresh.py
 
@@ -629,10 +632,10 @@ index 5d0718ce0..41556fdf3 100644
  
 diff --git a/scripts/deploy/codex-auth-refresh.py b/scripts/deploy/codex-auth-refresh.py
 new file mode 100644
-index 000000000..36e05f642
+index 000000000..deb63e481
 --- /dev/null
 +++ b/scripts/deploy/codex-auth-refresh.py
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,631 @@
 +#!/usr/bin/env python3
 +"""Keep the shared ChatGPT-plan Codex credential fresh, from the host only.
 +
@@ -887,6 +890,7 @@ index 000000000..36e05f642
 +            self.discard()
 +            raise
 +        self.fd: Optional[int] = fd
++        self.written = False
 +        self.filled = False
 +        self.replaced = False
 +        self.dir_synced = True
@@ -898,6 +902,9 @@ index 000000000..36e05f642
 +            body = _dump(data)
 +            _pwrite_all(fd, body, 0)  # over the space reserved before the refresh
 +            os.ftruncate(fd, len(body))
++            # From here the file holds the new login: a failed fsync must keep
++            # it, never delete it (keep() returns it).
++            self.written = True
 +            os.fsync(fd)
 +        finally:
 +            os.close(fd)
@@ -921,7 +928,7 @@ index 000000000..36e05f642
 +
 +    def keep(self, data: Dict) -> Optional[str]:
 +        """Leave ``data`` on disk somewhere other than ``path``; return where."""
-+        if self.filled and os.path.exists(self.tmp):
++        if (self.filled or self.written) and os.path.exists(self.tmp):
 +            return self.tmp
 +        self.discard()
 +        fallback = f"{self.path}.unsaved-{int(time.time())}"
@@ -950,7 +957,7 @@ index 000000000..36e05f642
 +            yield os.path.join(directory, name)
 +
 +
-+def newer_kept_login(directory: str, data: Dict):
++def newer_kept_login(directory: str, data: Dict, now: Optional[float] = None):
 +    """``(path, login)`` of the newest login an earlier run kept, or None.
 +
 +    A kept login counts only if it is a regular file (not a link) owned by this
@@ -958,9 +965,14 @@ index 000000000..36e05f642
 +    ``auth.json``: the result of a refresh that ``auth.json`` missed. A temp
 +    file left by a run stopped before its refresh holds the same login (same
 +    ``last_refresh``), and an empty or partial one does not parse; both are
-+    ignored.
++    ignored. A ``last_refresh`` in ``auth.json`` later than ``now`` is a clock
++    error, not a refresh (as in :func:`needs_refresh`): it is treated as none,
++    so a login kept by a run after the clock was put right is still adopted.
 +    """
 +    current_last = _parse_time(data.get("last_refresh"))
++    now = time.time() if now is None else now
++    if current_last is not None and current_last > datetime.fromtimestamp(now, tz=timezone.utc):
++        current_last = None
 +    best = None
 +    for path in _kept_logins(directory):
 +        try:
@@ -1121,7 +1133,7 @@ index 000000000..36e05f642
 +        # A login an earlier run refreshed but could not put in place: auth.json
 +        # still holds the spent token, so it is adopted (or this run stops)
 +        # before anything is sent.
-+        kept = newer_kept_login(directory, data)
++        kept = newer_kept_login(directory, data, now)
 +        if kept is not None:
 +            adopted, data = kept
 +            try:
@@ -1411,10 +1423,10 @@ index ba4868f4b..b092bce22 100644
          "(trinity-enterprise#1001): an operator-remediation 503 about a file in "
 diff --git a/tests/unit/test_codex_auth_refresh.py b/tests/unit/test_codex_auth_refresh.py
 new file mode 100644
-index 000000000..abf5c8b64
+index 000000000..3a3954b67
 --- /dev/null
 +++ b/tests/unit/test_codex_auth_refresh.py
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,676 @@
 +"""Shared Codex auth: one host-side refresher owns the login.
 +
 +The refresh token of a ChatGPT-plan login is single-use, so the agents that
@@ -2023,11 +2035,84 @@ index 000000000..abf5c8b64
 +    with pytest.raises(ValueError):
 +        car.refresh(str(login), now=NOW, fetch=swap_then_fetch)
 +    assert list(elsewhere.iterdir()) == []
++
++
++# ---------------------------------------------------------------------------
++# Round 4 (bounded): R1, R6, N-L2
++# ---------------------------------------------------------------------------
++
++def test_a_failed_fsync_after_the_in_place_write_keeps_the_new_login(tmp_path, monkeypatch):
++    """Ingrid R1 (r3): once the new login is written over the reserved space,
++    a failed fsync must not delete that file. Every later file fsync fails too
++    (a failing disk), so a fallback copy cannot be made either."""
++    _login(tmp_path, exp=NOW + 60)
++    failing = []
++    real_fsync = os.fsync
++
++    def fsync(fd):
++        if failing and stat.S_ISREG(os.fstat(fd).st_mode):
++            raise OSError(5, "Input/output error")
++        return real_fsync(fd)
++
++    monkeypatch.setattr(car.os, "fsync", fsync)
++    with pytest.raises(car.UnsavedLoginError) as err:
++        car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: failing.append(1) or dict(_NEW))
++    kept = Path(err.value.kept)
++    assert kept.name.endswith(".tmp") and kept.parent == tmp_path
++    assert stat.S_IMODE(kept.stat().st_mode) == 0o600
++    assert _read(kept)["tokens"]["refresh_token"] == "rt-new-0123456789"
++    assert _read(tmp_path / "auth.json")["tokens"]["refresh_token"] == "rt-old-0123456789"
++    # The disk works again: the next run adopts it and sends nothing.
++    failing.clear()
++    sent = []
++    r = car.refresh(str(tmp_path), now=NOW + 900, fetch=lambda rt: sent.append(rt) or dict(_NEW))
++    assert r["adopted"] == str(kept) and sent == []
++    assert _read(tmp_path / "auth.json")["tokens"]["refresh_token"] == "rt-new-0123456789"
++
++
++def test_a_kept_login_owned_by_another_user_is_not_adopted(tmp_path, monkeypatch):
++    """Ingrid R6 (r3): the owner check on kept files. A regular, parseable,
++    newer kept login that this user does not own is ignored."""
++    data = _login(tmp_path, exp=NOW + 864000)
++    newer = json.loads(json.dumps(data))
++    newer["tokens"]["refresh_token"] = "rt-planted-0123456789"
++    newer["last_refresh"] = car._iso(NOW - 60)
++    (tmp_path / "auth.json.unsaved-4").write_text(json.dumps(newer))
++    owner = (tmp_path / "auth.json.unsaved-4").stat().st_uid
++    # Owned by this user it is adopted; as anyone else it is not.
++    assert car.newer_kept_login(str(tmp_path), data, NOW)[0].endswith("auth.json.unsaved-4")
++    monkeypatch.setattr(car.os, "geteuid", lambda: owner + 1)
++    r = car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: dict(_NEW))
++    assert r["adopted"] is None
++    assert _read(tmp_path / "auth.json")["tokens"]["refresh_token"] == "rt-old-0123456789"
++
++
++def test_a_future_last_refresh_does_not_hide_a_kept_login(tmp_path, monkeypatch):
++    """Owen N-L2 (r3): auth.json stamped in the future by a skewed clock; a run
++    after the clock was put right refreshed and could not replace it (exit 3).
++    The next run must adopt that login, not send the spent token again."""
++    data = _login(tmp_path, exp=NOW + 60)
++    data["last_refresh"] = car._iso(NOW + 86400)
++    (tmp_path / "auth.json").write_text(json.dumps(data))
++    state = _replace_onto_login_fails(monkeypatch, tmp_path)
++    sent = []
++    with pytest.raises(car.UnsavedLoginError):
++        car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: sent.append(rt) or dict(_NEW))
++    state["fail"] = False
++    r = car.refresh(str(tmp_path), now=NOW + 900, force=True,
++                    fetch=lambda rt: sent.append(rt) or dict(_NEW))
++    assert sent == ["rt-old-0123456789", "rt-new-0123456789"]  # never rt-old twice
++    assert r["adopted"] is not None
 diff --git a/tests/unit/test_codex_guardrails.py b/tests/unit/test_codex_guardrails.py
-index 2130f4bc6..84256d59e 100644
+index 2130f4bc6..bef75aef8 100644
 --- a/tests/unit/test_codex_guardrails.py
 +++ b/tests/unit/test_codex_guardrails.py
-@@ -19,6 +19,8 @@ import json
+@@ -15,16 +15,20 @@ One selftest per guardrail, each against the real code:
+ from __future__ import annotations
+ 
+ import asyncio
++import contextlib
+ import json
  import os
  import subprocess
  import sys
@@ -2036,7 +2121,14 @@ index 2130f4bc6..84256d59e 100644
  from pathlib import Path
  
  import pytest
-@@ -516,3 +518,392 @@ def test_a_tool_call_whose_command_the_sanitizer_would_break_is_still_counted(tm
+ from agent_server.services import codex_guardrails, codex_runtime
+ from agent_server.services import process_registry as registry_module
+ from agent_server.utils import subprocess_pgroup
++from agent_server.utils.orphan_sweep import kill_cgroup_orphans as _real_kill_cgroup_orphans
+ from agent_server.services.codex_runtime import CodexRuntime
+ from fastapi import HTTPException
+ 
+@@ -516,3 +520,408 @@ def test_a_tool_call_whose_command_the_sanitizer_would_break_is_still_counted(tm
          asyncio.run(h.run())
      assert err.value.status_code == 422
      assert h.terminated == [h.children[0].pid]
@@ -2260,6 +2352,26 @@ index 2130f4bc6..84256d59e 100644
 +"""
 +
 +
++@contextlib.contextmanager
++def _cancel_later(reg, execution_id, *, after):
++    """Cancel ``execution_id`` from another thread ``after`` seconds in, and
++    join that thread before the test returns. terminate() ends with the cgroup
++    sweep; once the test is torn down, ``kill_cgroup_orphans`` is the real one
++    again, and in an agent container it kills every process outside pytest's
++    own parent chain. So the thread must be done while the harness's stub is
++    still in place."""
++    assert registry_module.kill_cgroup_orphans is not _real_kill_cgroup_orphans
++    thread = threading.Thread(
++        target=lambda: (time.sleep(after), reg.terminate(execution_id, graceful_timeout=1)),
++        daemon=True)
++    thread.start()
++    try:
++        yield
++    finally:
++        thread.join(timeout=30)
++    assert not thread.is_alive(), "the cancel thread outlived the test"
++
++
 +def test_cancel_during_attempt_one_is_not_retried(tmp_path, monkeypatch):
 +    """Owen H1: a cancel during a rejected-auth attempt ends the turn. Before,
 +    attempt 2 reused the id, register() cleared the cancel marker, and the
@@ -2268,11 +2380,9 @@ index 2130f4bc6..84256d59e 100644
 +    record = tmp_path / "record.txt"
 +    h = _Harness(monkeypatch, tmp_path, script=_SLOW_401, args=(str(record),))
 +    reg = codex_runtime.get_process_registry()
-+    threading.Thread(
-+        target=lambda: (time.sleep(1.5), reg.terminate("exec-1", graceful_timeout=1)),
-+        daemon=True).start()
-+    with pytest.raises(HTTPException):
-+        asyncio.run(h.run())
++    with _cancel_later(reg, "exec-1", after=1.5):
++        with pytest.raises(HTTPException):
++            asyncio.run(h.run())
 +    assert record.read_text().count("attempt") == 1
 +    assert reg.was_terminated("exec-1")
 +
@@ -2420,13 +2530,11 @@ index 2130f4bc6..84256d59e 100644
 +    record = tmp_path / "record.txt"
 +    _Harness(monkeypatch, tmp_path, script=_SLOW_401, args=(str(record),))
 +    reg = codex_runtime.get_process_registry()
-+    threading.Thread(
-+        target=lambda: (time.sleep(1.5), reg.terminate("exec-1", graceful_timeout=1)),
-+        daemon=True).start()
-+    with pytest.raises(HTTPException) as err:
-+        asyncio.run(CodexRuntime()._execute_codex_once(
-+            prompt="hi", model=None, system_prompt=None, resume_thread_id=None,
-+            timeout_seconds=30, allowed_tools=None, execution_id="exec-1"))
++    with _cancel_later(reg, "exec-1", after=1.5):
++        with pytest.raises(HTTPException) as err:
++            asyncio.run(CodexRuntime()._execute_codex_once(
++                prompt="hi", model=None, system_prompt=None, resume_thread_id=None,
++                timeout_seconds=30, allowed_tools=None, execution_id="exec-1"))
 +    assert not isinstance(err.value, codex_runtime._SharedAuthRejected)
 +    assert reg.was_terminated("exec-1")
 diff --git a/tests/unit/test_runtime_switch.py b/tests/unit/test_runtime_switch.py
