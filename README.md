@@ -1,4 +1,14 @@
-# determinity-addon
+<!-- Image paths assume docs/assets/. [TK: ...] marks what is filled in before it ships. -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/determinity-addon-hero-dark.png">
+    <img src="docs/assets/determinity-addon-hero-light.png" alt="Determinity around stock Trinity v1.1.0-rc1: Caddy and a sign-in gate in front of the web UI; Trinity's web UI, backend, scheduler, MCP server and agent containers in the middle; on the host, a gateway, a GitHub broker, and a review signer with a merge gate; below, an IPv4 network filter for the agent network (outbound is open by default), ops timers, and a compose override; a note says the hardening layers (hardened agent image, model gateway, egress proxy, firewall v2) are optional files you enable." width="100%">
+  </picture>
+</p>
+
+# Determinity
+
+**A deterministic control layer for Trinity: hard limits for AI agents, enforced in code that runs outside the agent containers.**
 
 A deterministic control layer for a self-hosted Trinity: an approval gateway for agent actions, a reverse-proxy sign-in gate, an agent firewall, ops timers and a compose override. It installs on an unmodified Trinity and changes none of Trinity's own files or images.
 
@@ -9,7 +19,7 @@ Targets `abilityai/trinity` v1.1.0-rc1 (see `release.json`). With the image pins
 ## Install
 
 ```
-git clone <repo-url> determinity-addon && cd determinity-addon
+git clone https://github.com/jordanallenlewis/determinity && cd determinity
 ./install.sh --trinity-dir /srv/trinity --dry-run
 sudo ./install.sh --trinity-dir /srv/trinity
 ```
@@ -20,7 +30,7 @@ Exit codes: 0 done (or a clean dry run); 2 usage error or refused (unknown compo
 directory, unsupported or unreadable `TRINITY_IMAGE_TAG` in pin mode, a partial set of image variables); 3 collisions with an older layer, in a dry run and a real run
 (a real run writes nothing). `--force` overrides collisions only, never the version check.
 
-Docs: <docs-link>. Issues: <issues-link>. License: Apache-2.0.
+Docs: [`docs/`](docs/) (start with [`docs/threat-model.md`](docs/threat-model.md) and [`docs/control-matrix.md`](docs/control-matrix.md)). Issues: [github.com/jordanallenlewis/determinity/issues](https://github.com/jordanallenlewis/determinity/issues). License: Apache-2.0.
 
 ## Enterprise hardening
 
@@ -52,3 +62,32 @@ and `tests/bypass/run-bypass.sh` output as evidence.
 `upstream-preview/` builds stock Trinity v1.0.5 plus a short list of patches, one per upstream contribution
 (drafts, sent, or merged upstream but not yet released), as local images. Nothing is branded. A patch is
 deleted once upstream releases it. See `upstream-preview/README.md`.
+
+## What was tested
+
+CI runs the `test` job on every push; it passed on main at `06cf161`, the commit this release was cut from.
+
+`[TK: VM run result]`
+
+## What it does not do
+
+These describe the default install. The optional hardening layers above change some of them, and each says how.
+
+- **By default it is not a sandbox.** Agents run Trinity's own agent image, and inside their container the agent user has passwordless `sudo`. The add-on's services run on the host, outside the containers. The optional hardened agent image removes `sudo` and setuid binaries, and its self-test refuses to start an image that has them.
+- **By default it does not close the internet.** The network filter drops private and link-local ranges; it is not an outbound allow-list. With the optional egress proxy and firewall v2 enabled, the agent bridge is default-deny and the only way out is the proxy's per-client allowlist.
+- **By default it filters IPv4 only.** Firewall v2 also drops IPv6 on the agent bridge.
+- **It does not update Trinity or itself.** Updating is manual. In pin mode the installer refuses a Trinity version it was not tested against; in override mode the image variables choose the version (see the top of this README).
+- **It changes Trinity's interface in one place only.** The `ui-mark` component (in the default set) adds a small "with Determinity" and the Determinity mark under "Trinity" in the top bar. Trinity's own name, logo, colours and screens stay as they are, and the stock frontend image is not changed (`layer/ui-mark/README.md`).
+- **It is single-server.** It was built for and run on one server.
+
+## The old fork
+
+Before this repository there was a fork of Trinity, [`jordanallenlewis/trinity`](https://github.com/jordanallenlewis/trinity), that carried the same layer together with changes to Trinity's interface. The fork is retired: it has no further releases and will be archived. This repository installs on stock Trinity images and is where Determinity continues. Interface changes go to upstream Trinity as pull requests.
+
+## Credit
+
+Trinity is by [Ability AI](https://github.com/abilityai/trinity). Determinity is independent and not affiliated with or endorsed by Ability AI. Powered by Trinity.
+
+## License
+
+Apache-2.0. See `LICENSE` and `NOTICE`.
