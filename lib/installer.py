@@ -220,7 +220,8 @@ def plan_items(repo, comps, trinity_dir):
         add("panel/determinity-panel-apply", SBIN + "/determinity-panel-apply", 0o755)
         add("panel/determinity-panel-apply.path", SYSTEMD + "/determinity-panel-apply.path", 0o644)
         add("panel/determinity-panel-apply.service", SYSTEMD + "/determinity-panel-apply.service", 0o644)
-        for f in ("determinity_panel.py", "addon-manifest.json", "Dockerfile", "docker-compose.determinity-panel.yml"):
+        for f in ("determinity_panel.py", "addon-manifest.json", "Dockerfile", "docker-compose.determinity-panel.yml",
+                  "docker-compose.determinity-panel.rootless.yml"):
             add("panel/" + f, LIBDIR + "/panel/" + f, 0o644)
     return items
 

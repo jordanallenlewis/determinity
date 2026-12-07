@@ -21,11 +21,31 @@ log. Requests are processed once and removed.
 <addons-dir>/determinity.token (readable by Trinity's backend uid), copies the manifest there, and grants the
 panel uid read access to the files it shows. --dry-run prints what would run. --root prefixes every host path
 (tests).
+
+Rootless profile (--rootless --base DIR), for hosts where the operator has no root and no systemd: everything
+lives in DIR, owned by the user who runs it, and the applier is an entry in that user's crontab (every minute).
+
+  DIR/                 0700
+  DIR/token            0600  the panel's bearer token (the panel container runs as the same uid)
+  DIR/addons.d/        0750  group --reader-group (Trinity's backend reads it through that group); mount it
+                             read-only into the backend as TRINITY_ADDONS_DIR
+    determinity.json   0640  the rootless manifest: root-only settings read-only, root-only actions absent
+    determinity.token  0640  Trinity's copy of the token
+  DIR/state/           0700  desired.json, applied.json, requests/, panel-audit.jsonl, profile.json
+  DIR/apply-audit.jsonl      this applier's hash-chained audit log
+
+It applies only what needs no root: attest_every_minutes (an entry in the user's crontab, inside a marked block;
+nothing outside the block is touched), nav_subtitle (PUT to Trinity), and "run attestation now" (the
+--attest-cmd, started in the background). gateway_writes, egress_mode, panic and panic-undo need root: they are
+read-only or absent in the manifest, refused by the panel (409) and refused here, each with the reason.
 """
 import argparse
+import fcntl
+import grp
 import json
 import os
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -40,6 +60,11 @@ for _p in (os.path.join(HERE, "..", "..", "lib"), "/usr/local/lib/determinity"):
         sys.path.insert(0, _p)
         break
 import audit  # noqa: E402
+
+for _p in (HERE, "/usr/local/lib/determinity/panel"):  # the panel module holds the rootless capability table
+    if os.path.exists(os.path.join(_p, "determinity_panel.py")):
+        sys.path.insert(0, _p)
+        break
 
 ETC = "/etc/determinity"
 STATE = "/var/lib/determinity-panel"
@@ -57,6 +82,88 @@ READ_GRANTS = (ETC + "/gateway/actions.json", ETC + "/gateway/acl.json", EGRESS_
                "/var/lib/determinity-attest")
 SUBTITLE_MAX = 40  # determinity_panel.SUBTITLE_MAX
 ORDER = ("panic", "panic-undo", "apply", "attest")  # a panic is applied before anything else that is waiting
+CRON_BEGIN = "# BEGIN determinity-panel (managed by determinity-panel-apply --rootless; lines inside are replaced)"
+CRON_END = "# END determinity-panel"
+ROOTLESS_SUFFIX = " (rootless profile: root-only controls are read-only or absent)"
+
+
+def _panel():
+    import determinity_panel  # noqa: E402  (imported late: the root profile does not need it)
+    return determinity_panel
+
+
+def rootless_manifest(base, attest_available):
+    """The packaged manifest narrowed to what the rootless profile can do. The input is not changed."""
+    dp = _panel()
+    m = json.loads(json.dumps(base))
+    m["description"] = (m.get("description", "")[:300 - len(ROOTLESS_SUFFIX)] + ROOTLESS_SUFFIX).strip()
+    props = (m.get("settings") or {}).get("schema", {}).get("properties", {})
+    for key, reason in dp.ROOTLESS_UNAVAILABLE.items():
+        if key in props:
+            props[key]["readOnly"] = True
+            props[key]["description"] = ("Unavailable here. " + reason)[:300]
+    gone = set(dp.ROOTLESS_UNAVAILABLE) | (set() if attest_available else {"attest-now"})
+    m["actions"] = [x for x in m.get("actions", []) if x.get("id") not in gone]
+    # Panic is unavailable here, so the emergency stop it calls is not asked for (least privilege).
+    m.pop("platform", None)
+    return m
+
+
+V2_FIELDS = ("trinity_version", "health", "events", "policy_hooks", "agent_tools", "agent_panels", "reports",
+             "platform")
+
+
+def v1_manifest(base):
+    """The packaged v2 manifest for a Trinity without the add-on framework (it refuses manifest_version 2): the
+    v1 surface only (nav, panels, settings, actions). The input is not changed."""
+    m = {k: v for k, v in json.loads(json.dumps(base)).items() if k not in V2_FIELDS}
+    m["manifest_version"] = 1
+    for a in m.get("actions", []):
+        if a.get("id") == "panic":
+            a["description"] = "Sets every kill switch, blocks agent egress at the firewall and stops all agents and schedules."
+    return m
+
+
+# The add-on framework's own API answers this route; a Trinity without the framework has no such route (404).
+# Asked with no credentials, the framework refuses with its own words, which is the capability signal: no version
+# string is parsed or compared.
+FRAMEWORK_PROBE = "/api/addon-api/v1/whoami"
+FRAMEWORK_REFUSALS = ("add-on credentials required", "add-on credentials refused")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def detect_manifest_version(trinity_url, timeout=5):
+    """(2, why) when the Trinity at trinity_url runs the add-on framework, else (1, why). Read-only, no secret sent."""
+    url = (trinity_url or "").rstrip("/") + FRAMEWORK_PROBE
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(urllib.request.Request(url, method="GET"), timeout=timeout) as r:
+            status, raw = r.status, r.read(64 * 1024)
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read(64 * 1024)
+    except (OSError, ValueError) as exc:
+        return 1, "could not reach Trinity at %s (%s); wrote v1, the surface every add-on Trinity reads" % (
+            trinity_url, type(exc).__name__)
+    try:
+        detail = json.loads(raw or b"null")
+        detail = detail.get("detail") if isinstance(detail, dict) else None
+    except ValueError:
+        detail = None
+    if status == 401 and isinstance(detail, str) and detail in FRAMEWORK_REFUSALS:
+        return 2, "Trinity at %s answers the add-on API (%s %s: %r)" % (trinity_url, FRAMEWORK_PROBE, status, detail)
+    if status == 404:
+        return 1, "Trinity at %s has no add-on API (%s is 404): no add-on framework" % (trinity_url, FRAMEWORK_PROBE)
+    return 1, "Trinity at %s gave no framework answer on %s (HTTP %s); wrote v1" % (trinity_url, FRAMEWORK_PROBE, status)
+
+
+def manifest_for(base, version):
+    if version == 1:
+        return v1_manifest(base)
+    return json.loads(json.dumps(base))
 
 
 def now():
@@ -67,17 +174,33 @@ class Applier:
     def __init__(self, a):
         self.a = a
         self.root = a.root.rstrip("/")
-        self.audit = audit.AuditWriter(self.p(AUDIT), "panel-apply") if not a.dry_run else None
+        self.rootless = bool(getattr(a, "rootless", False))
+        if self.rootless:
+            self.base = os.path.abspath(os.path.expanduser(a.base))
+            self.state = os.path.join(self.base, "state")
+            self.audit_path = os.path.join(self.base, "apply-audit.jsonl")
+        else:
+            self.base = None
+            self.state = self.p(STATE)
+            self.audit_path = self.p(AUDIT)
+        self.audit = None
+        self.profile = None
         self.out = []
+
+    def audit_writer(self):
+        if self.audit is None and not self.a.dry_run:
+            os.makedirs(os.path.dirname(self.audit_path), exist_ok=True)
+            self.audit = audit.AuditWriter(self.audit_path, "panel-apply")
+        return self.audit
 
     def p(self, logical):
         return self.root + logical
 
     def log(self, actor, action, ok, detail):
         self.out.append({"action": action, "ok": ok, "detail": detail})
-        if self.audit is not None:
-            os.makedirs(os.path.dirname(self.p(AUDIT)), exist_ok=True)
-            self.audit.write(actor=actor, action=action, decision="allow" if ok else "error", detail={"result": detail[:300]})
+        w = self.audit_writer()
+        if w is not None:
+            w.write(actor=actor, action=action, decision="allow" if ok else "error", detail={"result": detail[:300]})
 
     def run_cmd(self, argv, timeout=120):
         if self.a.dry_run:
@@ -90,11 +213,13 @@ class Applier:
             return False, type(exc).__name__
 
     def write_file(self, logical, text, mode=0o644):
+        self.write_real(self.p(logical), text, mode)
+
+    def write_real(self, real, text, mode=0o644, gid=None):
         """Atomic write that never follows a link: the directory and the target must not be links, and the temp file
         is created fresh (O_CREAT|O_EXCL|O_NOFOLLOW, random name) under the directory's fd. The state directory is
         owned by the panel uid, so anything it can plant there (a link named like our temp file, a link in place of
         the target) is refused or replaced, never written through."""
-        real = self.p(logical)
         if self.a.dry_run:
             return
         d, base = os.path.split(real)
@@ -117,6 +242,8 @@ class Applier:
                     fh.write(text)
                     fh.flush()
                     os.fchmod(fh.fileno(), mode)
+                    if gid is not None:
+                        os.fchown(fh.fileno(), -1, gid)
                     os.fsync(fh.fileno())
                 os.replace(tmp, base, src_dir_fd=dfd, dst_dir_fd=dfd)  # rename replaces a link, never follows it
             except BaseException:
@@ -127,6 +254,104 @@ class Applier:
                 raise
         finally:
             os.close(dfd)
+
+    # ---- rootless: the user's crontab and background commands ------------------------------------------------
+    def crontab_read(self):
+        try:
+            r = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("crontab -l failed: %s" % type(exc).__name__)
+        if r.returncode != 0:
+            if "no crontab" in (r.stderr or "").lower():
+                return ""
+            raise RuntimeError("crontab -l failed: %s" % (r.stderr or "").strip()[:200])
+        return r.stdout
+
+    def crontab_write(self, text):
+        r = subprocess.run(["crontab", "-"], input=text, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError("crontab - failed: %s" % (r.stdout or "").strip()[:200])
+
+    def spawn(self, argv, log):
+        """Start a command in the background (its own session), output appended to log."""
+        try:
+            with open(log, "a", encoding="utf-8") as fh:
+                subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                                 start_new_session=True, close_fds=True)
+            return True, "started: %s" % os.path.basename(argv[0])
+        except OSError as exc:
+            return False, "could not start %s: %s" % (os.path.basename(argv[0]), type(exc).__name__)
+
+    def set_cron_entry(self, tag, line):
+        """Set (or, with line None, remove) one entry inside the managed block of the user's crontab. Lines outside
+        the block are kept exactly as they are."""
+        current = self.crontab_read()
+        lines = current.splitlines()
+        outside, block, inside = [], [], False
+        for ln in lines:
+            if ln.strip() == CRON_BEGIN:
+                inside = True
+                continue
+            if ln.strip() == CRON_END:
+                inside = False
+                continue
+            (block if inside else outside).append(ln)
+        marker = "# determinity-panel:" + tag
+        block = [ln for ln in block if not ln.endswith(marker)]
+        if line:
+            block.append(line + " " + marker)
+        new = outside[:]
+        while new and not new[-1].strip():
+            new.pop()
+        if block:
+            new += [CRON_BEGIN] + sorted(block, key=lambda s: s.split("# determinity-panel:")[-1]) + [CRON_END]
+        text = "\n".join(new) + "\n"
+        if text == (current if current.endswith("\n") else current + "\n"):
+            return False
+        if not self.a.dry_run:
+            self.crontab_write(text)
+        return True
+
+    def apply_cron_line(self):
+        argv = [sys.executable or "python3", "-I", os.path.abspath(__file__), "--rootless", "--base", self.base]
+        return "* * * * * %s >> %s 2>&1" % (" ".join(shlex.quote(x) for x in argv),
+                                            shlex.quote(os.path.join(self.base, "apply.log")))
+
+    def load_profile(self):
+        p = self.read_real(os.path.join(self.state, "profile.json"), None)
+        if not isinstance(p, dict) or p.get("profile") != "rootless":
+            raise SystemExit("determinity-panel-apply: no rootless profile in %s/profile.json; run --init --rootless "
+                             "first. Nothing applied." % self.state)
+        dp = _panel()
+        un = dict(dp.ROOTLESS_UNAVAILABLE)  # the file can add to it, never take a root-only item away
+        for k, v in (p.get("unavailable") or {}).items():
+            un.setdefault(str(k), str(v)[:300])
+        if not p.get("attest_cmd"):
+            un["attest-now"] = dp.ATTEST_NO_CMD
+        p["unavailable"] = un
+        self.profile = p
+        return p
+
+    def unavailable(self, key):
+        if not self.rootless:
+            return None
+        return (self.profile or self.load_profile())["unavailable"].get(key)
+
+    def set_attest_cron(self, minutes):
+        try:
+            sched = _panel().cron_schedule(minutes)
+        except ValueError as exc:
+            return False, str(exc)
+        argv = self.profile.get("attest_cmd") or []
+        if not argv:
+            return False, _panel().ATTEST_NO_CMD
+        line = "%s %s >> %s 2>&1" % (sched, " ".join(shlex.quote(x) for x in argv),
+                                     shlex.quote(os.path.join(self.base, "attest.log")))
+        changed = self.set_cron_entry("attest", line)
+        return True, "attestation every %d minutes (user crontab: %s)%s" % (int(minutes), sched,
+                                                                          "" if changed else ", unchanged")
 
     # ---- one setting each ------------------------------------------------------------------------------------
     def set_gateway_writes(self, v):
@@ -166,6 +391,13 @@ class Applier:
         return ok, ("attestation every %d minutes" % int(minutes)) if ok else out
 
     def trinity_token(self):
+        if self.rootless:
+            f = self.a.trinity_token_file or (self.profile or {}).get("trinity_token_file")
+            try:
+                with open(os.path.expanduser(f), encoding="utf-8") as fh:
+                    return fh.read().strip() or None
+            except (OSError, TypeError):
+                return None
         for f in ([self.a.trinity_token_file] if self.a.trinity_token_file else TRINITY_TOKEN_FILES):
             try:
                 with open(self.p(f), encoding="utf-8") as fh:
@@ -177,7 +409,10 @@ class Applier:
         return None
 
     def set_nav_subtitle(self, text):
-        url = self.a.trinity_url.rstrip("/") + "/api/settings/nav-subtitle"
+        base = self.a.trinity_url
+        if self.rootless and (self.profile or {}).get("trinity_url") and not os.environ.get("TRINITY_URL"):
+            base = self.profile["trinity_url"]
+        url = base.rstrip("/") + "/api/settings/nav-subtitle"
         if self.a.dry_run:
             return True, "would PUT %s" % url
         tok = self.trinity_token()
@@ -197,11 +432,12 @@ class Applier:
                "attest_every_minutes": "set_attest_every", "nav_subtitle": "set_nav_subtitle"}
 
     # ---- requests --------------------------------------------------------------------------------------------
-    def read_json(self, logical, default):
+    @staticmethod
+    def read_real(path, default):
         """Reads panel-written JSON without following a link (O_NOFOLLOW): root never reads a host file on the
         panel's behalf."""
         try:
-            fd = os.open(self.p(logical), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             return default
         try:
@@ -229,9 +465,17 @@ class Applier:
             return isinstance(v, str) and len(v) <= SUBTITLE_MAX and not any(ord(c) < 32 or ord(c) == 127 for c in v)
         return False
 
+    def setter(self, key, value):
+        reason = self.unavailable(key)
+        if reason:
+            return False, "unavailable in the rootless profile: " + reason
+        if self.rootless and key == "attest_every_minutes":
+            return self.set_attest_cron(value)
+        return getattr(self, self.SETTERS[key])(value)
+
     def do_apply(self, req):
-        desired = self.read_json(STATE + "/desired.json", {})
-        applied = self.read_json(STATE + "/applied.json", {})
+        desired = self.read_real(os.path.join(self.state, "desired.json"), {})
+        applied = self.read_real(os.path.join(self.state, "applied.json"), {})
         values = desired.get("values", {}) if isinstance(desired, dict) else {}
         if not isinstance(values, dict):
             values = {}
@@ -249,7 +493,7 @@ class Applier:
                 ok, detail = False, "refused: %s value is outside the panel's schema" % k
             else:
                 try:
-                    ok, detail = getattr(self, self.SETTERS[k])(values[k])
+                    ok, detail = self.setter(k, values[k])
                 except Exception as exc:  # one broken setting never blocks the others
                     ok, detail = False, "failed: %s" % type(exc).__name__
             results[k] = {"ok": ok, "detail": detail, "at": now()}
@@ -257,30 +501,61 @@ class Applier:
                 done[k] = values[k]
             self.log(req.get("actor", "panel"), "apply " + k, ok, detail)
         if not self.a.dry_run:
-            self.write_file(STATE + "/applied.json", json.dumps(
-                {"values": done, "results": results, "applied_at": _iso_ms()}, indent=2) + "\n", 0o644)
+            self.write_real(os.path.join(self.state, "applied.json"), json.dumps(
+                {"values": done, "results": results, "applied_at": _iso_ms()}, indent=2) + "\n",
+                0o600 if self.rootless else 0o644)
 
     def do_attest(self, req):
+        reason = self.unavailable("attest-now")
+        if reason:
+            return self.log(req.get("actor", "panel"), "attest", False, "unavailable in the rootless profile: " + reason)
+        if self.rootless:
+            if self.a.dry_run:
+                ok, out = True, "would start: " + " ".join(self.profile["attest_cmd"])
+            else:
+                ok, out = self.spawn(list(self.profile["attest_cmd"]), os.path.join(self.base, "attest.log"))
+            return self.log(req.get("actor", "panel"), "attest", ok, out)
         ok, out = self.run_cmd(["systemctl", "start", "--no-block", "determinity-attest.service"])
         self.log(req.get("actor", "panel"), "attest", ok, out or "attestation started")
 
     def do_panic(self, req, undo=False):
+        reason = self.unavailable("panic-undo" if undo else "panic")
+        if reason:
+            return self.log(req.get("actor", "panel"), "panic-undo" if undo else "panic", False,
+                            "unavailable in the rootless profile: " + reason)
         argv = [self.p(PANIC), "--json"] + (["--undo"] if undo else [])
         ok, out = self.run_cmd(argv, timeout=300)
         self.log(req.get("actor", "panel"), "panic-undo" if undo else "panic", ok, out)
 
     def process(self):
-        rdir = self.p(STATE + "/requests")
+        rdir = os.path.join(self.state, "requests")
         try:
             names = os.listdir(rdir)
         except OSError:
             names = []
+        if self.rootless:
+            if not any(n.endswith(".request") for n in names):
+                return self.out  # the every-minute cron run with nothing to do: no audit noise
+            self.load_profile()
+            lock = open(os.path.join(self.state, ".apply.lock"), "a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock.close()
+                return self.out  # another run is applying; it picks these requests up
+            try:
+                return self._process(rdir, names)
+            finally:
+                lock.close()
+        return self._process(rdir, names)
+
+    def _process(self, rdir, names):
         for kind in ORDER:
             name = kind + ".request"
             if name not in names:
                 continue
             path = os.path.join(rdir, name)
-            req = self.read_json(STATE + "/requests/" + name, {})
+            req = self.read_real(path, {})
             if not self.a.dry_run:
                 os.remove(path)  # removed first: a failing request is reported once, never retried in a loop
             actor = str(req.get("actor") or "unknown")[:120]
@@ -293,9 +568,75 @@ class Applier:
                 self.do_panic(req, undo=(kind == "panic-undo"))
         return self.out
 
+    # ---- --init --rootless -------------------------------------------------------------------------------------
+    def init_rootless(self, manifest, attest_cmd, reader_group, trinity_token_file, cron=True, manifest_version=None):
+        try:
+            gid = grp.getgrnam(reader_group).gr_gid
+        except KeyError:
+            raise SystemExit("determinity-panel-apply: group %r does not exist; nothing written. Use the group "
+                             "Trinity's backend reads files through (--reader-group)." % reader_group)
+        if os.getuid() == 0:
+            raise SystemExit("determinity-panel-apply: --rootless runs as the user who owns the install, not root")
+        base, steps = self.base, []
+        argv = shlex.split(attest_cmd) if attest_cmd else None
+        if manifest_version is None:
+            manifest_version, why = detect_manifest_version(self.a.trinity_url)
+            chosen = "manifest v%d (detected): %s" % (manifest_version, why)
+        else:
+            chosen = "manifest v%d (--manifest-version)" % manifest_version
+        steps.append(chosen)
+        with open(manifest, encoding="utf-8") as fh:
+            m = rootless_manifest(manifest_for(json.load(fh), manifest_version), attest_available=bool(argv))
+        if self.a.dry_run:
+            return steps + ["would create %s (0700), state/, addons.d/ (group %s), token, profile and the cron entry" % (base, reader_group)]
+        old = os.umask(0o077)
+        try:
+            for d, mode in ((base, 0o700), (self.state, 0o700), (os.path.join(self.state, "requests"), 0o700),
+                            (os.path.join(base, "addons.d"), 0o750)):
+                os.makedirs(d, exist_ok=True)
+                os.chmod(d, mode)
+            addons = os.path.join(base, "addons.d")
+            os.chown(addons, -1, gid)
+            steps.append("directories under %s (0700; addons.d 0750 group %s)" % (base, reader_group))
+            tok_path = os.path.join(base, "token")
+            tok = None
+            if os.path.exists(tok_path):
+                with open(tok_path, encoding="utf-8") as fh:
+                    tok = fh.read().strip() or None
+            steps.append("token kept (%s)" % tok_path if tok else "token created (%s)" % tok_path)
+            tok = tok or secrets.token_urlsafe(32)
+            self.write_real(tok_path, tok + "\n", 0o600)
+            self.write_real(os.path.join(addons, "determinity.token"), tok + "\n", 0o640, gid)
+            self.write_real(os.path.join(addons, "determinity.json"), json.dumps(m, indent=2) + "\n", 0o640, gid)
+            steps.append("Trinity copy addons.d/determinity.token and the rootless manifest addons.d/determinity.json "
+                         "(0640, group %s)" % reader_group)
+            dp = _panel()
+            un = dict(dp.ROOTLESS_UNAVAILABLE)
+            if not argv:
+                un["attest-now"] = dp.ATTEST_NO_CMD
+            prof = {"profile": "rootless", "base": base, "attest_cmd": argv,
+                    "trinity_url": self.a.trinity_url, "trinity_token_file": trinity_token_file,
+                    "unavailable": un, "written_at": now()}
+            self.write_real(os.path.join(self.state, "profile.json"), json.dumps(prof, indent=2) + "\n", 0o600)
+            steps.append("profile.json: unavailable here (needs root): " + ", ".join(sorted(un)))
+        finally:
+            os.umask(old)
+        if cron:
+            changed = self.set_cron_entry("apply", self.apply_cron_line())
+            steps.append("user crontab: applier every minute (%s)" % ("added" if changed else "already there"))
+        else:
+            steps.append("user crontab not changed (--no-cron): run %s yourself" % self.apply_cron_line()[10:])
+        return steps
+
     # ---- --init ----------------------------------------------------------------------------------------------
-    def init(self, addons_dir, manifest):
+    def init(self, addons_dir, manifest, manifest_version=None):
         steps = []
+        if manifest_version is None:
+            manifest_version, why = detect_manifest_version(self.a.trinity_url)
+            chosen = "manifest v%d (detected): %s" % (manifest_version, why)
+        else:
+            chosen = "manifest v%d (--manifest-version)" % manifest_version
+        steps.append(chosen)
         state = self.p(STATE)
         if not self.a.dry_run:
             # the panel uid owns the state directory and can plant a link in place of requests/; chmod and chown go
@@ -338,9 +679,15 @@ class Applier:
             os.chmod(dst + ".tmp", 0o400)
             _chown(dst + ".tmp", TRINITY_UID, TRINITY_UID)
             os.replace(dst + ".tmp", dst)
-            shutil.copyfile(manifest, os.path.join(self.p(addons_dir), "determinity.json"))
-            os.chmod(os.path.join(self.p(addons_dir), "determinity.json"), 0o644)
-        steps.append("Trinity copy %s/determinity.token (uid %d, 0400) and manifest determinity.json" % (addons_dir, TRINITY_UID))
+            with open(manifest, encoding="utf-8") as fh:
+                m = manifest_for(json.load(fh), manifest_version)
+            mpath = os.path.join(self.p(addons_dir), "determinity.json")
+            with open(mpath + ".tmp", "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(m, indent=2) + "\n")
+            os.chmod(mpath + ".tmp", 0o644)
+            os.replace(mpath + ".tmp", mpath)
+        steps.append("Trinity copy %s/determinity.token (uid %d, 0400) and manifest determinity.json (v%d)"
+                     % (addons_dir, TRINITY_UID, manifest_version))
         grants = [TOKEN] + list(READ_GRANTS)
         for g in grants:
             real = self.p(g)
@@ -385,14 +732,33 @@ def main(argv=None):
     ap.add_argument("--trinity-token-file", help="Trinity admin key for the navbar subtitle (default: %s)" % ", ".join(TRINITY_TOKEN_FILES))
     ap.add_argument("--init", action="store_true", help="create the state directory, the token and the read grants")
     ap.add_argument("--addons-dir", default="/etc/trinity/addons.d")
-    ap.add_argument("--manifest", default="/usr/local/lib/determinity/panel/addon-manifest.json")
+    ap.add_argument("--manifest", default=None, help="default: /usr/local/lib/determinity/panel/addon-manifest.json, "
+                    "or the one beside this program")
+    ap.add_argument("--manifest-version", type=int, choices=(1, 2), default=None,
+                    help="--init: override the detected manifest version. Without it --init asks --trinity-url "
+                         "whether the add-on framework is there (its add-on API) and writes 2 only then, else 1")
+    ap.add_argument("--rootless", action="store_true", help="the rootless profile: no root, no systemd (see above)")
+    ap.add_argument("--base", default="~/.local/share/determinity-panel", help="rootless: the install directory")
+    ap.add_argument("--attest-cmd", help="rootless --init: the command that runs one attestation as this user")
+    ap.add_argument("--reader-group", default="docker", help="rootless --init: group that may read addons.d")
+    ap.add_argument("--no-cron", action="store_true", help="rootless --init: do not add the applier to the crontab")
     a = ap.parse_args(argv)
+    if a.manifest is None:
+        packaged = "/usr/local/lib/determinity/panel/addon-manifest.json"
+        a.manifest = packaged if os.path.exists(packaged) else os.path.join(HERE, "addon-manifest.json")
     ap_ = Applier(a)
+    if a.init and a.rootless:
+        for s in ap_.init_rootless(a.manifest, a.attest_cmd, a.reader_group, a.trinity_token_file, cron=not a.no_cron,
+                                   manifest_version=a.manifest_version):
+            print(s)
+        return 0
     if a.init:
-        for s in ap_.init(a.addons_dir, a.manifest):
+        for s in ap_.init(a.addons_dir, a.manifest, manifest_version=a.manifest_version):
             print(s)
         return 0
     out = ap_.process()
+    if a.rootless and not out:
+        return 0  # the every-minute cron run with nothing to do: keep apply.log quiet
     print(json.dumps({"ok": all(o["ok"] for o in out), "steps": out}, sort_keys=True))
     return 0 if all(o["ok"] for o in out) else 1
 

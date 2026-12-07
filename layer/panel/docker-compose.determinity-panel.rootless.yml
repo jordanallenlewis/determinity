@@ -1,0 +1,63 @@
+# determinity-panel, rootless profile: for hosts where the operator has no root and no systemd. Set it up first
+# (as the user who will own it; no sudo):
+#
+#   layer/panel/determinity-panel-apply --init --rootless --base ~/.local/share/determinity-panel \
+#     --attest-cmd "<command that runs one attestation>" --reader-group docker \
+#     --trinity-token-file <file with a Trinity admin key, for the navbar subtitle>
+#   docker build -f layer/panel/Dockerfile -t determinity-panel:local .
+#
+# Then run it from the Trinity directory with Trinity's own compose files:
+#
+#   DETERMINITY_PANEL_HOME=~/.local/share/determinity-panel DETERMINITY_PANEL_UID=$(id -u) \
+#   DETERMINITY_PANEL_GID=$(id -g) DETERMINITY_ATTEST_DIR=~/.local/state/determinity/attest \
+#     docker compose -f docker-compose.yml [-f docker-compose.prod.yml] \
+#     -f <this checkout>/layer/panel/docker-compose.determinity-panel.rootless.yml up -d backend determinity-panel
+#
+# What differs from docker-compose.determinity-panel.yml: the panel runs as the installing user's uid (it reads the
+# user's 0600 token and writes the user's state directory), there is no /etc/determinity or /var/lib mount, and
+# DP_PROFILE=rootless makes the panel refuse root-only settings and actions with the reason (HTTP 409). The backend
+# mounts the user's addons.d read-only; it reads it through the group given to --reader-group (Trinity's backend
+# container carries the host docker group).
+services:
+  backend:
+    networks:
+      determinity-addons: {}
+    volumes:
+      - ${DETERMINITY_PANEL_HOME:?set DETERMINITY_PANEL_HOME}/addons.d:/etc/trinity/addons.d:ro
+    environment:
+      TRINITY_ADDONS_DIR: /etc/trinity/addons.d
+
+  determinity-panel:
+    image: determinity-panel:${DETERMINITY_PANEL_TAG:-local}
+    container_name: determinity-panel
+    restart: unless-stopped
+    user: "${DETERMINITY_PANEL_UID:?set DETERMINITY_PANEL_UID}:${DETERMINITY_PANEL_GID:?set DETERMINITY_PANEL_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      DP_PROFILE: rootless
+      DP_TOKEN_FILE: /run/secrets/panel-token
+      DP_STATE: /state
+      DP_ATTEST_DIR: /data/attest
+      DP_ETC: /etc/determinity          # absent in this profile: the panel shows controls as "not installed"
+      DP_TRINITY_URL: ${DP_TRINITY_URL:-http://backend:8000}   # manifest v2 reports; empty turns them off
+      DP_IMAGE_PROFILES: /state/image-profiles.json            # optional, for the agent.start hook
+    volumes:
+      - ${DETERMINITY_PANEL_HOME}/state:/state
+      - ${DETERMINITY_PANEL_HOME}/token:/run/secrets/panel-token:ro
+      - ${DETERMINITY_ATTEST_DIR:?set DETERMINITY_ATTEST_DIR}:/data/attest:ro
+    networks:
+      determinity-addons: {}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  determinity-addons:
+    name: determinity-addons
+    internal: true

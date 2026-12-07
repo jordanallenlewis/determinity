@@ -45,6 +45,12 @@ services:
       DP_TOKEN_FILE: /run/secrets/panel-token
       DP_ATTEST_DIR: /data/attest
       DP_GATEWAY_AUDIT: ${DP_GATEWAY_AUDIT:-/var-determinity/gateway/audit.jsonl}
+      # Manifest v2: Trinity's backend on the shared network, for attestation reports and panic's emergency stop.
+      # Empty turns both off (a Trinity without the add-on framework). The agent.start hook reads the image
+      # profiles below; neither file present means starts are allowed and annotated "unchecked".
+      DP_TRINITY_URL: ${DP_TRINITY_URL:-http://backend:8000}
+      DP_IMAGE_PROFILES: ${DP_IMAGE_PROFILES:-/etc/determinity/agent-image/profiles.json}
+      DP_IMAGE_RECORD: ${DP_IMAGE_RECORD:-/etc/determinity/agent-image/build-record.json}
     volumes:
       - /etc/determinity:/etc/determinity:ro
       - /var/lib/determinity:/var-determinity:ro
