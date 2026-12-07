@@ -14,7 +14,7 @@
 
 ARG BASE_IMAGE=ghcr.io/abilityai/trinity-agent-base
 # The tested upstream tag (release.json: tested_upstream.tag). build.sh refuses other tags unless --force.
-ARG BASE_TAG=v1.0.5
+ARG BASE_TAG=v1.1.0-rc1
 FROM ${BASE_IMAGE}:${BASE_TAG}
 
 ARG BASE_IMAGE

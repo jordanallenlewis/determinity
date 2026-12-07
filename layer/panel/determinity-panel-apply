@@ -47,6 +47,7 @@ import os
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -79,6 +80,7 @@ TRINITY_UID = 1000
 READ_GRANTS = (ETC + "/gateway/actions.json", ETC + "/gateway/acl.json", EGRESS_CONFIG,
                "/var/lib/determinity/gateway", "/var/lib/determinity/egress-proxy", "/var/lib/determinity-addon/panic.json",
                "/var/lib/determinity-attest")
+SUBTITLE_MAX = 40  # determinity_panel.SUBTITLE_MAX
 ORDER = ("panic", "panic-undo", "apply", "attest")  # a panic is applied before anything else that is waiting
 CRON_BEGIN = "# BEGIN determinity-panel (managed by determinity-panel-apply --rootless; lines inside are replaced)"
 CRON_END = "# END determinity-panel"
@@ -214,18 +216,44 @@ class Applier:
         self.write_real(self.p(logical), text, mode)
 
     def write_real(self, real, text, mode=0o644, gid=None):
+        """Atomic write that never follows a link: the directory and the target must not be links, and the temp file
+        is created fresh (O_CREAT|O_EXCL|O_NOFOLLOW, random name) under the directory's fd. The state directory is
+        owned by the panel uid, so anything it can plant there (a link named like our temp file, a link in place of
+        the target) is refused or replaced, never written through."""
         if self.a.dry_run:
             return
-        os.makedirs(os.path.dirname(real), exist_ok=True)
-        tmp = real + ".panel-tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
-        if gid is not None:
-            os.chown(tmp, -1, gid)
-        os.replace(tmp, real)
+        d, base = os.path.split(real)
+        os.makedirs(d, exist_ok=True)
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            tmp = None
+            for _ in range(16):
+                name = ".%s.%s.panel-tmp" % (base, secrets.token_hex(8))
+                try:
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+                except FileExistsError:
+                    continue
+                tmp = name
+                break
+            if tmp is None:
+                raise OSError("no free temp name in %s" % d)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fchmod(fh.fileno(), mode)
+                    if gid is not None:
+                        os.fchown(fh.fileno(), -1, gid)
+                    os.fsync(fh.fileno())
+                os.replace(tmp, base, src_dir_fd=dfd, dst_dir_fd=dfd)  # rename replaces a link, never follows it
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=dfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(dfd)
 
     # ---- rootless: the user's crontab and background commands ------------------------------------------------
     def crontab_read(self):
@@ -406,11 +434,36 @@ class Applier:
     # ---- requests --------------------------------------------------------------------------------------------
     @staticmethod
     def read_real(path, default):
+        """Reads panel-written JSON without following a link (O_NOFOLLOW): root never reads a host file on the
+        panel's behalf."""
         try:
-            with open(path, encoding="utf-8") as fh:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return default
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return default
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                fd = None
                 return json.load(fh)
         except (OSError, ValueError):
             return default
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @staticmethod
+    def check_value(key, v):
+        """The panel's own schema (determinity_panel.SCHEMA), checked again here: desired.json is panel-writable."""
+        if key == "gateway_writes":
+            return v in ("on", "off")
+        if key == "egress_mode":
+            return v in ("enforce", "observe")
+        if key == "attest_every_minutes":
+            return isinstance(v, int) and not isinstance(v, bool) and 15 <= v <= 1440
+        if key == "nav_subtitle":
+            return isinstance(v, str) and len(v) <= SUBTITLE_MAX and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+        return False
 
     def setter(self, key, value):
         reason = self.unavailable(key)
@@ -424,14 +477,25 @@ class Applier:
         desired = self.read_real(os.path.join(self.state, "desired.json"), {})
         applied = self.read_real(os.path.join(self.state, "applied.json"), {})
         values = desired.get("values", {}) if isinstance(desired, dict) else {}
-        keys = [k for k in (req.get("keys") or values.keys()) if k in self.SETTERS and k in values]
-        results = dict(applied.get("results") or {})
-        done = dict(applied.get("values") or {})
+        if not isinstance(values, dict):
+            values = {}
+        req_keys = req.get("keys") if isinstance(req.get("keys"), list) else None
+        keys = [k for k in (req_keys or list(values.keys())) if isinstance(k, str) if k in self.SETTERS and k in values]
+        if not isinstance(applied, dict):
+            applied = {}
+        # only known settings are carried over from the panel-writable applied.json
+        results = {k: v for k, v in (applied.get("results") or {}).items() if k in self.SETTERS} \
+            if isinstance(applied.get("results"), dict) else {}
+        done = {k: v for k, v in (applied.get("values") or {}).items() if k in self.SETTERS and self.check_value(k, v)} \
+            if isinstance(applied.get("values"), dict) else {}
         for k in keys:
-            try:
-                ok, detail = self.setter(k, values[k])
-            except Exception as exc:  # one broken setting never blocks the others
-                ok, detail = False, "failed: %s" % type(exc).__name__
+            if not self.check_value(k, values[k]):
+                ok, detail = False, "refused: %s value is outside the panel's schema" % k
+            else:
+                try:
+                    ok, detail = self.setter(k, values[k])
+                except Exception as exc:  # one broken setting never blocks the others
+                    ok, detail = False, "failed: %s" % type(exc).__name__
             results[k] = {"ok": ok, "detail": detail, "at": now()}
             if ok:
                 done[k] = values[k]
@@ -575,10 +639,23 @@ class Applier:
         steps.append(chosen)
         state = self.p(STATE)
         if not self.a.dry_run:
-            os.makedirs(os.path.join(state, "requests"), exist_ok=True)
-            for d in (state, os.path.join(state, "requests")):
-                os.chmod(d, 0o750)
-                _chown(d, PANEL_UID, PANEL_UID)
+            # the panel uid owns the state directory and can plant a link in place of requests/; chmod and chown go
+            # through O_NOFOLLOW directory fds, so a re-run of --init never hands a link's target to the panel uid
+            os.makedirs(state, exist_ok=True)
+            fds = []
+            try:
+                fds.append(_open_real_dir(state))
+                try:
+                    os.mkdir("requests", 0o750, dir_fd=fds[0])
+                except FileExistsError:
+                    pass
+                fds.append(_open_real_dir("requests", fds[0], state))
+                for fd in fds:
+                    os.fchmod(fd, 0o750)
+                    _chown(fd, PANEL_UID, PANEL_UID)
+            finally:
+                for fd in fds:
+                    os.close(fd)
         steps.append("state directory %s owned by uid %d" % (STATE, PANEL_UID))
         tok_real = self.p(TOKEN)
         if os.path.exists(tok_real):
@@ -592,7 +669,12 @@ class Applier:
         dst = os.path.join(self.p(addons_dir), "determinity.token")
         if not self.a.dry_run:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst + ".tmp", "w", encoding="utf-8") as fh:
+            try:
+                os.unlink(dst + ".tmp")
+            except FileNotFoundError:
+                pass
+            with os.fdopen(os.open(dst + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400),
+                           "w", encoding="utf-8") as fh:
                 fh.write(tok + "\n")
             os.chmod(dst + ".tmp", 0o400)
             _chown(dst + ".tmp", TRINITY_UID, TRINITY_UID)
@@ -622,6 +704,17 @@ class Applier:
 def _iso_ms():
     t = time.time()
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int((t % 1) * 1000)
+
+
+def _open_real_dir(path, dir_fd=None, parent=""):
+    """An fd for a directory that is not a link (O_NOFOLLOW|O_DIRECTORY); anything else stops --init."""
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:  # ELOOP for a link, ENOTDIR for a file
+        raise SystemExit("determinity-panel-apply --init: refusing %s: it is a link or not a directory (%s); "
+                         "remove it and run --init again" % (os.path.join(parent, path), exc.strerror))
 
 
 def _chown(path, uid, gid):

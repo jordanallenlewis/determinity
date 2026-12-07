@@ -6,8 +6,10 @@ import io
 import json
 import os
 import socket
+import ssl
 import tempfile
 import threading
+import time
 import unittest
 
 import egress_proxy as ep
@@ -149,6 +151,17 @@ class Config(unittest.TestCase):
         with open(os.path.join(HERE, "config.example.json")) as fh:
             self.assertEqual(ep.validate_config(json.load(fh)), [])
 
+    def test_example_marks_names_a_cdn_routes_by_host(self):
+        # review r2 (principal egress_proxy.py:497): the SNI check binds the TLS name only; Fastly routes by the
+        # encrypted Host header, so these names reach other sites there. The example must say so where it lists them.
+        fronted = ("pypi.org", "files.pythonhosted.org", "*.githubusercontent.com")
+        with open(os.path.join(HERE, "config.example.json")) as fh:
+            cfg = json.load(fh)
+        for c in cfg["clients"]:
+            for name in fronted:
+                if name in c["allow"]:
+                    self.assertIn(name, c.get("_routed_by_host_header", ""), c["name"])
+
     def test_schema_agrees_with_validator(self):
         with open(os.path.join(HERE, "config.schema.json")) as fh:
             schema = json.load(fh)
@@ -195,6 +208,67 @@ class Config(unittest.TestCase):
                 out.write("{}")
             self.assertEqual(ep.main(["--config", fh.name, "--check"]), 2)
         self.assertIn('"decision": "refuse"', buf.getvalue())
+
+
+def client_hello(sni=None, records=1, names=None, extra=b""):
+    """A minimal TLS 1.2/1.3-shaped ClientHello, optionally split over several records; extra = raw extensions
+    appended after the others."""
+    exts = b""
+    entries = [b"\x00" + len(n.encode()).to_bytes(2, "big") + n.encode() for n in (names or ([sni] if sni else []))]
+    if entries:
+        lst = b"".join(entries)
+        lst = len(lst).to_bytes(2, "big") + lst
+        exts += b"\x00\x00" + len(lst).to_bytes(2, "big") + lst
+    exts += b"\x00\x0b\x00\x02\x01\x00" + extra
+    body = b"\x03\x03" + bytes(32) + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + len(exts).to_bytes(2, "big") + exts
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    step = -(-len(hs) // records)
+    return b"".join(b"\x16\x03\x01" + len(c).to_bytes(2, "big") + c for c in (hs[i:i + step] for i in range(0, len(hs), step)))
+
+
+def real_client_hello(sni):
+    """The ClientHello Python's own TLS stack sends for server_hostname=sni."""
+    ctx = ssl.create_default_context()
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ctx.wrap_bio(inc, out, server_hostname=sni)
+    with contextlib.suppress(ssl.SSLWantReadError):
+        obj.do_handshake()
+    return out.read()
+
+
+class ClientHello(unittest.TestCase):
+    def test_real_client_hello(self):
+        data = real_client_hello("registry.npmjs.org")
+        self.assertEqual(ep.parse_client_hello(data + b"more"), ("registry.npmjs.org", len(data)))
+
+    def test_built_hellos(self):
+        self.assertEqual(ep.parse_client_hello(client_hello("a.example.com"))[0], "a.example.com")
+        self.assertEqual(ep.parse_client_hello(client_hello("a.example.com", records=3))[0], "a.example.com")
+        self.assertIsNone(ep.parse_client_hello(client_hello())[0])
+
+    def test_short_and_malformed(self):
+        h = client_hello("a.example.com", records=2)
+        for cut in (0, 3, 5, 20, len(h) - 1):
+            with self.assertRaises(ep._Short):
+                ep.parse_client_hello(h[:cut])
+        for bad in (b"GET / HTTP/1.1\r\n\r\n", b"SSH-2.0-OpenSSH\r\n", b"\x17\x03\x03\x00\x05hello",
+                    b"\x16\x03\x01\x00\x05\x02\x00\x00\x01\x00", client_hello(names=["a.test", "b.test"]),
+                    b"\x16\x03\x01\x00\x00"):
+            with self.assertRaises(ValueError):
+                ep.parse_client_hello(bad)
+
+    def test_duplicate_extension_refused(self):
+        # review r2 (lead N3): with two server_name extensions the proxy would read one name and the server another
+        def sni_ext(name):
+            entry = b"\x00" + len(name).to_bytes(2, "big") + name
+            lst = len(entry).to_bytes(2, "big") + entry
+            return b"\x00\x00" + len(lst).to_bytes(2, "big") + lst
+        for extra in (sni_ext(b"pastebin.com"), sni_ext(b"a.example.com"), b"\x00\x0b\x00\x02\x01\x00"):
+            with self.assertRaises(ValueError) as cm:
+                ep.parse_client_hello(client_hello("a.example.com", extra=extra))
+            self.assertIn("duplicate", str(cm.exception))
+        self.assertEqual(ep.parse_client_hello(client_hello("a.example.com", extra=b"\x00\x17\x00\x00"))[0],
+                         "a.example.com")
 
 
 class Upstream(threading.Thread):
@@ -268,15 +342,64 @@ class SocketTest(unittest.TestCase):
     def logs(self):
         return [json.loads(x) for x in self.log.getvalue().splitlines() if x.strip()]
 
+    def recv_all(self, s):
+        out = b""
+        while True:
+            try:
+                chunk = s.recv(65536)
+            except (socket.timeout, ConnectionResetError):
+                break
+            if not chunk:
+                break
+            out += chunk
+        return out
+
     def test_connect_allowed_tunnels_bytes(self):
         s, head = self.tunnel("allowed.test")
         self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
-        s.sendall(b"hello-tls")
-        self.assertEqual(s.recv(100), b"UPSTREAM:hello-tls")
+        hello = real_client_hello("allowed.test")
+        s.sendall(hello)
+        self.assertEqual(self.recv_all(s), b"UPSTREAM:" + hello)
         s.close()
         (rec,) = self.logs()
         self.assertEqual((rec["client"], rec["client_name"], rec["host"], rec["port"], rec["decision"], rec["method"]),
                          ("127.0.0.1", "local", "allowed.test", self.up.port, "allow", "CONNECT"))
+
+    def assert_tunnel_refused(self, host, first, reason_part):
+        s, head = self.tunnel(host)
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+        if first:
+            s.sendall(first)
+        else:
+            s.shutdown(socket.SHUT_WR)  # the client sends nothing and closes its side
+        self.assertEqual(self.recv_all(s), b"")  # closed, nothing relayed back
+        s.close()
+        self.assertEqual(b"".join(self.up.received), b"")  # and nothing reached the upstream
+        rec = self.logs()[-1]
+        self.assertEqual((rec["host"], rec["decision"]), (host, "refuse"))
+        self.assertIn(reason_part, rec["reason"])
+
+    def test_tunnel_for_an_allowed_name_cannot_carry_another_sites_tls(self):
+        # review (principal, egress_proxy.py:399): CONNECT registry.npmjs.org then a ClientHello for pastebin.com
+        self.assert_tunnel_refused("allowed.test", real_client_hello("pastebin.com"), "does not match the CONNECT host")
+        self.assert_tunnel_refused("allowed.test", client_hello("ALLOWED.test.evil"), "does not match")
+
+    def test_tunnel_without_a_client_hello_with_sni_is_refused(self):
+        self.assert_tunnel_refused("allowed.test", b"hello-tls", "did not start with a TLS ClientHello")
+        self.assert_tunnel_refused("allowed.test", client_hello(), "carries no SNI")
+        self.assert_tunnel_refused("allowed.test", None, "before a TLS ClientHello")
+
+    def test_sni_match_is_case_insensitive_and_hello_may_span_records_and_sends(self):
+        hello = client_hello("Allowed.Test.", records=3)
+        s, head = self.tunnel("allowed.test")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+        s.sendall(hello[:7])
+        time.sleep(0.05)
+        s.sendall(hello[7:])
+        got = self.recv_all(s)
+        s.close()
+        self.assertTrue(got.startswith(b"UPSTREAM:" + hello[:7]), got)
+        self.assertIn("sni Allowed.Test.", self.logs()[-1]["reason"])
 
     def test_connect_off_list_refused(self):
         out = self.send(("CONNECT denied.test:%d HTTP/1.1\r\n\r\n" % self.up.port).encode())
@@ -316,6 +439,8 @@ class SocketTest(unittest.TestCase):
 
     def test_every_request_is_audited_and_chain_verifies(self):
         s, _ = self.tunnel("allowed.test")
+        s.sendall(client_hello("allowed.test"))
+        self.recv_all(s)
         s.close()
         self.send(("CONNECT denied.test:%d HTTP/1.1\r\n\r\n" % self.up.port).encode())
         import importlib.util
@@ -342,13 +467,26 @@ class ObserveMode(SocketTest):
         self.use(block_private=False)
         s, head = self.tunnel("denied.test")
         self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
-        s.sendall(b"x")
-        self.assertEqual(s.recv(100), b"UPSTREAM:x")
+        hello = client_hello("denied.test")
+        s.sendall(hello)
+        self.assertEqual(self.recv_all(s), b"UPSTREAM:" + hello)
         s.close()
         recs = self.logs()
         self.assertEqual(recs[0]["decision"], "observe")
         self.assertIn("would refuse: host denied.test is not on the allowlist", recs[0]["reason"])
         self.assertEqual(recs[1]["decision"], "allow")
+
+    def test_sni_mismatch_passes_and_is_logged_as_observe(self):
+        self.use(block_private=False)
+        s, head = self.tunnel("allowed.test")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+        hello = client_hello("pastebin.com")
+        s.sendall(hello)
+        self.assertEqual(self.recv_all(s), b"UPSTREAM:" + hello)
+        s.close()
+        recs = self.logs()
+        self.assertEqual([r["decision"] for r in recs], ["observe", "allow"])
+        self.assertIn("would refuse: TLS ClientHello SNI 'pastebin.com' does not match", recs[0]["reason"])
 
     def test_off_list_port_passes_in_observe(self):
         self.use(block_private=False)

@@ -526,6 +526,18 @@ class CheckCommand(Base):
         self.assertEqual(gateway.check_config(self.example_cfg(), lines.append), 0, lines)
         self.assertTrue(any("actions: 8" in x for x in lines), lines)
 
+    def test_check_accepts_kubectl_describe_resources(self):
+        # review r3 (principal, actions.schema.json:454): the schema did not know describe_resources
+        with open(os.path.join(HERE, "actions.example.json")) as fh:
+            actions = json.load(fh)
+        actions["k8s.read"]["validate"]["kubectl"]["describe_resources"] = ["services", "nodes"]
+        put(self.d + "/describe.json", actions)
+        cfg, lines = dict(self.example_cfg(), actions=self.d + "/describe.json"), []
+        self.assertEqual(gateway.check_config(cfg, lines.append), 0, lines)
+        actions["k8s.read"]["validate"]["kubectl"]["describe_resources"] = [""]
+        put(self.d + "/describe.json", actions)
+        self.assertGreater(gateway.check_config(cfg, lines.append), 0)
+
     def test_loose_credential_mode_is_an_error(self):
         cfg = self.example_cfg()
         os.chmod(os.path.join(cfg["creds"], "sql-token"), 0o644)

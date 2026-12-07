@@ -241,15 +241,15 @@ exit 0''' % self.log)
         self.assertEqual(r.returncode, 0, r.stdout)
         c = self.calls()
         self.assertTrue(c[0].startswith("build --pull --iidfile"), c)
-        self.assertIn("BASE_TAG=v1.0.5", c[0])
-        self.assertIn("-t trinity-agent-base:v1.0.5-determinity", c[0])
-        self.assertIn("determinity-selftest trinity-agent-base:v1.0.5-determinity --strict", c[1])
+        self.assertIn("BASE_TAG=v1.1.0-rc1", c[0])
+        self.assertIn("-t trinity-agent-base:v1.1.0-rc1-determinity", c[0])
+        self.assertIn("determinity-selftest trinity-agent-base:v1.1.0-rc1-determinity --strict", c[1])
         self.assertIn("! command -v sudo", c[2])
         self.assertIn("image id: sha256:1111222233334444", r.stdout)
         self.assertFalse(any(x.startswith("tag ") for x in c))
 
     def test_local_base_image_is_not_pulled(self):
-        r = self.build("--base-image", "trinity-agent-base", "--base-tag", "v1.0.5")
+        r = self.build("--base-image", "trinity-agent-base", "--base-tag", "v1.1.0-rc1")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertTrue(self.calls()[0].startswith("build --iidfile"), self.calls())
 
@@ -280,7 +280,7 @@ exit 0''' % self.log)
         self.assertEqual(r.returncode, 0, r.stdout)
         tags = [x for x in self.calls() if x.startswith("tag ")]
         self.assertEqual(tags, ["tag trinity-agent-base:latest trinity-agent-base:stock-abcdefabcdef",
-                                "tag trinity-agent-base:v1.0.5-determinity trinity-agent-base:latest"])
+                                "tag trinity-agent-base:v1.1.0-rc1-determinity trinity-agent-base:latest"])
 
     def test_dry_run_runs_nothing(self):
         r = self.build("--dry-run", "--as-latest")
@@ -321,7 +321,7 @@ exit 0''' % self.log)
         r = self.build("--record", rec)
         self.assertEqual(r.returncode, 0, r.stdout)
         data = json.loads(slurp(rec))
-        self.assertEqual(data["base"], "ghcr.io/abilityai/trinity-agent-base:v1.0.5")
+        self.assertEqual(data["base"], "ghcr.io/abilityai/trinity-agent-base:v1.1.0-rc1")
         self.assertTrue(data["image_id"].startswith("sha256:"))
 
 

@@ -14,8 +14,8 @@ def patch_strings():
     src = h.slurp(PATCH)
     tag = re.search(r'^TAG = "(.*)"', src, re.M).group(1)
     # the failure lines the tests below feed to the checker must still be what the patch prints
-    for frag in ("upstream code changed, NOT applied (no match for: ", "does not compile (", "), NOT applied",
-                 "cannot read ", "; skipped", "already applied", "applied"):
+    for frag in ("target line missing, NOT applied (no single whole-line match for: ", "does not compile (",
+                 "), NOT applied", "cannot read ", "; NOT applied", "already applied", "applied"):
         assert frag in src, frag
     return tag
 
@@ -24,7 +24,7 @@ class CheckTests(unittest.TestCase):
     def setUp(self):
         self.root = h.make_root()
         self.addCleanup(shutil.rmtree, self.root, True)
-        h.install(self.root)
+        h.install(self.root, "--components", h.NO_UI_MARK)  # the ui-mark check: test_ui_mark.py
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
@@ -42,16 +42,23 @@ class CheckTests(unittest.TestCase):
         r = h.check(self.root, "--log", self.log("stuck-threshold patch: already applied"))
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def test_already_applied_by_preview_0010(self):
+        line = "stuck-threshold patch: already applied (upstream-preview patch 0010)"
+        self.assertIn("already applied (upstream-preview patch 0010)", h.slurp(PATCH))  # what the patch prints
+        r = h.check(self.root, "--log", self.log("trinity-backend  | " + line))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("PASS (%s)" % line, r.stdout)
+
     def test_compose_prefixed_line(self):
         r = h.check(self.root, "--log", self.log("trinity-backend  | stuck-threshold patch: already applied"))
         self.assertEqual(r.returncode, 0, r.stdout)
         r = h.check(self.root, "--log", self.log("backend-1  | stuck-threshold patch: applied"))
         self.assertEqual(r.returncode, 0, r.stdout)
 
-    def test_not_applied_upstream_changed(self):
+    def test_not_applied_target_missing(self):
         self.assertEqual(patch_strings(), "stuck-threshold patch:")
-        line = ("stuck-threshold patch: upstream code changed, NOT applied (no match for: "
-                "'    timeout: float = 10.0'); check whether upstream fixed it and remove this patch")
+        line = ("stuck-threshold patch: target line missing, NOT applied (no single whole-line match for: "
+                "'timeout: float = 10.0'); check whether upstream fixed it and remove this patch")
         r = h.check(self.root, "--log", self.log(line))
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("ALERT: stuck-threshold patch: backend reports", r.stdout)
@@ -64,16 +71,38 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
 
     def test_cannot_read_target(self):
-        line = "stuck-threshold patch: cannot read /app/services/monitoring_service.py: [Errno 2] x; skipped"
+        line = "stuck-threshold patch: cannot read /app/services/monitoring_service.py: [Errno 2] x; NOT applied"
         self.assertEqual(h.check(self.root, "--log", self.log(line)).returncode, 1)
 
     def test_applied_as_substring_is_not_a_pass(self):
         r = h.check(self.root, "--log", self.log("note: stuck-threshold patch: applied later", "x stuck-threshold patch: applied"))
         self.assertEqual(r.returncode, 1, r.stdout)
 
-    def test_ok_line_wins_over_earlier_failure(self):
-        r = h.check(self.root, "--log", self.log("stuck-threshold patch: upstream code changed, NOT applied (x)",
+    def test_ok_line_after_earlier_failure_passes(self):
+        r = h.check(self.root, "--log", self.log("stuck-threshold patch: target line missing, NOT applied (x)",
                                                  "stuck-threshold patch: already applied"))
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_failure_after_earlier_ok_line_is_an_alert(self):
+        # the last status line decides: a restart that failed after a good start is reported
+        r = h.check(self.root, "--log", self.log("stuck-threshold patch: applied",
+                                                 "backend-1  | stuck-threshold patch: target line missing, NOT applied (x)"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ALERT: stuck-threshold patch: backend reports: stuck-threshold patch: target line missing",
+                      r.stdout)
+
+    def test_traceback_after_the_latest_start_is_not_a_pass(self):
+        # an earlier start applied; the latest start died with a traceback and no status line
+        r = h.check(self.root, "--log", self.log("backend-1  | stuck-threshold patch: start",
+                                                 "backend-1  | stuck-threshold patch: applied",
+                                                 "backend-1  | stuck-threshold patch: start",
+                                                 "backend-1  | Traceback (most recent call last):",
+                                                 "backend-1  | PermissionError: [Errno 13] Permission denied"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertNotIn("PASS", r.stdout)
+        self.assertIn("ALERT: stuck-threshold patch: backend reports: no status line after the latest start", r.stdout)
+        # the same start with its status line passes
+        r = h.check(self.root, "--log", self.log("stuck-threshold patch: start", "stuck-threshold patch: applied"))
         self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_missing_line_and_missing_log(self):

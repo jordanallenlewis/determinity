@@ -130,10 +130,19 @@ def offered(item, response):
     return response is not None and response in values
 
 
+MATCH_KEYS = ("type", "priority", "agent", "title_regex", "min_age_minutes")
+
+
 def validate_rules(rules):
     for i, r in enumerate(rules):
         if r.get("verdict") not in VERDICTS or "name" not in r:
             raise ValueError(f"rule #{i}: needs name and verdict in {VERDICTS}")
+        match = r.get("match", {})
+        if not isinstance(match, dict):
+            raise ValueError(f"rule {r['name']}: match must be an object")
+        unknown = sorted(set(match) - set(MATCH_KEYS))
+        if unknown:  # an ignored key would make the rule match more items than written
+            raise ValueError(f"rule {r['name']}: unknown match key(s) {unknown}; known: {list(MATCH_KEYS)}")
         if r["verdict"] == "route" and r.get("to", "rule") not in ("rule", "admin"):
             raise ValueError(f"rule {r['name']}: route 'to' must be rule or admin")
         if r["verdict"] == "auto-resolve" and r.get("action", "cancel") not in ("cancel", "respond"):

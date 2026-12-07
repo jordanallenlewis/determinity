@@ -28,19 +28,42 @@ Rules (each has a test in test_gw_kubectl.py; the ids are stable so a refusal na
        A value-taking flag may not swallow a refused flag as its value.
   KR4  get and describe may not name a denied resource ("deny_resources", default secrets) in any form (secret,
        Secrets, secrets.v1, secret/name, pods,secrets), nor "all" or a wildcard.
-  KR5  data-carrying resources ("data_resources", default configmaps and cm): describe is refused and get may not
-       print them as json or yaml, so their values never leave the cluster; a table, wide or name listing is fine.
+  KR5  data-carrying resources ("data_resources", default configmaps and cm): describe is refused and get may print
+       them only as a table, -o wide or -o name, so their values never leave the cluster (json, yaml and every
+       projection are refused).
   KR6  no streaming: -f/--follow on logs and -w/--watch/--watch-only anywhere are refused.
   KR7  logs are capped: --tail at most "max_tail" (default 2000, appended when absent), --since at most
        "max_since" (default 24h, appended when absent); --tail=-1 and --since-time are refused.
-  KR8  output templates (-o jsonpath / jsonpath-as-json / go-template / template / custom-columns and --template)
-       may not reach value-carrying fields (env, envFrom, value, valueFrom, data, stringData, binaryData, args,
+  KR8  output formats are allowed by list: name, wide, json, yaml and the inline projections jsonpath=,
+       jsonpath-as-json= and custom-columns=. Everything else is refused: go-template and template (Go templates
+       can build a field name at run time, e.g. index . "\x65nv" or printf, so no scan of the text can bound
+       them), templatefile, every *-file form (kubectl would print any file the gateway can read), unknown
+       formats, the --template flag and --allow-missing-template-keys. The inline projections may not reach
+       value-carrying fields (env, envFrom, value, valueFrom, data, stringData, binaryData, args,
        command, annotations, secretKeyRef, configMapKeyRef, token, password, last-applied-configuration, plus
        "projection_deny"), may not use recursive descent (..) or member wildcards (.* or [*] applied to an object),
-       and may not read a template from a file (-o *-file). A value-only projection strips the key names that
-       redaction relies on.
-  KR9  output formats in "refuse_formats" (default: none; "yaml" is a good choice, json is filtered structurally)
-       are refused.
+       A value-only projection strips the key names that redaction relies on.
+       That word scan is only the first layer: no list of words can bound what a projection reaches, because a
+       projection that names a parent object (custom-columns=X:.spec, X:.spec.containers[*], X:.metadata,
+       jsonpath={.items[0].spec}, {@}) makes kubectl print everything under it, env included, in Go's map format,
+       which no redaction pattern matches. So every path in a jsonpath, jsonpath-as-json or custom-columns
+       expression, and in --sort-by, must parse in a narrow grammar (name segments, [n], [*], [a:b] and
+       [?(@.leaf op literal)] filters; {range}/{end} and "literal" blocks in jsonpath) and resolve, after a leading
+       items[...] and inside every range, to a scalar leaf on PROJECTION_LEAVES (metadata.name, status.phase,
+       spec.containers.image, ...). A path that stops at an object, uses @ or $ on its own, quotes a key or does
+       not parse is refused. -o json, which the gateway filters structurally (drop_fields, redaction), is the way
+       to read anything else. -o yaml is refused: drop_fields never sees it. A projection that fails at run time
+       (an index past the end, a missing key) makes kubectl print the whole object on stderr, so the gateway never
+       returns kubectl's stderr when it exits non-zero: the reply carries FAILED_STDERR instead (gateway.run_exec).
+  KR9  output formats in "refuse_formats" (default: none) are refused.
+  KR10 describe prints rendered text the gateway cannot filter by structure (the env of every container of pods
+       and of every pod template, annotations of every kind), so it is refused unless the policy lists the
+       resource type in "describe_resources" (default: none). The whole type is compared: a group- or
+       version-qualified spelling (services.serving.knative.dev, services.v1) is refused even when its plural is
+       listed. Pods and every kind that carries a pod template
+       (deployments, replicasets, statefulsets, daemonsets, jobs, cronjobs, replicationcontrollers, podtemplates),
+       secrets and configmaps can never be listed. A listed kind still prints its annotations: list only kinds
+       whose annotations hold nothing secret. Use get -o json (filtered) or events for pods.
 """
 import re
 
@@ -62,17 +85,72 @@ VALUE_LONG = frozenset({
     "--api-group", "--verbs", "--pod-running-timeout",
 })
 STREAM_LONG = frozenset({"--follow", "--watch", "--watch-only"})
-PROJECTION_FORMATS = ("jsonpath", "jsonpath-as-json", "go-template", "template", "custom-columns")
+PROJECTION_FORMATS = ("jsonpath", "jsonpath-as-json", "custom-columns")  # inline only: "<format>=<expression>"
+PLAIN_FORMATS = ("name", "wide", "json", "yaml")
+DATA_FORMATS = ("name", "wide")  # all a data-carrying resource may be printed as (KR5)
 PROJECTION_DENY = frozenset({"env", "envfrom", "value", "valuefrom", "data", "stringdata", "binarydata", "args",
                              "command", "annotations", "secretkeyref", "configmapkeyref", "token", "password",
                              "lastappliedconfiguration", "last-applied-configuration"})
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 DEFAULTS = {"deny_resources": ["secret", "secrets"], "data_resources": ["configmap", "configmaps", "cm"],
-            "max_tail": 2000, "max_since": "24h", "refuse_formats": []}
+            "max_tail": 2000, "max_since": "24h", "refuse_formats": [],
+            "describe_resources": []}
+# KR8: the scalar leaves a projection may print, as dotted paths relative to one object (list indexes and a
+# leading items[...] dropped). "x.*" allows any one name under x (a label key, a resource quantity).
+PROJECTION_LEAVES = frozenset({
+    "apiVersion", "kind", "type", "reason", "message", "count", "firstTimestamp", "lastTimestamp", "eventTime",
+    "reportingComponent", "source.component", "involvedObject.kind", "involvedObject.name",
+    "metadata.name", "metadata.namespace", "metadata.uid", "metadata.creationTimestamp",
+    "metadata.deletionTimestamp", "metadata.generation", "metadata.resourceVersion", "metadata.labels",
+    "metadata.labels.*", "metadata.ownerReferences.kind", "metadata.ownerReferences.name",
+    "spec.nodeName", "spec.replicas", "spec.schedule", "spec.suspend", "spec.serviceAccountName",
+    "spec.containers.name", "spec.containers.image", "spec.initContainers.name", "spec.initContainers.image",
+    "spec.template.spec.containers.name", "spec.template.spec.containers.image",
+    "spec.jobTemplate.spec.template.spec.containers.name", "spec.jobTemplate.spec.template.spec.containers.image",
+    "spec.type", "spec.clusterIP", "spec.ports.name", "spec.ports.port", "spec.ports.targetPort",
+    "spec.ports.nodePort", "spec.ports.protocol", "spec.unschedulable", "spec.storageClassName", "spec.volumeName",
+    "spec.resources.requests.storage", "spec.capacity.storage",
+    "status.phase", "status.reason", "status.message", "status.podIP", "status.hostIP", "status.startTime",
+    "status.qosClass", "status.conditions.type", "status.conditions.status", "status.conditions.reason",
+    "status.conditions.lastTransitionTime", "status.containerStatuses.name", "status.containerStatuses.ready",
+    "status.containerStatuses.started", "status.containerStatuses.restartCount", "status.containerStatuses.image",
+    "status.containerStatuses.imageID", "status.containerStatuses.state.waiting.reason",
+    "status.containerStatuses.state.terminated.reason", "status.containerStatuses.state.terminated.exitCode",
+    "status.containerStatuses.lastState.terminated.reason",
+    "status.containerStatuses.lastState.terminated.exitCode", "status.initContainerStatuses.name",
+    "status.initContainerStatuses.ready", "status.initContainerStatuses.restartCount",
+    "status.replicas", "status.readyReplicas", "status.availableReplicas", "status.updatedReplicas",
+    "status.unavailableReplicas", "status.observedGeneration", "status.active", "status.succeeded",
+    "status.failed", "status.completionTime", "status.lastScheduleTime", "status.nodeInfo.kubeletVersion",
+    "status.addresses.type", "status.addresses.address", "status.capacity.*", "status.allocatable.*",
+    "status.loadBalancer.ingress.ip", "status.loadBalancer.ingress.hostname",
+})
+# KR10: kinds whose describe output prints container env (pods and every pod template); never describable
+POD_KINDS = frozenset({
+    "pod", "pods", "po", "deployment", "deployments", "deploy", "replicaset", "replicasets", "rs", "statefulset",
+    "statefulsets", "sts", "daemonset", "daemonsets", "ds", "job", "jobs", "cronjob", "cronjobs", "cj",
+    "replicationcontroller", "replicationcontrollers", "rc", "podtemplate", "podtemplates"})
+_SEG = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+_INDEX = re.compile(r"\*|-?\d+|-?\d*:-?\d*(?::-?\d+)?")
+_LIT = r"(?:\"[^\"\\{}\[\]()]*\"|'[^'\\{}\[\]()]*'|-?\d+(?:\.\d+)?|true|false)"
+_FILTER = re.compile(r"\?\(\s*@((?:\.[A-Za-z_][A-Za-z0-9_-]*)+)\s*(?:==|!=|<=|>=|<|>)\s*" + _LIT + r"\s*\)")
+_STRING_BLOCK = re.compile(r"\"[^\"{}]*\"|'[^'{}]*'")
 
 
 class KubectlPolicyError(ValueError):
     pass
+
+
+# A k8s.read call whose kubectl exits non-zero answers with this text instead of kubectl's stderr (gateway.run_exec).
+FAILED_STDERR = ("kubectl failed; its error text is withheld because it can carry object contents. Check the "
+                 "command (a projection path that does not resolve on every object fails), or read with -o json.")
+TEMPLATE_DUMP_MARK = "Printing more information for debugging the template"
+
+
+def cut_template_dump(text):
+    """kubectl's stderr up to its template-debug dump (the full object given to the jsonpath engine)."""
+    i = text.find(TEMPLATE_DUMP_MARK)
+    return text if i < 0 else text[:i]
 
 
 def _err(rule, msg):
@@ -88,7 +166,8 @@ def parse_duration_s(text):
 
 
 def _name(tok):
-    return tok.split("=", 1)[0].lower()
+    # kubectl's flag parser reads "_" as "-" (--cache_dir is --cache-dir), so every rule sees one spelling
+    return tok.split("=", 1)[0].lower().replace("_", "-")
 
 
 def _forbidden_long(name):
@@ -185,13 +264,25 @@ def _outputs(flags):
 def check_projection(flags, extra_deny=()):
     deny = PROJECTION_DENY | {str(x).lower() for x in extra_deny}
     exprs = []
+    if any(f == "--template" for f, _ in flags):
+        raise _err("KR8", "--template is not allowed; use -o jsonpath=<expr> or -o custom-columns=<spec>")
+    if any(f == "--allow-missing-template-keys" for f, _ in flags):
+        raise _err("KR8", "--allow-missing-template-keys is not allowed; a missing key prints empty by default")
     for v in _outputs(flags):
-        fmt, _, rest = v.partition("=")
-        if fmt.lower().endswith("-file"):
-            raise _err("KR8", "-o %s reads a template file; give the template inline" % fmt)
-        if fmt.lower() in PROJECTION_FORMATS:
+        fmt, eq, rest = v.partition("=")
+        f = fmt.lower()
+        if f in PLAIN_FORMATS and not eq:
+            continue
+        if f in PROJECTION_FORMATS and eq:
             exprs.append(rest)
-    exprs += [v for f, v in flags if f == "--template" and v]
+            continue
+        if f.endswith("-file") or f == "templatefile":
+            raise _err("KR8", "-o %s reads a template file; give a jsonpath or custom-columns projection inline" % fmt[:40])
+        if f in ("go-template", "template"):
+            raise _err("KR8", "-o %s is not allowed: a Go template can build field names at run time, so it cannot be "
+                              "checked; use -o jsonpath=<expr> or -o custom-columns=<spec>" % fmt[:40])
+        raise _err("KR8", "-o %s is not an allowed output format (%s, or %s inline)" % (
+            v[:40], ", ".join(PLAIN_FORMATS), "=, ".join(PROJECTION_FORMATS) + "="))
     for e in exprs:
         bad = sorted({w.lower() for w in IDENT.findall(e or "")} & deny)
         if bad:
@@ -203,6 +294,126 @@ def check_projection(flags, extra_deny=()):
                 re.search(r"(?<![A-Za-z0-9_])\[\s*\*\s*\]", e):
             raise _err("KR8", "a member wildcard (.* or [*] not directly after a list field name) in an output "
                               "template is not allowed")
+
+
+def _parse_path(text):
+    """One path in the narrow grammar KR8 accepts: [.]name then .name, [n], [*], [a:b] or [?(@.a.b op literal)].
+    Returns (names, indexed, filters): the field names in order, whether each was indexed, and each filter's field
+    as a full list of names. Anything else (@ or $ on its own, quoted keys, unions, escapes, ..) is refused."""
+    s = text.strip()
+    if s.startswith("."):
+        s = s[1:]
+    names, indexed, filters, i = [], [], [], 0
+    while True:
+        m = _SEG.match(s, i)
+        if not m:
+            raise _err("KR8", "the output path %r is not in the form .name.name[n] the gateway can check" % text[:80])
+        names.append(m.group())
+        indexed.append(False)
+        i = m.end()
+        while i < len(s) and s[i] == "[":
+            j = s.find("]", i)
+            if j < 0:
+                raise _err("KR8", "the output path %r has an unclosed [" % text[:80])
+            inner = s[i + 1:j].strip()
+            fm = _FILTER.fullmatch(inner)
+            if fm:
+                filters.append(list(names) + fm.group(1)[1:].split("."))
+            elif not _INDEX.fullmatch(inner):
+                raise _err("KR8", "the output path %r uses [%s]; only [n], [*], [a:b] and [?(@.field op value)] are "
+                                  "allowed" % (text[:80], inner[:40]))
+            indexed[-1] = True
+            i = j + 1
+        if i == len(s):
+            return names, indexed, filters
+        if s[i] != ".":
+            raise _err("KR8", "the output path %r is not in the form .name.name[n] the gateway can check" % text[:80])
+        i += 1
+
+
+def _strip_items(names, indexed):
+    # a list (get pods) is {"items": [...]}: items[...] is one object, so paths below it are object paths
+    if names and names[0] == "items" and indexed[0]:
+        return names[1:]
+    return names
+
+
+def _check_leaf(path, what):
+    dotted = ".".join(path)
+    if dotted in PROJECTION_LEAVES or (len(path) > 1 and ".".join(path[:-1]) + ".*" in PROJECTION_LEAVES):
+        return
+    raise _err("KR8", "%s reaches %r, which is not a scalar field the gateway lets a projection print (a parent "
+                      "object prints everything under it, env and args included); name leaf fields such as "
+                      "metadata.name or status.phase, or use -o json, which is filtered" % (what, dotted or "."))
+
+
+def _check_path(text, what, base=None, strip=True):
+    """KR8 leaf check of one path; returns its full names (for a range base)."""
+    names, indexed, filters = _parse_path(text)
+    pre = list(base or [])
+    if strip:
+        names = _strip_items(names, indexed)
+        filters = [_strip_items(f, [indexed[0]] + [False] * (len(f) - 1)) for f in filters]
+    for f in filters:
+        _check_leaf(pre + f, what + " (filter)")
+    return pre + names
+
+
+def _jsonpath_paths(expr, what):
+    stack, i = [[]], 0
+    while i < len(expr):
+        c = expr[i]
+        if c == "}":
+            raise _err("KR8", "%s has an unmatched }" % what)
+        if c != "{":
+            i += 1
+            continue
+        j = expr.find("}", i)
+        if j < 0:
+            raise _err("KR8", "%s has an unclosed {" % what)
+        body, i = expr[i + 1:j].strip(), j + 1
+        if _STRING_BLOCK.fullmatch(body):
+            continue
+        if body == "end":
+            if len(stack) == 1:
+                raise _err("KR8", "%s has {end} without {range}" % what)
+            stack.pop()
+            continue
+        m = re.fullmatch(r"range\s+(.+)", body, re.S)
+        full = _check_path(m.group(1) if m else body, what, stack[-1], strip=len(stack) == 1)
+        if m:
+            stack.append(full)
+        else:
+            _check_leaf(full, what)
+    if len(stack) != 1:
+        raise _err("KR8", "%s has {range} without {end}" % what)
+
+
+def check_projection_paths(flags):
+    """KR8, second layer: every projected or sorted path resolves to a scalar leaf on PROJECTION_LEAVES."""
+    for v in _outputs(flags):
+        fmt, eq, rest = v.partition("=")
+        f = fmt.lower()
+        if f in ("jsonpath", "jsonpath-as-json") and eq:
+            _jsonpath_paths(rest, "-o %s" % f)
+        elif f == "custom-columns" and eq:
+            for col in rest.split(","):
+                head, colon, path = col.partition(":")
+                if not colon or not head.strip():
+                    raise _err("KR8", "custom-columns needs HEADER:.path entries (got %r)" % col[:60])
+                path = path.strip()
+                if path.startswith("{") and path.endswith("}"):
+                    path = path[1:-1]
+                _check_leaf(_check_path(path, "custom-columns", strip=False), "custom-columns")
+        elif f == "yaml" and not eq:
+            raise _err("KR8", "-o yaml is not allowed: the gateway filters json by structure (drop_fields), never "
+                              "yaml; use -o json")
+    for fl, v in flags:
+        if fl == "--sort-by" and v is not None:
+            path = v.strip()
+            if path.startswith("{") and path.endswith("}"):
+                path = path[1:-1]
+            _check_leaf(_check_path(path, "--sort-by", strip=False), "--sort-by")
 
 
 def _logs_caps(flags, policy):
@@ -252,17 +463,30 @@ def check_command(cmd, policy=None):
                 raise _err("KR4", "%s are never read through this action" % base)
             if base == "all":
                 raise _err("KR4", "'all' is not allowed; name the resource types")
-        if any(base in data for _, base in _kinds(pos)):
-            if verb == "describe":
-                raise _err("KR5", "describe prints the values of %s; list them with get instead" % "/".join(sorted(data)))
-            for v in _outputs(flags):
-                if v.partition("=")[0].lower() in ("json", "yaml"):
-                    raise _err("KR5", "-o %s would print the values of a data-carrying resource" % v.partition("=")[0])
+        if verb == "describe" and any(base in data for _, base in _kinds(pos)):
+            raise _err("KR5", "describe prints the values of %s; list them with get instead" % "/".join(sorted(data)))
+        if verb == "describe":
+            allowed = {r.lower() for r in policy.get("describe_resources", DEFAULTS["describe_resources"])} - POD_KINDS
+            # kubectl describe TYPE[,TYPE] NAME... or TYPE/NAME...: names after a bare type are not types
+            # the whole type, not the part before the first dot: services.serving.knative.dev is not services
+            kinds = [item.split("/", 1)[0] for item, _ in _kinds(pos if any("/" in p for p in pos) else pos[:1])]
+            if not kinds:
+                raise _err("KR10", "describe needs a resource type")
+            for base in kinds:
+                if base not in allowed:
+                    raise _err("KR10", "describe %s prints text the gateway cannot filter (container env, annotations); "
+                                       "use get -o json, which is filtered, or events" % base[:40])
     check_projection(flags, policy.get("projection_deny", ()))
+    if verb in ("get", "describe") and any(base in data for _, base in _kinds(pos)):
+        for v in _outputs(flags):
+            if v.lower() not in DATA_FORMATS:
+                raise _err("KR5", "-o %s would print the values of a data-carrying resource; use -o name or -o wide"
+                           % v.partition("=")[0][:40])
     refused = {f.lower() for f in policy.get("refuse_formats", DEFAULTS["refuse_formats"])}
     for v in _outputs(flags):
         if v.partition("=")[0].lower() in refused:
             raise _err("KR9", "-o %s is refused by this action; use json (filtered structurally)" % v.partition("=")[0])
+    check_projection_paths(flags)
     extra = _logs_caps(flags, policy) if verb == "logs" else []
     return list(cmd) + extra
 
@@ -286,13 +510,22 @@ def validate_policy(policy, action):
     if not isinstance(policy, dict):
         raise ValueError("kubectl policy must be an object")
     known = {"targets", "verbs", "deny_resources", "data_resources", "max_tail", "max_since", "refuse_formats",
-             "projection_deny", "command_param", "context_param", "namespace_param", "_comment"}
+             "projection_deny", "describe_resources", "command_param", "context_param", "namespace_param", "_comment"}
     extra = set(policy) - known
     if extra:
         raise ValueError("kubectl policy: unknown keys %s" % ", ".join(sorted(extra)))
     for v in policy.get("verbs") or []:
         if v not in READ_VERBS:
             raise ValueError("kubectl policy: %r is not a read verb (%s)" % (v, ", ".join(READ_VERBS)))
+    describable = policy.get("describe_resources") or []
+    if not isinstance(describable, list) or not all(isinstance(r, str) and r for r in describable):
+        raise ValueError("kubectl policy: describe_resources must be a list of resource types")
+    never = POD_KINDS | set(DEFAULTS["deny_resources"]) | set(DEFAULTS["data_resources"]) | {"all"}
+    never |= {str(r).lower() for r in policy.get("deny_resources", []) + policy.get("data_resources", [])}
+    for r in describable:
+        if r.lower() in never or "*" in r or not re.fullmatch(r"[a-z0-9-]+", r.lower()):
+            raise ValueError("kubectl policy: describe_resources cannot list %r (describe of pods, pod templates, "
+                             "secrets and configmaps prints values the gateway cannot filter)" % r)
     if action.get("type") != "exec":
         raise ValueError("kubectl policy applies to exec actions only")
     params = action.get("params", {})

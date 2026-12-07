@@ -74,8 +74,22 @@ one, use a single bridge-wide entry and keep per-agent differences in the gatewa
 
 ## Limits
 
-- It sees host names, not content: TLS is tunnelled, not inspected. An allowed host that relays arbitrary data
-  (a paste site, a generic object store) is an exfiltration path; keep such hosts off the list.
+- It sees host names, not content: TLS is tunnelled, not decrypted. A CONNECT tunnel must open with a TLS
+  ClientHello whose SNI is the CONNECT host; anything else over CONNECT (plain TCP, SSH, a ClientHello without SNI
+  or with another SNI) is refused. That binds the TLS name, not the site the tunnel reaches. The HTTP `Host`
+  header travels encrypted inside the tunnel, so the proxy cannot see or check it, and a CDN that routes by `Host`
+  serves its other customers through a tunnel opened for an allowed name. Fastly does this for every customer that
+  has not turned on its own SNI/Host check: through `pypi.org` or `files.pythonhosted.org`, a request with
+  `Host: www.reddit.com` reaches Reddit. Cloudflare refuses a `Host` that differs from the SNI. The same holds for
+  Encrypted Client Hello: the proxy checks the outer name only, so a ClientHello whose outer name is the allowed
+  host and whose encrypted inner name is another site on the same front passes. (ECH is not refused as such:
+  Chrome sends a placeholder ECH extension in every handshake.) So an allowed name on such a CDN is a route to the
+  other sites behind it. `config.example.json` marks its Fastly-fronted names (`pypi.org`,
+  `files.pythonhosted.org`, `*.githubusercontent.com`); where the list must bound where data can go, serve those
+  from an internal mirror and drop them. Closing this in the proxy would take TLS interception, which it does not
+  do.
+- An allowed host that relays arbitrary data (a paste site, a generic object store) is still an exfiltration path;
+  keep such hosts off the list.
 - A tool that ignores `HTTPS_PROXY` simply fails (the firewall drops direct connections); that is the intent.
 
 ## Undo

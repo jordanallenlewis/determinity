@@ -5,11 +5,13 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
+from unittest import mock
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -300,6 +302,64 @@ class Apply(unittest.TestCase):
         self.assertTrue(self.calls[0][0].endswith("determinity-panic"))
         self.assertEqual(self.calls[1][:2], ["systemctl", "start"])
 
+    def test_apply_never_writes_through_a_link_in_the_state_dir(self):
+        # review H1: the state dir is the panel uid's; a link planted under the old temp name, or in place of
+        # applied.json, must not make root write (or chmod) the link's target
+        state = self.root + "/var/lib/determinity-panel"
+        victim = self.root + "/victim"
+        with open(victim, "w") as fh:
+            fh.write("SECRET")
+        os.chmod(victim, 0o600)
+        os.symlink(victim, state + "/applied.json.panel-tmp")
+        wjson(state + "/applied.json", {"values": {}, "results": {"a /var/lib/determinity-panel/evil.so b": 1}})
+        self.request("apply", {"gateway_writes": "off"}, keys=[])
+        out = self.applier().process()
+        self.assertTrue(all(o["ok"] for o in out), out)
+        self.assertEqual(open(victim).read(), "SECRET")
+        self.assertEqual(os.stat(victim).st_mode & 0o777, 0o600)
+        applied = json.load(open(state + "/applied.json"))
+        self.assertNotIn("a /var/lib/determinity-panel/evil.so b", applied["results"])  # unknown keys are dropped
+        # a link in place of applied.json is replaced, not followed
+        os.symlink(victim, state + "/applied.json.new")
+        os.replace(state + "/applied.json.new", state + "/applied.json")
+        self.request("apply", {"gateway_writes": "off"}, keys=[])
+        self.applier().process()
+        self.assertEqual(open(victim).read(), "SECRET")
+        self.assertFalse(os.path.islink(state + "/applied.json"))
+        self.assertEqual([n for n in os.listdir(state) if n.endswith(".panel-tmp") and not os.path.islink(state + "/" + n)], [])
+
+    def test_apply_does_not_read_desired_through_a_link(self):
+        state = self.root + "/var/lib/determinity-panel"
+        wjson(self.root + "/host-file.json", {"values": {"gateway_writes": "off"}})
+        os.symlink(self.root + "/host-file.json", state + "/desired.json")
+        self.request("apply")
+        self.assertEqual(self.applier().process(), [])
+        self.assertFalse(os.path.exists(self.root + "/etc/determinity/gateway.disable"))
+
+    def test_apply_rechecks_values_against_the_panel_schema(self):
+        # review M4: desired.json is panel-writable, so the root applier checks each value itself
+        self.request("apply", {"egress_mode": "bogus", "attest_every_minutes": -5, "gateway_writes": "maybe",
+                               "nav_subtitle": "x" * 41})
+        out = self.applier().process()
+        self.assertEqual(len(out), 4)
+        self.assertFalse(any(o["ok"] for o in out), out)
+        self.assertEqual(json.load(open(self.root + "/etc/determinity/egress-proxy/config.json"))["mode"], "observe")
+        self.assertFalse(os.path.exists(self.root + apply_mod.TIMER_DROPIN))
+        self.assertEqual(self.calls, [])
+        for k, rule in dp.SCHEMA.items():  # the applier's copy matches the panel's schema at the edges
+            if rule["type"] == "integer":
+                for v, want in ((rule["minimum"], True), (rule["maximum"], True), (rule["minimum"] - 1, False),
+                                (rule["maximum"] + 1, False), (True, False), ("30", False)):
+                    self.assertEqual(apply_mod.Applier.check_value(k, v), want, (k, v))
+            elif "enum" in rule:
+                for v in rule["enum"]:
+                    self.assertTrue(apply_mod.Applier.check_value(k, v), (k, v))
+                self.assertFalse(apply_mod.Applier.check_value(k, "other"))
+            else:
+                self.assertTrue(apply_mod.Applier.check_value(k, "a" * rule["maxLength"]))
+                self.assertFalse(apply_mod.Applier.check_value(k, "a" * (rule["maxLength"] + 1)))
+                self.assertFalse(apply_mod.Applier.check_value(k, "a\nb"))
+
     def test_init_creates_token_and_trinity_copy(self):
         manifest = os.path.join(HERE, "addon-manifest.json")
         steps = self.applier().init("/etc/trinity/addons.d", manifest)
@@ -308,9 +368,54 @@ class Apply(unittest.TestCase):
         self.assertEqual(open(self.root + "/etc/trinity/addons.d/determinity.token").read().strip(), tok)
         self.assertEqual(oct(os.stat(self.root + apply_mod.TOKEN).st_mode & 0o777), "0o600")
         self.assertTrue(os.path.exists(self.root + "/etc/trinity/addons.d/determinity.json"))
+        self.assertEqual(oct(os.stat(self.root + "/etc/trinity/addons.d/determinity.token").st_mode & 0o777), "0o400")
         self.applier().init("/etc/trinity/addons.d", manifest)  # a second run keeps the token
         self.assertEqual(open(self.root + apply_mod.TOKEN).read().strip(), tok)
         self.assertTrue(any("token created" in s for s in steps))
+
+    def test_init_never_chmods_or_chowns_through_a_link_in_the_state_dir(self):
+        # review r2 (lead N1, principal determinity-panel-apply:303): the panel uid owns the state dir and can put
+        # a link in place of requests/; a re-run of --init must not make the link's target 0750 / uid 10003
+        manifest = os.path.join(HERE, "addon-manifest.json")
+        state = self.root + "/var/lib/determinity-panel"
+        victim = self.root + "/etc/shadowdir"
+        os.makedirs(victim)
+        os.chmod(victim, 0o700)
+        os.rmdir(state + "/requests")
+        os.symlink(victim, state + "/requests")
+        chowned = []
+        with mock.patch.object(apply_mod.os, "chown", lambda p, u, g, **kw: chowned.append(p)):
+            with self.assertRaises(SystemExit) as cm:
+                self.applier().init("/etc/trinity/addons.d", manifest)
+        self.assertIn("link or not a directory", str(cm.exception))
+        self.assertEqual(oct(os.stat(victim).st_mode & 0o777), "0o700")
+        self.assertTrue(os.path.islink(state + "/requests"))
+        self.assertFalse([p for p in chowned if not isinstance(p, int) and os.path.realpath(str(p)) == victim])
+        self.assertFalse(os.path.exists(self.root + apply_mod.TOKEN))  # stops before anything else
+        os.unlink(state + "/requests")
+        with open(state + "/requests", "w") as fh:  # a file in place of the directory is refused the same way
+            fh.write("x")
+        with self.assertRaises(SystemExit):
+            self.applier().init("/etc/trinity/addons.d", manifest)
+        os.unlink(state + "/requests")
+        os.chmod(state, 0o700)
+        self.applier().init("/etc/trinity/addons.d", manifest)  # a missing requests/ is created, both 0750
+        for d in (state, state + "/requests"):
+            self.assertTrue(stat.S_ISDIR(os.lstat(d).st_mode))
+            self.assertEqual(oct(os.stat(d).st_mode & 0o777), "0o750")
+
+    def test_init_creates_the_trinity_token_copy_0400_from_the_start(self):
+        # review r2 (lead N2): the final mode is set again later, so pin the mode the temp file is created with
+        seen = []
+        real_chmod = os.chmod
+
+        def spy(path, mode, *a, **kw):
+            if isinstance(path, str) and path.endswith("determinity.token.tmp"):
+                seen.append(os.stat(path).st_mode & 0o777)
+            return real_chmod(path, mode, *a, **kw)
+        with mock.patch.object(apply_mod.os, "chmod", spy):
+            self.applier().init("/etc/trinity/addons.d", os.path.join(HERE, "addon-manifest.json"))
+        self.assertEqual(seen, [0o400])
 
 
 class Manifest(unittest.TestCase):

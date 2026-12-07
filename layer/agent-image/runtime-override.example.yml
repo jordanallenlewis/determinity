@@ -18,7 +18,7 @@
 # Usage in your own compose file:
 #   services:
 #     my-agent:
-#       image: trinity-agent-base:v1.0.5-determinity
+#       image: trinity-agent-base:v1.1.0-rc1-determinity
 #       <<: *determinity-agent-runtime
 
 x-determinity-agent-runtime: &determinity-agent-runtime
@@ -50,4 +50,4 @@ x-determinity-agent-runtime: &determinity-agent-runtime
 #     --tmpfs /tmp:rw,noexec,nosuid --tmpfs /var/lib/trinity:rw,uid=1000,gid=1000 \
 #     --tmpfs /workspace:rw,uid=1000,gid=1000 --tmpfs /data:rw,uid=1000,gid=1000 --tmpfs /logs:rw,uid=1000,gid=1000 \
 #     -v agent-home:/home/developer -e TMPDIR=/home/developer/.tmp \
-#     --entrypoint /usr/local/bin/determinity-selftest trinity-agent-base:v1.0.5-determinity --strict
+#     --entrypoint /usr/local/bin/determinity-selftest trinity-agent-base:v1.1.0-rc1-determinity --strict

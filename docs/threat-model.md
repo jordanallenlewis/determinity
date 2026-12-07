@@ -69,7 +69,7 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 | Get a credential back in an answer (an upstream that echoes it, a kubeconfig printed by a CLI) | gateway (response filter) | the gateway masks every credential it holds for the action and credential-shaped values | attempt 6 and 9 |
 | Use a stolen gateway token from another container | gateway (identity) | `GATEWAY_IDENTITY=token+source_ip`: the token only works from the agent's registered address | `test_gateway_v2.py` (identity) |
 | Flood an upstream or the approval queue | gateway | per-action, per-agent and per-agent-action rate limits; plans per hour | `test_gateway_v2.py` (Rates) |
-| Send data to an arbitrary host | egress proxy + firewall v2 | name allowlist per client, IP literals refused, private resolution refused | attempt 2; proxy log of refused hosts |
+| Send data to an arbitrary host | egress proxy + firewall v2 | name allowlist per client, IP literals refused, private resolution refused, a tunnel's TLS SNI must be its CONNECT host; not stopped: another site behind an allowed name on a CDN that routes by `Host` (residual risks) | attempt 2; proxy log of refused hosts |
 | Reach the LAN, VPN peers, cloud metadata | firewall v2 + proxy | default-deny; proxy refuses names resolving to private/link-local | `determinity-firewall status`; proxy `private address` refusals |
 | Use IPv6 around IPv4 rules | firewall v2 | every IPv6 packet in/out of the bridge dropped | nft `iifname ... ipv6 drop` rules |
 | Edit or delete the record of what it did | audit | logs live on the host; hash chain; off-host copy | attempt 4; `determinity-audit-verify --anchor` |
@@ -81,6 +81,12 @@ Out of scope: an attacker with root on the host, a malicious Trinity administrat
 - **Allowed hosts as channels.** The proxy sees names, not content. Anything allowed (including the model API) can
   carry data out. Keep the list short; prefer hosts that cannot store arbitrary data for later retrieval. The model
   gateway records who sent how much to which model, not what was sent.
+- **CDN fronting behind an allowed name.** The proxy checks the TLS SNI of a tunnel, not the HTTP `Host` header,
+  which is encrypted. A CDN that routes by `Host` (Fastly, for customers without its SNI/Host check) serves its other
+  sites through a tunnel opened for an allowed name: `Host: www.reddit.com` through `pypi.org` reaches Reddit. ECH
+  with the allowed name as its outer name does the same. The example's Fastly-fronted names (`pypi.org`,
+  `files.pythonhosted.org`, `*.githubusercontent.com`) are marked in `config.example.json`; where egress must be
+  bounded, use internal mirrors instead. Closing it in the proxy would need TLS interception.
 - **Model budgets overshoot under concurrency.** A budget is checked before a request and charged after it; parallel
   requests can exceed it by their combined size. Usage that cannot be parsed is charged the request's `max_tokens`.
 - **Stock agent image.** Without the hardened image's policy env, an agent can turn Bedrock mode off; it then reaches
