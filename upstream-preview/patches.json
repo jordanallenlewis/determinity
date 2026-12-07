@@ -22,6 +22,11 @@
    "title": "Runtime switch for existing agents with shared Codex auth"
   },
   {
+   "file": "0021-codex-shared-auth-one-refresher.patch",
+   "upstream_status": "draft",
+   "title": "One host-side refresher owns the shared Codex login"
+  },
+  {
    "file": "0200-g1a-drag-release-cancel.patch",
    "upstream_status": "draft",
    "title": "A grid drag ends cleanly when the browser takes the release away"
