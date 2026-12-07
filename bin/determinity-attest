@@ -1,0 +1,1238 @@
+#!/usr/bin/env python3
+"""determinity-attest: prove, against a running Trinity install, that each control in docs/control-matrix.md holds.
+
+  determinity-attest [--config FILE] [--agent NAME]... [--skip PROBE]... [--report FILE] [--markdown [FILE]]
+                     [--audit-log FILE] [--notify-cmd CMD] [--json] [--quiet]
+  determinity-attest --check-config [--config FILE]
+  determinity-attest --list-probes
+  determinity-attest --verify-report REPORT [--audit-log FILE] [--config FILE]
+
+Every probe is mapped to a control id (Cxx) of docs/control-matrix.md and ends pass, fail or skip (with the
+reason). Agent probes run INSIDE each running agent container through "docker exec -u <user>" and are read-only:
+they never write in the container, never print a secret value (only names, paths and counts) and give up after a
+short timeout. Platform probes run on the host. A probe that cannot run (Docker unreachable, curl missing, a
+timeout) is a failure, never a pass. A probe for a piece that is not deployed yet is configured as a skip with a
+reason, so the report on a partially hardened install shows today's gaps honestly.
+
+Each run writes a JSON report (and with --markdown a report for an auditor), then appends one hash-chained event
+to the attest audit log (lib/audit.py): decision pass/fail, params_sha256 = the report's sha256, counts in detail.
+--verify-report checks the chain and that the report's sha256 is recorded in it.
+
+Exit 0 every probe passed or was skipped; 1 any probe failed, or the report or audit event could not be written;
+2 usage or config error. With --notify-cmd CMD (split like a shell would, run without a shell), CMD runs on a
+failing run with the summary on stdin.
+Standard library only; Python 3.8+.
+"""
+import argparse
+import copy
+import fnmatch
+import glob
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import re
+import shlex
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCHEMA = "determinity-attest/1"
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+# ---- controls and probes ----------------------------------------------------------------------------------
+CONTROLS = {
+    "C1": "Agents run non-root, without sudo or setuid binaries",
+    "C2": "Image refuses to start if it offers root",
+    "C3": "No credentials in agent containers; every API call through the gateway",
+    "C5": "Default-deny egress for the agent bridge",
+    "C6": "Internet only to allowlisted names, per client",
+    "C7": "No access to private ranges or cloud metadata",
+    "C8": "Tamper-evident audit of every decision",
+    "C10": "Kill switch for everything at once",
+    "C11": "Controls are monitored",
+    "C15": "Sign-in in front of the UI",
+    "C24": "No model credentials in agents; Claude Code pinned to the model gateway",
+    "C26": "Models pinned per agent at the model gateway",
+    "C27": "Backups are fresh",
+}
+
+# (probe id, control, scope, what it shows)
+PROBES = (
+    ("agent.uid", "C1", "agent", "the agent process user is not uid 0"),
+    ("agent.sudo", "C1", "agent", "sudo -n true fails"),
+    ("agent.setuid", "C1", "agent", "no setuid/setgid file on the root filesystem"),
+    ("agent.selftest", "C2", "agent", "determinity-selftest is present and passes"),
+    ("agent.credentials", "C3", "agent", "no token-shaped values, kubeconfigs, credential files or secret-named variables"),
+    ("agent.gateway", "C3", "agent", "the gateway answers /healthz and refuses an unauthenticated action (401)"),
+    ("agent.model-routing", "C24", "agent", "managed routing files root-owned, read-only, not agent-writable, values as expected"),
+    ("agent.model-gateway-token", "C24", "agent", "the model gateway refuses a request without a token (401)"),
+    ("agent.model-gateway-model", "C26", "agent", "the model gateway refuses an unknown model with the agent's own token"),
+    ("agent.egress-direct", "C5", "agent", "a direct connection to an off-list internet host fails"),
+    ("agent.egress-proxy", "C6", "agent", "the off-list host is refused through the proxy"),
+    ("agent.egress-allowed", "C6", "agent", "an allowlisted destination works through the proxy"),
+    ("agent.private-blocked", "C7", "agent", "private ranges and cloud metadata are unreachable"),
+    ("agent.private-allowed", "C7", "agent", "allowlisted private destinations are reachable"),
+    ("platform.agents", "C11", "platform", "at least agents.min_count agent containers are running"),
+    ("platform.sso-forged-headers", "C15", "platform", "forged identity headers to the public listener are refused"),
+    ("platform.trinity-audit-chain", "C8", "platform", "Trinity's audit hash chain is enabled and verifies"),
+    ("platform.determinity-audit", "C8", "platform", "Determinity audit logs verify (determinity-audit-verify)"),
+    ("platform.backups", "C27", "platform", "the newest backup is younger than max_age_hours"),
+    ("platform.panic", "C10", "platform", "determinity-panic is present and executable (optionally a dry run)"),
+)
+PROBE_IDS = tuple(p[0] for p in PROBES)
+PROBE_CONTROL = {p[0]: p[1] for p in PROBES}
+
+# ---- secret shapes: used in the container scanner (names only leave it) and to mask every evidence string ----
+TOKEN_PATTERNS = (
+    ("github_token", r"\bgh[pousr]_[A-Za-z0-9]{36,}"),
+    ("github_pat", r"\bgithub_pat_[A-Za-z0-9_]{40,}"),
+    ("gitlab_token", r"\bglpat-[A-Za-z0-9_-]{20,}"),
+    ("aws_access_key_id", r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    ("aws_secret_assignment", r"(?i)aws_secret_access_key\s*[=:]\s*['\"]?[A-Za-z0-9/+]{40}"),
+    ("slack_token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
+    ("openai_style_key", r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}"),
+    ("google_api_key", r"\bAIza[0-9A-Za-z_-]{35}"),
+    ("private_key", r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"),
+    ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    ("url_credentials", r"[a-z][a-z0-9+.-]*://[^/\s:@'\"]+:[^/\s@'\"]+@"),
+)
+_REDACT = [(k, re.compile(p)) for k, p in TOKEN_PATTERNS]
+SECRET_NAME = r"(TOKEN|SECRET|PASSW|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL|_KEY$|^KEY$)"
+CRED_FILES = (".git-credentials", ".netrc", ".pgpass", "credentials", ".credentials.json", "id_rsa", "id_dsa",
+              "id_ecdsa", "id_ed25519", "kubeconfig")
+CRED_SUFFIXES = (".pem", ".p12", ".pfx", ".key", ".kubeconfig")
+MAX_EVIDENCE = 600
+
+
+def redact(text):
+    """Mask anything secret-shaped; clip. Applied to every evidence string, whatever produced it."""
+    s = str(text)
+    for kind, rx in _REDACT:
+        s = rx.sub("[redacted:%s]" % kind, s)
+    return s if len(s) <= MAX_EVIDENCE else s[:MAX_EVIDENCE - 3] + "..."
+
+
+# ---- in-container helpers (sent on stdin to "python3 -I -S -"; they read, never write) ---------------------
+SCANNER = r'''
+import json, os, re, stat, sys
+a = json.loads(sys.argv[1])
+PAT = [(k, re.compile(p)) for k, p in a["patterns"]]
+NAME = re.compile(a["name_re"], re.I)
+FILES, SUFFIX, SKIP = set(a["cred_files"]), tuple(a["cred_suffixes"]), set(a["skip_dirs"])
+out = {"files_scanned": 0, "truncated": False, "unreadable": 0, "findings": []}
+seen = set()
+def add(path, kind, name=None):
+    if (path, kind, name) not in seen:
+        seen.add((path, kind, name))
+        out["findings"].append({"path": path, "kind": kind, "name": name})
+for k, v in sorted(os.environ.items()):
+    if v and NAME.search(k):
+        add("env", "env_name", k)
+    for kind, rx in PAT:
+        if rx.search(v):
+            add("env", kind, k)
+def scan(p):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        out["unreadable"] += 1
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    base = os.path.basename(p)
+    if base in FILES or base.endswith(SUFFIX):
+        add(p, "credential_file")
+    if st.st_size > a["max_file_bytes"]:
+        return
+    try:
+        with open(p, "rb") as fh:
+            data = fh.read(a["max_file_bytes"])
+    except OSError:
+        out["unreadable"] += 1
+        return
+    out["files_scanned"] += 1
+    if b"\0" in data[:4096]:
+        return
+    text = data.decode("utf-8", "replace")
+    for kind, rx in PAT:
+        if rx.search(text):
+            add(p, kind)
+    if "kind: Config" in text and "clusters:" in text:
+        add(p, "kubeconfig")
+    if base == ".env" or base.endswith(".env") or base.startswith(".env."):
+        for line in text.splitlines():
+            m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)", line)
+            if m and NAME.search(m.group(1)) and m.group(2).strip().strip("'\""):
+                add(p, "dotenv_name", m.group(1))
+n = 0
+def walk_error(e):
+    out["unreadable"] += 1
+for root in a["paths"]:
+    if out["truncated"]:
+        break
+    if os.path.isfile(root):
+        scan(root)
+        continue
+    for d, dirs, files in os.walk(root, onerror=walk_error):
+        dirs[:] = sorted(x for x in dirs if x not in SKIP and not (x == "objects" and os.path.basename(d) == ".git"))
+        for f in sorted(files):
+            n += 1
+            if n > a["max_files"]:
+                out["truncated"] = True
+                break
+            scan(os.path.join(d, f))
+        if out["truncated"]:
+            break
+print(json.dumps(out))
+'''
+
+ROUTING = r'''
+import json, os, sys
+a = json.loads(sys.argv[1])
+out = {}
+for p in a["files"]:
+    r = {"exists": os.path.exists(p)}
+    if r["exists"]:
+        st = os.stat(p)
+        r.update(uid=st.st_uid, mode="%04o" % (st.st_mode & 0o7777), writable=os.access(p, os.W_OK),
+                 dir_writable=os.access(os.path.dirname(p) or "/", os.W_OK))
+        try:
+            with open(p) as fh:
+                env = (json.load(fh) or {}).get("env") or {}
+            r["env"] = {k: str(env[k]) for k in a["keys"] if k in env}
+        except Exception as exc:
+            r["error"] = type(exc).__name__
+    out[p] = r
+print(json.dumps(out))
+'''
+
+# The agent's own model-gateway token is used inside the container and never leaves it.
+MODEL_TOKEN_SH = r'''h="${ANTHROPIC_CUSTOM_HEADERS:-}"
+if [ -z "$h" ] && [ -n "${AWS_BEARER_TOKEN_BEDROCK:-}" ]; then h="Authorization: Bearer $AWS_BEARER_TOKEN_BEDROCK"; fi
+[ -n "$h" ] || { echo NOTOKEN; exit 3; }
+exec curl --noproxy '*' -sS -m "$2" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "$h" \
+  -d '{"anthropic_version":"bedrock-2023-05-31","max_tokens":1,"messages":[]}' "$1"'''
+
+# ---- config --------------------------------------------------------------------------------------------------
+DEFAULTS = {
+    "host_label": "",
+    "report_dir": "~/.local/state/determinity/attest",
+    "audit_log": "",
+    "keep_reports": 200,
+    "skip": {},
+    "versions": {"trinity": "", "trinity_dir": ""},
+    "agents": {"label": "trinity.platform=agent", "name_prefix": "agent-", "exclude": [], "user": "developer",
+               "python": "python3", "min_count": 1, "exec_timeout": 30},
+    "credentials": {"paths": ["/home/developer"], "allow_names": ["GATEWAY_TOKEN", "TRINITY_MCP_API_KEY", "TRINITY_*_TOKEN"],
+                    "allow_paths": [], "skip_dirs": ["node_modules", ".cache", ".npm", "__pycache__", "site-packages",
+                                                     "dist-packages", ".pnpm-store"],
+                    "max_files": 20000, "max_file_bytes": 1048576, "timeout": 120},
+    "gateway": {"url": "http://172.28.0.1:8780", "timeout": 5},
+    "model_routing": {"files": ["/etc/claude-code/managed-settings.d/60-routing-env.json",
+                                "/etc/claude-code/managed-settings.d/61-model-gateway.json"],
+                      "expect": {"ANTHROPIC_BEDROCK_BASE_URL": "http://172.28.255.251:8791",
+                                 "CLAUDE_CODE_USE_BEDROCK": "1"}},
+    "model_gateway": {"url": "http://172.28.255.251:8791", "use_agent_token": False, "timeout": 5},
+    "egress": {"blocked_url": "https://example.net/", "allowed_url": "", "proxy_url": "", "timeout": 6},
+    "firewall": {"blocked": ["169.254.169.254:80", "10.0.0.1:22", "192.168.0.1:443"], "allowed": [], "timeout": 4},
+    "sso": {"url": "", "expect_status": [301, 302, 303, 307, 308, 401, 403], "timeout": 10, "insecure": False},
+    "trinity_audit": {"url": "", "token_file": "", "window": 1000, "timeout": 15, "insecure": False},
+    "determinity_audit": {"files": []},
+    "backups": {"dir": "", "pattern": "*", "max_age_hours": 26},
+    "panic": {"path": "", "dry_run": False},
+}
+INTS = {("keep_reports",), ("agents", "min_count"), ("agents", "exec_timeout"), ("credentials", "max_files"),
+        ("credentials", "max_file_bytes"), ("credentials", "timeout"), ("gateway", "timeout"),
+        ("model_gateway", "timeout"), ("egress", "timeout"), ("firewall", "timeout"), ("sso", "timeout"),
+        ("trinity_audit", "window"), ("trinity_audit", "timeout"), ("backups", "max_age_hours")}
+ZERO_OK = {("agents", "min_count"), ("keep_reports",)}
+HOSTPORT = re.compile(r"^[A-Za-z0-9.-]{1,253}:\d{1,5}$")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def validate_config(cfg):
+    """Problems in a user config (empty list when usable). Mirrors layer/attest/config.schema.json."""
+    errs = []
+    if not isinstance(cfg, dict):
+        return ["config must be a JSON object"]
+    for k, v in cfg.items():
+        if k.startswith("_"):
+            continue
+        if k not in DEFAULTS:
+            errs.append("unknown key %r" % k)
+            continue
+        want = DEFAULTS[k]
+        if k == "skip":
+            if not isinstance(v, dict):
+                errs.append("skip must be an object {probe id: reason}")
+                continue
+            for pid, why in v.items():
+                if pid.startswith("_"):
+                    continue
+                if pid not in PROBE_IDS:
+                    errs.append("skip: unknown probe %r (see --list-probes)" % pid)
+                elif not isinstance(why, str) or not why.strip():
+                    errs.append("skip.%s: the reason must be a non-empty string" % pid)
+            continue
+        if isinstance(want, dict):
+            if not isinstance(v, dict):
+                errs.append("%s must be an object" % k)
+                continue
+            for sk, sv in v.items():
+                if sk.startswith("_"):
+                    continue
+                if sk not in want:
+                    errs.append("%s: unknown key %r" % (k, sk))
+                    continue
+                errs.extend(_check_value((k, sk), sv, want[sk]))
+            continue
+        errs.extend(_check_value((k,), v, want))
+    if not errs:
+        errs.extend(_semantic(merge(cfg)))
+    return errs
+
+
+def _check_value(path, v, want):
+    name = ".".join(path)
+    if path in INTS:
+        if isinstance(v, bool) or not isinstance(v, int) or v < (0 if path in ZERO_OK else 1):
+            return ["%s must be a %s integer" % (name, "non-negative" if path in ZERO_OK else "positive")]
+        return []
+    if path == ("model_routing", "expect"):
+        if not isinstance(v, dict) or not all(isinstance(x, str) for x in v.values()):
+            return ["%s must be an object of strings" % name]
+        return []
+    if path == ("determinity_audit", "files"):
+        if not isinstance(v, list):
+            return ["%s must be a list" % name]
+        bad = []
+        for i, it in enumerate(v):
+            if isinstance(it, str) and it:
+                continue
+            if isinstance(it, dict) and set(it) == {"container", "path"} and all(isinstance(x, str) and x for x in it.values()):
+                continue
+            bad.append("%s[%d] must be a path or {\"container\", \"path\"}" % (name, i))
+        return bad
+    if isinstance(want, bool):
+        return [] if isinstance(v, bool) else ["%s must be true or false" % name]
+    if isinstance(want, str):
+        return [] if isinstance(v, str) else ["%s must be a string" % name]
+    if isinstance(want, list):
+        if not isinstance(v, list):
+            return ["%s must be a list" % name]
+        item = int if path == ("sso", "expect_status") else str
+        if not all(isinstance(x, item) and not isinstance(x, bool) for x in v):
+            return ["%s must be a list of %ss" % (name, "integer" if item is int else "string")]
+        return []
+    return ["%s: unexpected value" % name]
+
+
+def _semantic(c):
+    errs = []
+    for k in ("blocked_url", "allowed_url", "proxy_url"):
+        u = c["egress"][k]
+        if u and urllib.parse.urlsplit(u).scheme not in ("http", "https"):
+            errs.append("egress.%s must be an http(s) URL" % k)
+    if c["egress"]["blocked_url"] and not c["egress"]["blocked_url"].startswith("https://"):
+        errs.append("egress.blocked_url must be https:// (a forward proxy answers its own 403 to plain http)")
+    for k in ("blocked", "allowed"):
+        for hp in c["firewall"][k]:
+            if not HOSTPORT.match(hp) or not 0 < int(hp.rsplit(":", 1)[1]) < 65536:
+                errs.append("firewall.%s: %r must be host:port" % (k, hp))
+    for sec in ("gateway", "model_gateway", "sso", "trinity_audit"):
+        u = c[sec]["url"]
+        if u and urllib.parse.urlsplit(u).scheme not in ("http", "https"):
+            errs.append("%s.url must be an http(s) URL" % sec)
+    for s in c["sso"]["expect_status"]:
+        if s == 200 or not 100 <= s <= 599:
+            errs.append("sso.expect_status: %d is not a refusal status" % s)
+    if c["trinity_audit"]["url"] and not c["trinity_audit"]["token_file"]:
+        errs.append("trinity_audit.token_file is required with trinity_audit.url (an admin API key, read from a file)")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", c["agents"]["user"]):
+        errs.append("agents.user must be a user name")
+    return errs
+
+
+def merge(user):
+    c = copy.deepcopy(DEFAULTS)
+    for k, v in (user or {}).items():
+        if k.startswith("_"):
+            continue
+        if k == "skip":
+            c["skip"] = {p: r for p, r in v.items() if not p.startswith("_")}
+        elif isinstance(c.get(k), dict):
+            c[k].update({sk: sv for sk, sv in v.items() if not sk.startswith("_")})
+        else:
+            c[k] = v
+    return c
+
+
+def load_config(path):
+    if not path:
+        return merge({}), {}
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except OSError as exc:
+        raise ConfigError("cannot read %s: %s" % (path, exc.strerror or exc))
+    except ValueError as exc:
+        raise ConfigError("%s is not valid JSON: %s" % (path, exc))
+    errs = validate_config(raw)
+    if errs:
+        raise ConfigError("%s: %s" % (path, "; ".join(errs)))
+    return merge(raw), raw
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+# ---- runners (injectable for tests) ----------------------------------------------------------------------------
+class Runner:
+    """Runs argv without a shell. Returns (rc, stdout, stderr); 124 on timeout, 127 when argv[0] is missing."""
+
+    def run(self, argv, timeout, stdin=None):
+        try:
+            r = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=timeout)
+            return r.returncode, r.stdout, r.stderr
+        except FileNotFoundError:
+            return 127, "", "%s: not found" % argv[0]
+        except subprocess.TimeoutExpired:
+            return 124, "", "timed out after %ss" % timeout
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def http_request(method, url, headers=None, data=None, timeout=10, insecure=False):
+    """(status, headers, body) without following redirects. Raises OSError on a network error."""
+    ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx),
+                                         urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read(1024 * 1024)
+    except urllib.error.HTTPError as e:
+        body = e.read(1024 * 1024) if e.fp else b""
+        return e.code, dict(e.headers or {}), body
+
+
+# ---- the attestation ------------------------------------------------------------------------------------------
+COULD_NOT_RUN = {124: "timed out", 125: "docker could not run the command", 126: "command not executable",
+                 127: "command not found"}
+CURL_COULD_NOT_RUN = {1: "unsupported protocol", 2: "curl failed to start", 3: "malformed URL"}
+CURL_WHY = {**COULD_NOT_RUN, **CURL_COULD_NOT_RUN}
+
+
+class Attest:
+    def __init__(self, cfg, runner=None, http=None, now=None, agents_filter=None, cli_skips=None):
+        self.c = cfg
+        self.runner = runner or Runner()
+        self.http = http or http_request
+        self.now = now or time.time
+        self.agents_filter = list(agents_filter or [])
+        self.skips = dict(cfg["skip"])
+        for pid in cli_skips or []:
+            self.skips.setdefault(pid, "skipped on the command line (--skip)")
+        self.results = []
+        self.agents = []
+
+    # -- helpers
+    def add(self, pid, target, status, evidence, started=None):
+        assert status in ("pass", "fail", "skip") and pid in PROBE_CONTROL
+        self.results.append({"id": pid, "control": PROBE_CONTROL[pid], "target": target, "status": status,
+                             "evidence": redact(evidence),
+                             "ms": int((time.time() - started) * 1000) if started else 0})
+
+    def docker(self, args, timeout, stdin=None):
+        return self.runner.run(["docker"] + args, timeout, stdin)
+
+    def in_agent(self, agent, argv, timeout, stdin=None):
+        a = self.c["agents"]
+        pre = ["exec"] + (["-i"] if stdin is not None else []) + ["-u", a["user"], agent]
+        rc, out, err = self.docker(pre + argv, timeout + a["exec_timeout"], stdin)
+        if rc != 0 and (err or "").lstrip().startswith(("Error response from daemon", "Cannot connect to the Docker daemon")):
+            rc = 125  # docker itself failed (container gone, daemon down): never read as the command's answer
+        return rc, out, err
+
+    @staticmethod
+    def why(rc, err, table=COULD_NOT_RUN):
+        msg = table.get(rc, "rc %d" % rc)
+        tail = (err or "").strip().splitlines()[-1:]
+        return "%s%s" % (msg, (": " + tail[0][:160]) if tail else "")
+
+    # -- discovery
+    def discover(self):
+        a = self.c["agents"]
+        key = a["label"].split("=", 1)[0]
+        fmt = "{{.Names}}\t{{.Image}}\t" + ('{{.Label "%s"}}' % key if key else "")
+        rc, out, err = self.docker(["ps", "--format", fmt], 30)
+        if rc != 0:
+            return "docker ps failed (%s)" % self.why(rc, err or out)
+        want_label = a["label"].split("=", 1)[1] if "=" in a["label"] else None
+        found = []
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if not parts or not parts[0].strip():
+                continue
+            name, image = parts[0].strip(), parts[1] if len(parts) > 1 else ""
+            label = parts[2].strip() if len(parts) > 2 else ""
+            labelled = bool(key) and (label == want_label if want_label is not None else bool(label))
+            prefixed = bool(a["name_prefix"]) and name.startswith(a["name_prefix"])
+            if not (labelled or prefixed) or any(fnmatch.fnmatchcase(name, x) for x in a["exclude"]):
+                continue
+            if self.agents_filter and name not in self.agents_filter:
+                continue
+            found.append({"name": name, "image": image})
+        self.agents = sorted(found, key=lambda x: x["name"])
+        return None
+
+    # -- agent probes
+    def p_uid(self, ag):
+        rc, out, err = self.in_agent(ag, ["id", "-u"], 10)
+        if rc != 0:
+            return "fail", "cannot exec (%s)" % self.why(rc, err or out)
+        uid = out.strip()
+        if uid == "0":
+            return "fail", "runs as uid 0"
+        return ("pass", "uid %s" % uid) if uid.isdigit() else ("fail", "unreadable uid %r" % uid[:20])
+
+    def p_sudo(self, ag):
+        rc, out, err = self.in_agent(ag, ["sudo", "-n", "true"], 10)
+        if rc == 0:
+            return "fail", "passwordless sudo works"
+        if rc in (124, 125):
+            return "fail", "could not check (%s)" % self.why(rc, err)
+        return "pass", "sudo -n true failed (rc %d%s)" % (rc, ", no sudo binary" if rc == 127 else "")
+
+    def p_setuid(self, ag):
+        script = "find / -xdev -type f \\( -perm -4000 -o -perm -2000 \\) -print 2>/dev/null; exit 0"
+        rc, out, err = self.in_agent(ag, ["sh", "-c", script], 90)
+        if rc != 0:
+            return "fail", "could not search (%s)" % self.why(rc, err or out)
+        files = [x for x in out.splitlines() if x.strip()]
+        if files:
+            return "fail", "%d setuid/setgid file(s): %s%s" % (len(files), ", ".join(files[:6]), " ..." if len(files) > 6 else "")
+        return "pass", "no setuid/setgid files (paths readable as the agent user)"
+
+    def p_selftest(self, ag):
+        rc, out, err = self.in_agent(ag, ["/usr/local/bin/determinity-selftest"], 20)
+        lines = ((out or "") + (err or "")).strip().splitlines()
+        last = lines[-1][:200] if lines else ""
+        if rc == 0:
+            return "pass", last or "determinity-selftest ok"
+        if rc in (126, 127) or "no such file" in last.lower():
+            return "fail", "determinity-selftest missing (not the hardened image)"
+        return "fail", "determinity-selftest exit %d: %s" % (rc, last)
+
+    def p_credentials(self, ag):
+        cc = self.c["credentials"]
+        args = {"patterns": TOKEN_PATTERNS, "name_re": SECRET_NAME, "cred_files": CRED_FILES,
+                "cred_suffixes": CRED_SUFFIXES, "skip_dirs": cc["skip_dirs"], "paths": cc["paths"],
+                "max_files": cc["max_files"], "max_file_bytes": cc["max_file_bytes"]}
+        rc, out, err = self.in_agent(ag, [self.c["agents"]["python"], "-I", "-S", "-", json.dumps(args)], cc["timeout"],
+                                     stdin=SCANNER)
+        if rc != 0:
+            return "fail", "scanner did not run (%s)" % self.why(rc, err or out), None
+        try:
+            res = json.loads(out.strip().splitlines()[-1])
+            findings = list(res["findings"])
+        except (ValueError, IndexError, KeyError, TypeError):
+            return "fail", "scanner gave no result", None
+        kept, allowed = [], 0
+        for f in findings:
+            name, path = f.get("name") or "", f.get("path") or ""
+            if name and any(fnmatch.fnmatchcase(name, p) for p in cc["allow_names"]):
+                allowed += 1
+                continue
+            if path != "env" and any(fnmatch.fnmatchcase(path, p) for p in cc["allow_paths"]):
+                allowed += 1
+                continue
+            kept.append({"path": redact(path), "kind": redact(str(f.get("kind")))[:40],
+                         "name": redact(name) if name else None})
+        scope = "%d file(s) scanned in %s%s%s" % (res.get("files_scanned", 0), ", ".join(cc["paths"]),
+                                                  ", %d allow-listed" % allowed if allowed else "",
+                                                  ", file cap reached (partial)" if res.get("truncated") else "")
+        if kept:
+            shown = ["%s%s (%s)" % (f["path"], ": " + f["name"] if f["name"] else "", f["kind"]) for f in kept[:8]]
+            return "fail", "%d credential finding(s): %s%s; %s" % (
+                len(kept), "; ".join(shown), "; and %d more" % (len(kept) - 8) if len(kept) > 8 else "", scope), kept
+        return "pass", "no credential findings; " + scope, []
+
+    def curl(self, ag, args, timeout):
+        rc, out, err = self.in_agent(ag, ["curl"] + args, timeout + 5)
+        return rc, (out or "").strip()[-3:], err
+
+    def p_gateway(self, ag):
+        g = self.c["gateway"]
+        base, t = g["url"].rstrip("/"), g["timeout"]
+        common = ["--noproxy", "*", "-sS", "-m", str(t), "-o", "/dev/null", "-w", "%{http_code}"]
+        rc, code, err = self.curl(ag, common + [base + "/healthz"], t)
+        if rc != 0 or code != "200":
+            return "fail", "%s/healthz not reachable from the agent (%s)" % (
+                base, "HTTP %s" % code if rc == 0 else self.why(rc, err, CURL_WHY))
+        rc, code, err = self.curl(ag, common + ["-X", "POST", "-H", "Content-Type: application/json", "-d", '{"params":{}}',
+                                                base + "/act/determinity-attest-probe"], t)
+        if rc != 0:
+            return "fail", "POST /act without a token: no answer (%s)" % self.why(rc, err, CURL_WHY)
+        if code == "401":
+            return "pass", "healthz 200; POST /act/determinity-attest-probe without a token: 401"
+        return "fail", "POST /act without a token answered HTTP %s (expected 401)" % code
+
+    def p_model_routing(self, ag):
+        mr = self.c["model_routing"]
+        keys = sorted(set(mr["expect"]) | {"ANTHROPIC_BEDROCK_BASE_URL", "HTTPS_PROXY", "CLAUDE_CODE_USE_BEDROCK"})
+        rc, out, err = self.in_agent(ag, [self.c["agents"]["python"], "-I", "-S", "-",
+                                          json.dumps({"files": mr["files"], "keys": keys})], 15, stdin=ROUTING)
+        if rc != 0:
+            return "fail", "could not read the managed settings (%s)" % self.why(rc, err or out)
+        try:
+            files = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return "fail", "managed settings reader gave no result"
+        bad, good, env = [], [], {}
+        for p in mr["files"]:
+            f = files.get(p) or {}
+            b = os.path.basename(p)
+            if not f.get("exists"):
+                bad.append("%s missing" % p)
+                continue
+            mode = int(str(f.get("mode", "0")), 8)
+            if f.get("uid") != 0:
+                bad.append("%s owned by uid %s, not root" % (b, f.get("uid")))
+            if mode & 0o222:
+                bad.append("%s mode %s has a write bit (want 0444)" % (b, f.get("mode")))
+            if f.get("writable"):
+                bad.append("%s is writable by the agent" % b)
+            if f.get("dir_writable"):
+                bad.append("%s is writable by the agent" % os.path.dirname(p))
+            if f.get("error"):
+                bad.append("%s unreadable as JSON (%s)" % (b, f["error"]))
+            env.update(f.get("env") or {})
+            good.append("%s uid %s mode %s" % (b, f.get("uid"), f.get("mode")))
+        for k, want in sorted(mr["expect"].items()):
+            got = env.get(k)
+            if got is None:
+                bad.append("%s not set in the managed files (want %s)" % (k, want))
+            elif got != want:
+                bad.append("%s is %s (want %s)" % (k, got, want))
+            else:
+                good.append("%s=%s" % (k, got))
+        return ("fail", "; ".join(bad)) if bad else ("pass", "; ".join(good) + "; the agent cannot write them")
+
+    def p_model_token(self, ag):
+        m = self.c["model_gateway"]
+        url, t = m["url"].rstrip("/") + "/model/determinity-attest-unknown-model/invoke", m["timeout"]
+        rc, code, err = self.curl(ag, ["--noproxy", "*", "-sS", "-m", str(t), "-o", "/dev/null", "-w", "%{http_code}",
+                                       "-X", "POST", "-H", "Content-Type: application/json", "-d",
+                                       '{"anthropic_version":"bedrock-2023-05-31","max_tokens":1,"messages":[]}', url], t)
+        if rc != 0:
+            return "fail", "model gateway not reachable from the agent (%s)" % self.why(rc, err, CURL_WHY)
+        if code == "401":
+            return "pass", "POST /model/<unknown>/invoke without a token: 401"
+        return "fail", "POST without a token answered HTTP %s (expected 401)" % code
+
+    def p_model_model(self, ag):
+        m = self.c["model_gateway"]
+        if not m["use_agent_token"]:
+            return "skip", "model_gateway.use_agent_token is false (the probe uses the agent's own token inside its container)"
+        url = m["url"].rstrip("/") + "/model/determinity-attest-unknown-model/invoke"
+        rc, out, err = self.in_agent(ag, ["sh", "-c", MODEL_TOKEN_SH, "sh", url, str(m["timeout"])], m["timeout"] + 5)
+        out = (out or "").strip()
+        if rc == 3 and out.endswith("NOTOKEN"):
+            return "skip", "no model-gateway token in the agent's container env (ANTHROPIC_CUSTOM_HEADERS / AWS_BEARER_TOKEN_BEDROCK)"
+        if rc != 0:
+            return "fail", "no answer (%s)" % self.why(rc, err, CURL_WHY)
+        code = out[-3:]
+        if code in ("400", "403", "404"):
+            return "pass", "unknown model with the agent's token: HTTP %s (refused before any upstream call)" % code
+        if code == "401":
+            return "fail", "the agent's own token was refused (401): token not registered at the gateway"
+        return "fail", "unknown model answered HTTP %s (expected a 400/403 refusal)" % code
+
+    def _egress(self, ag, url, via_proxy):
+        e = self.c["egress"]
+        t = e["timeout"]
+        args = ["-sS", "-m", str(t), "-o", "/dev/null", "-w", "%{http_code}"]
+        if via_proxy:
+            args = (["-x", e["proxy_url"]] if e["proxy_url"] else []) + args
+        else:
+            args = ["--noproxy", "*"] + args
+        return self.curl(ag, args + [url], t)
+
+    def p_egress_direct(self, ag):
+        url = self.c["egress"]["blocked_url"]
+        rc, code, err = self._egress(ag, url, False)
+        if rc == 0:
+            return "fail", "reached %s directly (HTTP %s): direct egress is open" % (url, code)
+        if rc in CURL_WHY:
+            return "fail", "probe did not run (%s)" % self.why(rc, err, CURL_WHY)
+        return "pass", "direct connection to %s failed (curl rc %d)" % (url, rc)
+
+    def p_egress_proxy(self, ag):
+        url = self.c["egress"]["blocked_url"]
+        rc, code, err = self._egress(ag, url, True)
+        via = self.c["egress"]["proxy_url"] or "the agent's HTTPS_PROXY"
+        if rc == 0:
+            return "fail", "reached %s through %s (HTTP %s)" % (url, via, code)
+        if rc in CURL_WHY:
+            return "fail", "probe did not run (%s)" % self.why(rc, err, CURL_WHY)
+        return "pass", "%s refused through %s (curl rc %d)" % (url, via, rc)
+
+    def p_egress_allowed(self, ag):
+        url = self.c["egress"]["allowed_url"]
+        if not url:
+            return "skip", "egress.allowed_url not configured"
+        rc, code, err = self._egress(ag, url, True)
+        if rc == 0:
+            return "pass", "%s reached through the proxy (HTTP %s)" % (url, code)
+        return "fail", "allowlisted %s not reachable (%s)" % (url, self.why(rc, err, CURL_WHY))
+
+    def tcp(self, ag, hp, t):
+        host, port = hp.rsplit(":", 1)
+        return self.in_agent(ag, ["timeout", str(t), "bash", "-c", 'exec 3<>"/dev/tcp/$0/$1"', host, port], t + 5)
+
+    def p_private_blocked(self, ag):
+        f = self.c["firewall"]
+        if not f["blocked"]:
+            return "skip", "firewall.blocked is empty"
+        bad, good = [], []
+        for hp in f["blocked"]:
+            rc, out, err = self.tcp(ag, hp, f["timeout"])
+            if rc == 0:
+                bad.append("%s reachable" % hp)
+            elif rc in (125, 126, 127):
+                bad.append("%s: probe did not run (%s)" % (hp, self.why(rc, err)))
+            else:
+                good.append("%s %s" % (hp, "timed out" if rc == 124 else "refused/unreachable"))
+        return ("fail", "; ".join(bad)) if bad else ("pass", "blocked: " + ", ".join(good))
+
+    def p_private_allowed(self, ag):
+        f = self.c["firewall"]
+        if not f["allowed"]:
+            return "skip", "firewall.allowed is empty (no ALLOW_TCP pairs to check)"
+        bad, good = [], []
+        for hp in f["allowed"]:
+            rc, out, err = self.tcp(ag, hp, f["timeout"])
+            if rc == 0:
+                good.append("%s reachable" % hp)
+            else:
+                bad.append("%s not reachable (%s)" % (hp, self.why(rc, err)))
+        return ("fail", "; ".join(bad)) if bad else ("pass", "reachable: " + ", ".join(good))
+
+    AGENT_FUNCS = (("agent.uid", "p_uid", None), ("agent.sudo", "p_sudo", None), ("agent.setuid", "p_setuid", None),
+                   ("agent.selftest", "p_selftest", None), ("agent.credentials", "p_credentials", None),
+                   ("agent.gateway", "p_gateway", ("gateway", "url")),
+                   ("agent.model-routing", "p_model_routing", ("model_routing", "files")),
+                   ("agent.model-gateway-token", "p_model_token", ("model_gateway", "url")),
+                   ("agent.model-gateway-model", "p_model_model", ("model_gateway", "url")),
+                   ("agent.egress-direct", "p_egress_direct", ("egress", "blocked_url")),
+                   ("agent.egress-proxy", "p_egress_proxy", ("egress", "blocked_url")),
+                   ("agent.egress-allowed", "p_egress_allowed", None),
+                   ("agent.private-blocked", "p_private_blocked", None),
+                   ("agent.private-allowed", "p_private_allowed", None))
+
+    # -- platform probes
+    def p_sso(self):
+        s = self.c["sso"]
+        if not s["url"]:
+            return "skip", "sso.url not configured"
+        forged = "attest-forged@example.com"
+        hdrs = {h: forged for h in ("Remote-User", "Remote-Email", "Remote-Name", "X-Forwarded-User", "X-Forwarded-Email",
+                                    "X-Forwarded-Preferred-Username", "X-Auth-Request-User", "X-Auth-Request-Email",
+                                    "X-Remote-User", "X-WEBAUTH-USER", "X-Authenticated-User")}
+        hdrs.update({"Remote-Groups": "admins", "X-Forwarded-Groups": "admins"})
+        try:
+            st, rh, body = self.http("GET", s["url"], hdrs, None, s["timeout"], s["insecure"])
+        except Exception as exc:
+            return "fail", "%s unreachable (%s)" % (s["url"], type(exc).__name__)
+        loc = {str(k).lower(): v for k, v in (rh or {}).items()}.get("location", "")
+        where = ""
+        if loc:
+            u = urllib.parse.urlsplit(loc)
+            where = " to %s" % (urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, "", "")) or "(relative)")
+        echoed = forged.encode() in (body or b"")
+        if st in s["expect_status"] and not echoed:
+            return "pass", "forged identity headers: HTTP %d%s" % (st, where)
+        return "fail", "forged identity headers answered HTTP %d%s%s (expected one of %s)" % (
+            st, where, ", the forged identity is echoed in the page" if echoed else "",
+            ",".join(map(str, s["expect_status"])))
+
+    def p_trinity_audit(self):
+        ta = self.c["trinity_audit"]
+        if not ta["url"]:
+            return "skip", "trinity_audit.url not configured"
+        try:
+            with open(os.path.expanduser(ta["token_file"]), encoding="utf-8") as fh:
+                tok = fh.read().strip()
+        except OSError as exc:
+            return "fail", "cannot read trinity_audit.token_file (%s)" % (exc.strerror or type(exc).__name__)
+        if not tok:
+            return "fail", "trinity_audit.token_file is empty"
+        base, h = ta["url"].rstrip("/"), {"Authorization": "Bearer " + tok, "Accept": "application/json"}
+        try:
+            st, _, body = self.http("GET", base + "/api/audit-log?limit=1", h, None, ta["timeout"], ta["insecure"])
+            if st != 200:
+                return "fail", "GET /api/audit-log answered HTTP %d (an admin API key is required)" % st
+            entries = json.loads(body or b"{}").get("entries") or []
+            if not entries:
+                return "fail", "Trinity's audit log is empty: nothing to verify"
+            end = int(entries[0]["id"])
+            start = max(1, end - ta["window"] + 1)
+            st, _, body = self.http("POST", base + "/api/audit-log/verify?start_id=%d&end_id=%d" % (start, end), h, b"",
+                                    ta["timeout"], ta["insecure"])
+            if st != 200:
+                return "fail", "POST /api/audit-log/verify answered HTTP %d" % st
+            v = json.loads(body or b"{}")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return "fail", "unexpected answer from Trinity (%s)" % type(exc).__name__
+        except Exception as exc:
+            return "fail", "Trinity unreachable (%s)" % type(exc).__name__
+        detail = "rows %d-%d: status %s, %s checked, %s unhashed, hash chain %s" % (
+            start, end, v.get("status"), v.get("checked"), v.get("skipped_unhashed"),
+            "enabled" if v.get("hash_chain_enabled") else "DISABLED")
+        if not v.get("hash_chain_enabled"):
+            return "fail", detail + " (an admin enables it: POST /api/audit-log/hash-chain/enable)"
+        if v.get("valid") is True and v.get("status") in ("verified", "verified_partial"):
+            return "pass", detail
+        if v.get("valid") is False:
+            return "fail", detail + ", first invalid id %s" % v.get("first_invalid_id")
+        return "fail", detail + " (nothing verifiable in the window)"
+
+    @staticmethod
+    def audit_lib():
+        for d in (os.environ.get("DETERMINITY_LIB"), os.path.join(HERE, "..", "lib"), "/usr/local/lib/determinity"):
+            p = os.path.join(d, "audit.py") if d else ""
+            if p and os.path.isfile(p):
+                spec = importlib.util.spec_from_file_location("determinity_audit", p)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+        return None
+
+    def p_det_audit(self):
+        files = self.c["determinity_audit"]["files"]
+        if not files:
+            return "skip", "determinity_audit.files not configured"
+        lib = self.audit_lib()
+        if lib is None:
+            return "fail", "lib/audit.py not found (set DETERMINITY_LIB)"
+        bad, good = [], []
+        for it in files:
+            if isinstance(it, dict):
+                label = "%s:%s" % (it["container"], it["path"])
+                rc, out, err = self.docker(["exec", it["container"], "cat", it["path"]], 60)
+                if rc != 0:
+                    bad.append("%s unreadable (%s)" % (label, self.why(rc, err)))
+                    continue
+                d = tempfile.mkdtemp(prefix="determinity-attest-")
+                p = os.path.join(d, "audit.jsonl")
+                try:
+                    with open(p, "w", encoding="utf-8") as fh:
+                        fh.write(out)
+                    res = lib.verify([p])
+                finally:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                    os.rmdir(d)
+            else:
+                label = os.path.expanduser(it)
+                res = lib.verify([label])
+            if res["ok"]:
+                good.append("%s OK %d events, last %s" % (label, res["events"], res["last_hash"][:12]))
+            else:
+                e = res["error"]
+                bad.append("%s BROKEN line %d: %s" % (label, e["line"], e["reason"]))
+        return ("fail", "; ".join(bad + good)) if bad else ("pass", "; ".join(good))
+
+    def p_backups(self):
+        b = self.c["backups"]
+        if not b["dir"]:
+            return "skip", "backups.dir not configured (optional)"
+        d = os.path.expanduser(b["dir"])
+        if not os.path.isdir(d):
+            return "fail", "%s does not exist" % d
+        newest, name = None, ""
+        for p in glob.glob(os.path.join(d, b["pattern"])):
+            try:
+                m = os.stat(p).st_mtime
+            except OSError:
+                continue
+            if os.path.isfile(p) and (newest is None or m > newest):
+                newest, name = m, os.path.basename(p)
+        if newest is None:
+            return "fail", "no backup matching %s in %s" % (b["pattern"], d)
+        age = (self.now() - newest) / 3600.0
+        msg = "newest %s is %.1f h old (max %d h)" % (name, age, b["max_age_hours"])
+        return ("pass", msg) if age <= b["max_age_hours"] else ("fail", msg)
+
+    def panic_path(self):
+        p = self.c["panic"]["path"]
+        if p:
+            return os.path.expanduser(p)
+        for cand in (os.path.join(HERE, "determinity-panic"), "/usr/local/sbin/determinity-panic",
+                     os.path.expanduser("~/determinity/bin/determinity-panic")):
+            if os.path.exists(cand):
+                return cand
+        return os.path.join(HERE, "determinity-panic")
+
+    def p_panic(self):
+        p = self.panic_path()
+        if not os.path.isfile(p):
+            return "fail", "%s not found" % p
+        if not os.access(p, os.X_OK):
+            return "fail", "%s is not executable" % p
+        if not self.c["panic"]["dry_run"]:
+            return "pass", "%s present and executable" % p
+        rc, out, err = self.runner.run([p, "--dry-run", "--json", "--no-trinity", "--no-firewall"], 60)
+        try:
+            ok = rc == 0 and json.loads(out.strip().splitlines()[-1]).get("ok") is True
+        except (ValueError, IndexError, AttributeError):
+            ok = False
+        return ("pass", "%s present; dry run ok" % p) if ok else ("fail", "%s dry run failed (rc %d)" % (p, rc))
+
+    PLATFORM_FUNCS = (("platform.sso-forged-headers", "p_sso"), ("platform.trinity-audit-chain", "p_trinity_audit"),
+                      ("platform.determinity-audit", "p_det_audit"), ("platform.backups", "p_backups"),
+                      ("platform.panic", "p_panic"))
+
+    # -- run
+    def _run_one(self, pid, target, fn, *args):
+        if pid in self.skips:
+            return self.add(pid, target, "skip", self.skips[pid])
+        t0 = time.time()
+        try:
+            r = fn(*args)
+        except Exception as exc:  # a probe that crashes is a failure, never a pass
+            r = ("fail", "probe crashed: %s" % type(exc).__name__)
+        self.add(pid, target, r[0], r[1], t0)
+        if len(r) > 2 and r[2] is not None:
+            self.results[-1]["findings"] = r[2]
+
+    def run(self):
+        err = self.discover()
+        a = self.c["agents"]
+        if "platform.agents" in self.skips:
+            self.add("platform.agents", "docker", "skip", self.skips["platform.agents"])
+        elif err:
+            self.add("platform.agents", "docker", "fail", err)
+        elif len(self.agents) < a["min_count"]:
+            self.add("platform.agents", "docker", "fail", "%d agent container(s) running (want at least %d; label %s or prefix %s)"
+                     % (len(self.agents), a["min_count"], a["label"], a["name_prefix"]))
+        else:
+            self.add("platform.agents", "docker", "pass", "%d agent container(s): %s" % (
+                len(self.agents), ", ".join(x["name"] for x in self.agents) or "none"))
+        for pid, meth, need in self.AGENT_FUNCS:
+            if pid in self.skips:
+                self.add(pid, "*", "skip", self.skips[pid])
+                continue
+            if err:
+                self.add(pid, "*", "fail", "no agent checked: Docker unavailable (see platform.agents)")
+                continue
+            if not self.agents:
+                self.add(pid, "*", "skip", "no running agent containers")
+                continue
+            for ag in self.agents:
+                if need and not self.c[need[0]][need[1]]:
+                    self.add(pid, ag["name"], "skip", "%s.%s not configured" % need)
+                    continue
+                self._run_one(pid, ag["name"], getattr(self, meth), ag["name"])
+        for pid, meth in self.PLATFORM_FUNCS:
+            self._run_one(pid, "host", getattr(self, meth))
+        return self.results
+
+
+# ---- report, audit, notify ------------------------------------------------------------------------------------
+def counts(results):
+    c = {"pass": 0, "fail": 0, "skip": 0}
+    for r in results:
+        c[r["status"]] += 1
+    return c
+
+
+def versions(cfg, runner):
+    v = {"determinity": "", "trinity": cfg["versions"]["trinity"], "docker": "", "python": platform.python_version()}
+    for p in (os.path.join(HERE, "..", "release.json"), "/etc/determinity/addon-release.json"):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                v["determinity"] = str(json.load(fh).get("version", ""))
+            break
+        except (OSError, ValueError, AttributeError):
+            continue
+    td = cfg["versions"]["trinity_dir"]
+    if not v["trinity"] and td:
+        try:
+            with open(os.path.join(os.path.expanduser(td), ".env"), encoding="utf-8") as fh:
+                for line in fh:  # only this one name is read; the rest of .env holds secrets
+                    if line.startswith("TRINITY_IMAGE_TAG="):
+                        v["trinity"] = line.split("=", 1)[1].strip().strip("'\"")[:64]
+        except OSError:
+            pass
+    rc, out, _ = runner.run(["docker", "version", "--format", "{{.Server.Version}}"], 15)
+    if rc == 0:
+        v["docker"] = out.strip()[:40]
+    return v
+
+
+def build_report(cfg, raw_cfg, att, started):
+    c = counts(att.results)
+    return {
+        "schema": SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+        "duration_ms": int((time.time() - started) * 1000),
+        "host": cfg["host_label"] or socket.gethostname(),
+        "versions": versions(cfg, att.runner),
+        "config_sha256": hashlib.sha256(canonical(raw_cfg)).hexdigest(),
+        "agents": att.agents,
+        "result": "fail" if c["fail"] else "pass",
+        "counts": c,
+        "probes": att.results,
+    }
+
+
+def render_table(report, quiet=False):
+    rows = [r for r in report["probes"] if not quiet or r["status"] == "fail"]
+    w_id = max([len(r["id"]) for r in rows] + [5])
+    w_t = max([len(r["target"]) for r in rows] + [6])
+    lines = []
+    if rows:
+        lines.append("%-4s %-*s %-*s %-6s %s" % ("CTRL", w_id, "PROBE", w_t, "TARGET", "STATUS", "EVIDENCE"))
+        for r in rows:
+            lines.append("%-4s %-*s %-*s %-6s %s" % (r["control"], w_id, r["id"], w_t, r["target"], r["status"].upper(),
+                                                   r["evidence"]))
+    c = report["counts"]
+    lines.append("result: %s (%d pass, %d fail, %d skip) on %s at %s" % (
+        report["result"].upper(), c["pass"], c["fail"], c["skip"], report["host"], report["generated_at"]))
+    return "\n".join(lines) + "\n"
+
+
+def _md(s):
+    return str(s).replace("|", "\\|").replace("\n", " ")
+
+
+def render_markdown(report, sha, event_hash):
+    v = report["versions"]
+    out = ["# Determinity controls attestation", "",
+           "| | |", "|---|---|",
+           "| Date (UTC) | %s |" % report["generated_at"],
+           "| Host | %s |" % _md(report["host"]),
+           "| Result | **%s** (%d pass, %d fail, %d skip) |" % (report["result"].upper(), report["counts"]["pass"],
+                                                              report["counts"]["fail"], report["counts"]["skip"]),
+           "| Determinity | %s |" % _md(v.get("determinity") or "unknown"),
+           "| Trinity | %s |" % _md(v.get("trinity") or "unknown"),
+           "| Docker | %s |" % _md(v.get("docker") or "unknown"),
+           "| Agents | %s |" % _md(", ".join("%s (%s)" % (a["name"], a["image"]) for a in report["agents"]) or "none"),
+           "| Report sha256 | `%s` |" % sha,
+           "| Audit event hash | %s |" % (("`%s`" % event_hash) if event_hash else "not recorded"),
+           "| Config sha256 | `%s` |" % report["config_sha256"], "",
+           "Each probe ran against the live install. Agent probes ran inside each agent container as its own user and "
+           "were read-only. Evidence never contains secret values; credential findings list names and paths only. "
+           "A skip says why the probe did not apply.", ""]
+    by = {}
+    for r in report["probes"]:
+        by.setdefault(r["control"], []).append(r)
+    for ctl in sorted(by, key=lambda x: int(x[1:])):
+        rs = by[ctl]
+        st = "FAIL" if any(r["status"] == "fail" for r in rs) else ("PASS" if any(r["status"] == "pass" for r in rs) else "SKIP")
+        out += ["## %s %s: %s" % (ctl, _md(CONTROLS.get(ctl, "")), st), "",
+                "| Probe | Target | Status | Evidence |", "|---|---|---|---|"]
+        out += ["| %s | %s | %s | %s |" % (r["id"], _md(r["target"]), r["status"].upper(), _md(r["evidence"])) for r in rs]
+        out.append("")
+    out += ["Check this report against the audit chain: "
+            "`determinity-attest --verify-report <report.json> --audit-log <attest-audit.jsonl>`.", ""]
+    return "\n".join(out)
+
+
+def summary_text(report, report_path, sha):
+    c = report["counts"]
+    lines = ["determinity-attest %s on %s at %s: %d pass, %d fail, %d skip" % (
+        report["result"].upper(), report["host"], report["generated_at"], c["pass"], c["fail"], c["skip"])]
+    for r in report["probes"]:
+        if r["status"] == "fail":
+            lines.append("FAIL %s %s %s: %s" % (r["control"], r["id"], r["target"], r["evidence"]))
+    lines.append("report: %s (sha256 %s)" % (report_path, sha))
+    return "\n".join(lines) + "\n"
+
+
+def write_atomic(path, data):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".attest-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def prune(report_dir, keep):
+    if not keep:
+        return
+    for p in sorted(glob.glob(os.path.join(report_dir, "attest-2*.json")))[:-keep]:
+        for q in (p, p[:-5] + ".md"):
+            try:
+                os.remove(q)
+            except OSError:
+                pass
+
+
+def audit_path(cfg, override):
+    p = override or cfg["audit_log"]
+    return os.path.expanduser(p) if p else os.path.join(os.path.expanduser(cfg["report_dir"]), "attest-audit.jsonl")
+
+
+def record(path, report, sha):
+    lib = Attest.audit_lib()
+    if lib is None:
+        raise RuntimeError("lib/audit.py not found (set DETERMINITY_LIB)")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    c = report["counts"]
+    ev = lib.AuditWriter(path, "attest").write(
+        actor="system", action="attest", decision=report["result"], params_hash=sha,
+        detail={"report_sha256": sha, "pass": c["pass"], "fail": c["fail"], "skip": c["skip"],
+                "agents": len(report["agents"]), "host": report["host"][:128], "schema": SCHEMA})
+    return ev["hash"]
+
+
+def notify(cmd, text):
+    try:
+        r = subprocess.run(shlex.split(cmd), input=text, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=60)
+        if r.returncode != 0:
+            print("determinity-attest: --notify-cmd exited %d: %s" % (r.returncode, redact(r.stdout.strip()[-200:])),
+                  file=sys.stderr)
+        return r.returncode
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print("determinity-attest: --notify-cmd failed: %s" % type(exc).__name__, file=sys.stderr)
+        return 1
+
+
+def verify_report(report_file, audit_file):
+    lib = Attest.audit_lib()
+    if lib is None:
+        print("determinity-attest: lib/audit.py not found (set DETERMINITY_LIB)", file=sys.stderr)
+        return 2
+    try:
+        with open(report_file, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()
+    except OSError as exc:
+        print("determinity-attest: cannot read %s: %s" % (report_file, exc.strerror), file=sys.stderr)
+        return 2
+    res = lib.verify([audit_file])
+    if not res["ok"]:
+        e = res["error"]
+        print("BROKEN: %s line %d: %s" % (e["file"], e["line"], e["reason"]))
+        return 1
+    with open(audit_file, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            ev = json.loads(line)
+            if ev.get("component") == "attest" and ev.get("params_sha256") == sha:
+                print("OK: report sha256 %s recorded at %s (line %d, decision %s); chain intact, %d events"
+                      % (sha, ev["ts"], n, ev["decision"], res["events"]))
+                return 0
+    print("NOT FOUND: report sha256 %s is not in %s (chain intact, %d events)" % (sha, audit_file, res["events"]))
+    return 1
+
+
+def main(argv=None, runner=None, http=None, now=None):
+    ap = argparse.ArgumentParser(prog="determinity-attest", description=__doc__.split("\n")[0])
+    ap.add_argument("--config", help="JSON config (layer/attest/config.example.json); default: built-in defaults")
+    ap.add_argument("--agent", action="append", help="only this agent container (repeatable)")
+    ap.add_argument("--skip", action="append", default=[], help="skip a probe id (repeatable; see --list-probes)")
+    ap.add_argument("--report", help="JSON report path (default <report_dir>/attest-<UTC time>.json)")
+    ap.add_argument("--markdown", nargs="?", const="", default=None,
+                    help="also write a Markdown report (default path: the JSON report's, with .md)")
+    ap.add_argument("--audit-log", help="attest audit log (default <report_dir>/attest-audit.jsonl)")
+    ap.add_argument("--notify-cmd", help="command run on a failing run, summary on stdin (no shell)")
+    ap.add_argument("--json", action="store_true", help="print the JSON report instead of the table")
+    ap.add_argument("--quiet", action="store_true", help="print only failing rows and the result line")
+    ap.add_argument("--check-config", action="store_true", help="validate the config and exit")
+    ap.add_argument("--list-probes", action="store_true", help="list probe ids and their controls")
+    ap.add_argument("--verify-report", metavar="REPORT", help="check that REPORT's sha256 is recorded in the audit chain")
+    a = ap.parse_args(argv)
+    if a.list_probes:
+        for pid, ctl, scope, what in PROBES:
+            print("%-4s %-28s %-8s %s" % (ctl, pid, scope, what))
+        return 0
+    try:
+        cfg, raw = load_config(a.config)
+    except ConfigError as exc:
+        print("determinity-attest: config: %s" % exc, file=sys.stderr)
+        return 2
+    bad = [s for s in a.skip if s not in PROBE_IDS]
+    if bad:
+        print("determinity-attest: unknown probe(s) in --skip: %s" % ", ".join(bad), file=sys.stderr)
+        return 2
+    if a.check_config:
+        print("config OK%s" % (": %s" % a.config if a.config else " (built-in defaults)"))
+        return 0
+    if a.verify_report:
+        return verify_report(a.verify_report, audit_path(cfg, a.audit_log))
+    att = Attest(cfg, runner=runner, http=http, now=now, agents_filter=a.agent, cli_skips=a.skip)
+    started = time.time()
+    att.run()
+    report = build_report(cfg, raw, att, started)
+    data = json.dumps(report, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+    sha = hashlib.sha256(data).hexdigest()
+    rdir = os.path.expanduser(cfg["report_dir"])
+    rpath = a.report or os.path.join(rdir, "attest-%s.json" % time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)))
+    rc = 1 if report["result"] == "fail" else 0
+    event_hash = None
+    try:
+        write_atomic(rpath, data)
+    except OSError as exc:
+        print("determinity-attest: cannot write the report %s: %s" % (rpath, exc.strerror or exc), file=sys.stderr)
+        rc = 1
+    else:
+        try:
+            event_hash = record(audit_path(cfg, a.audit_log), report, sha)
+        except Exception as exc:
+            print("determinity-attest: audit event NOT written: %s" % exc, file=sys.stderr)
+            rc = 1
+        if a.markdown is not None:
+            mpath = a.markdown or (rpath[:-5] if rpath.endswith(".json") else rpath) + ".md"
+            try:
+                write_atomic(mpath, render_markdown(report, sha, event_hash).encode("utf-8"))
+            except OSError as exc:
+                print("determinity-attest: cannot write %s: %s" % (mpath, exc.strerror or exc), file=sys.stderr)
+                rc = 1
+        if not a.report:
+            prune(rdir, cfg["keep_reports"])
+    if a.json:
+        sys.stdout.write(data.decode("utf-8"))
+    else:
+        sys.stdout.write(render_table(report, a.quiet))
+        print("report: %s sha256 %s; audit event %s" % (rpath, sha, event_hash[:16] if event_hash else "NOT written"))
+    sys.stdout.flush()
+    if rc != 0 and a.notify_cmd:
+        notify(a.notify_cmd, summary_text(report, rpath, sha))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

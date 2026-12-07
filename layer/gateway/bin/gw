@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""gw: thin client for agents to call the determinity gateway. Stdlib only; prints JSON.
+
+  gw <action> [--param k=v ...] [--json-param k=JSON ...] [--plan] [--plan-id ID]
+  gw --health
+
+  --param k=v        a string param (repeatable)
+  --json-param k=J   a param given as JSON, e.g. --json-param 'args=["pods","-o","wide"]' for a list param
+  --plan             POST /plan/<action> (writes: the gateway raises the approval ask and returns plan_id)
+  --plan-id ID       for a write: the plan a person approved
+  --url URL          gateway base URL (default $GATEWAY_URL, else http://determinity-gateway:8780)
+  --token-file F     file holding this agent's gateway token (default $GATEWAY_TOKEN, else $GATEWAY_TOKEN_FILE)
+  --timeout S        seconds (default 60)
+
+Exit codes (the same contract as the local guard scripts it replaces; unknown is never green):
+  0  ok: the gateway answered 2xx
+  1  upstream error: the call was allowed but the upstream (or the command) answered with an error
+  2  refused: the gateway refused the call by policy ({"error": "refused"}); report it, never work around it
+  3  unreachable: the gateway, or something it depends on, could not be reached ({"error": "unavailable"})
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+DEFAULT_URL = "http://determinity-gateway:8780"
+
+
+def emit(obj):
+    print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def parse_params(pairs, json_pairs):
+    params = {}
+    for p in pairs or []:
+        if "=" not in p:
+            raise ValueError("--param needs k=v, got %r" % p)
+        k, v = p.split("=", 1)
+        params[k] = v
+    for p in json_pairs or []:
+        if "=" not in p:
+            raise ValueError("--json-param needs k=JSON, got %r" % p)
+        k, v = p.split("=", 1)
+        params[k] = json.loads(v)
+    return params
+
+
+def token(args):
+    if args.token_file:
+        with open(args.token_file, encoding="utf-8") as fh:
+            return fh.read().strip()
+    if os.environ.get("GATEWAY_TOKEN"):
+        return os.environ["GATEWAY_TOKEN"].strip()
+    if os.environ.get("GATEWAY_TOKEN_FILE"):
+        with open(os.environ["GATEWAY_TOKEN_FILE"], encoding="utf-8") as fh:
+            return fh.read().strip()
+    return ""
+
+
+def classify(status, body):
+    if 200 <= status < 300:
+        return 0
+    err = body.get("error") if isinstance(body, dict) else None
+    if err == "refused":
+        return 2
+    if err == "unavailable":
+        return 3
+    return 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="gw", description="Call a determinity gateway action; prints JSON.")
+    ap.add_argument("action", nargs="?")
+    ap.add_argument("--param", action="append", metavar="K=V")
+    ap.add_argument("--json-param", action="append", metavar="K=JSON")
+    ap.add_argument("--plan", action="store_true")
+    ap.add_argument("--plan-id")
+    ap.add_argument("--url", default=os.environ.get("GATEWAY_URL", DEFAULT_URL))
+    ap.add_argument("--token-file")
+    ap.add_argument("--timeout", type=float, default=60)
+    ap.add_argument("--health", action="store_true")
+    args = ap.parse_args(argv)
+    base = args.url.rstrip("/")
+    if args.health:
+        req = urllib.request.Request(base + "/healthz")
+    else:
+        if not args.action:
+            ap.print_usage(sys.stderr)
+            return 2
+        try:
+            params = parse_params(args.param, args.json_param)
+            tok = token(args)
+        except (ValueError, OSError) as exc:
+            emit({"error": "usage", "reason": str(exc)})
+            return 2
+        body = {"params": params}
+        if args.plan_id:
+            body["plan_id"] = args.plan_id
+        route = "plan" if args.plan else "act"
+        req = urllib.request.Request("%s/%s/%s" % (base, route, args.action), data=json.dumps(body).encode(),
+                                     method="POST", headers={"Content-Type": "application/json",
+                                                             "Authorization": "Bearer " + tok})
+    try:
+        try:
+            resp = urllib.request.urlopen(req, timeout=args.timeout)
+        except urllib.error.HTTPError as e:
+            resp = e
+        status, raw = resp.status if hasattr(resp, "status") else resp.code, resp.read()
+    except (urllib.error.URLError, OSError) as exc:
+        emit({"error": "unreachable", "reason": str(getattr(exc, "reason", exc)), "url": base})
+        return 3
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        parsed = {"status": status, "body": raw.decode("utf-8", "replace")}
+    emit(parsed)
+    return classify(status, parsed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

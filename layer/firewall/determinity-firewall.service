@@ -1,0 +1,16 @@
+[Unit]
+Description=determinity default-deny egress for the agent bridge (firewall v2)
+# Re-applied whenever Docker (re)starts, after it has created the agent network and its own chains.
+After=docker.service
+PartOf=docker.service
+# Not enabled by install.sh. Check the rules first: determinity-firewall apply --dry-run
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/determinity-firewall apply
+ExecReload=/usr/bin/python3 -I /usr/local/sbin/determinity-firewall apply
+ExecStop=/usr/bin/python3 -I /usr/local/sbin/determinity-firewall remove
+
+[Install]
+WantedBy=docker.service

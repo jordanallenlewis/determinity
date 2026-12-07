@@ -1,0 +1,4 @@
+# sha256 of each agent's gateway token, then the agent name. Never the token itself.
+#   T=$(openssl rand -hex 32); printf %s "$T" | python3 model_gateway.py --hash-token --agent ops-agent >> tokens
+# The line below is the hash of the placeholder token "example-token-do-not-use".
+3690a4a2ed3b26b46a696e9ab873a300d9da3ae56bc84352e2bf724885c91dfd  ops-agent

@@ -1,0 +1,7 @@
+# determinity-attest from a user crontab (no root, no systemd): crontab -e, then paste one line.
+# The user must be able to run docker (docker group). cron runs sh with HOME set; PATH is short, so set it.
+# Hourly at minute 17: report + Markdown, a chat message on failure, output appended to a log.
+PATH=/usr/local/bin:/usr/bin:/bin
+17 * * * * $HOME/determinity/bin/determinity-attest --config $HOME/.config/determinity/attest.json --markdown --quiet --notify-cmd "$HOME/determinity/layer/attest/notify-webhook --url-file $HOME/.config/determinity/webhook-url" >> $HOME/.local/state/determinity/attest/cron.log 2>&1
+# Optional: keep the cron log short.
+# 30 3 * * 0 tail -n 5000 $HOME/.local/state/determinity/attest/cron.log > $HOME/.local/state/determinity/attest/cron.log.tmp && mv $HOME/.local/state/determinity/attest/cron.log.tmp $HOME/.local/state/determinity/attest/cron.log

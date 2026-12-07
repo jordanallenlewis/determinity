@@ -1,4 +1,53 @@
 {
-  "agent-a": ["weather.read", "service.restart"],
-  "agent-b": ["weather.read"]
+  "_comment": "Example gateway v2 ACL. Agent names, addresses and principals are placeholders.",
+  "agents": {
+    "ops-agent": {
+      "actions": [
+        "k8s.read",
+        "k8s.job.get",
+        "k8s.job.delete-failed",
+        "sql.metadata.query",
+        "gitlab.mr.read",
+        "gitlab.mr.diff",
+        "gitlab.mr.note",
+        "jira.issue.read"
+      ],
+      "clearance": [
+        "metadata",
+        "internal"
+      ],
+      "sources": [
+        "172.28.0.10"
+      ],
+      "trinity_principals": [
+        "agents-service-user"
+      ],
+      "rate": {
+        "per_minute": 60,
+        "per_hour": 1200
+      },
+      "action_rate": {
+        "gitlab.mr.note": {
+          "per_hour": 5
+        },
+        "k8s.read": {
+          "per_minute": 30
+        }
+      }
+    },
+    "report-agent": {
+      "actions": [
+        "sql.metadata.query"
+      ],
+      "clearance": [
+        "metadata"
+      ],
+      "sources": [
+        "172.28.0.11"
+      ],
+      "rate": {
+        "per_minute": 10
+      }
+    }
+  }
 }

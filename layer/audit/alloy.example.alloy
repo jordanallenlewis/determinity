@@ -1,0 +1,43 @@
+// Grafana Alloy: ship determinity audit logs to Loki. Placeholders only: replace every <...> value.
+// Lines are shipped unchanged (each is a complete hash-chained JSON event, lib/audit.py).
+
+local.file_match "determinity_audit" {
+  path_targets = [
+    {"__path__" = "/var/lib/determinity/gateway/audit.jsonl", "component" = "gateway"},
+    {"__path__" = "/var/lib/determinity/egress-proxy/audit.jsonl", "component" = "egress-proxy"},
+    {"__path__" = "/var/lib/docker/volumes/determinity-model-gateway-state/_data/audit.jsonl", "component" = "model-gateway"},
+    {"__path__" = "/var/lib/determinity-addon/panic-audit.jsonl", "component" = "panic"},
+  ]
+}
+
+loki.source.file "determinity_audit" {
+  targets    = local.file_match.determinity_audit.targets
+  forward_to = [loki.process.determinity_audit.receiver]
+}
+
+loki.process "determinity_audit" {
+  stage.json {
+    expressions = { decision = "decision", agent = "agent", ts = "ts" }
+  }
+  stage.labels {
+    values = { decision = "" }
+  }
+  stage.timestamp {
+    source = "ts"
+    format = "RFC3339"
+  }
+  stage.static_labels {
+    values = { job = "determinity-audit" }
+  }
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "https://<loki.example.com>/loki/api/v1/push"
+    basic_auth {
+      username = "<loki-user>"
+      password = sys.env("LOKI_API_KEY")
+    }
+  }
+}

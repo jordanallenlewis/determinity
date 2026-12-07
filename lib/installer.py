@@ -26,12 +26,17 @@ RECORD = STATE + "/install-record.json"
 SBIN = "/usr/local/sbin"
 SYSTEMD = "/etc/systemd/system"
 ETC = "/etc/determinity"
+LIBDIR = "/usr/local/lib/determinity"
 
-DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "ops", "stuck-patch", "compose-override", "ui-mark"]
-ALL_COMPONENTS = DEFAULT_COMPONENTS
+DEFAULT_COMPONENTS = ["gateway", "caddy", "firewall-file", "firewall-v2", "egress-proxy", "ops", "stuck-patch", "compose-override",
+                      "ui-mark"]
+ALL_COMPONENTS = DEFAULT_COMPONENTS + ["panel"]  # panel: opt-in, it adds a container to the Trinity stack
 UNITS = {  # units enabled with --enable
     "gateway": ["determinity-gateway.service"],
     "ops": ["determinity-caretaker.timer", "determinity-ops-desk.timer", "determinity-capguard.timer"],
+    "egress-proxy": ["determinity-egress-proxy.service"],
+    "panel": ["determinity-panel-apply.path"],
+    # firewall-v2's unit is never enabled by the installer: it changes the host's packet filter
 }
 FIREWALL_TABLE = ("inet", "determinity_agents")
 FIREWALL_FILE = ETC + "/firewall/agents.nft"
@@ -163,8 +168,19 @@ def plan_items(repo, comps, trinity_dir):
     # the drift check ships with the add-on itself
     items.append(Item(os.path.join(repo, "determinity-addon-check"), SBIN + "/determinity-addon-check", 0o755))
     items.append(Item(os.path.join(repo, "release.json"), ETC + "/addon-release.json", 0o644))
+    # the shared audit library and its verifier ship with the add-on itself (used by gateway, proxy, panic)
+    items.append(Item(os.path.join(repo, "lib", "audit.py"), LIBDIR + "/audit.py", 0o644))
+    items.append(Item(os.path.join(repo, "bin", "determinity-audit-verify"), SBIN + "/determinity-audit-verify", 0o755))
+    items.append(Item(os.path.join(repo, "bin", "determinity-panic"), SBIN + "/determinity-panic", 0o755))
+    # the live controls attestation (cron-friendly; runs as a docker-group user or root)
+    items.append(Item(os.path.join(repo, "bin", "determinity-attest"), SBIN + "/determinity-attest", 0o755))
+    items.append(Item(os.path.join(L, "attest", "config.example.json"), ETC + "/attest/config.json", 0o644, "config"))
     if "gateway" in comps:
         add("gateway/gateway.py", SBIN + "/determinity-gateway", 0o755)
+        for mod in ("gw_exec.py", "gw_filters.py", "gw_kubectl.py", "gw_predicates.py", "gw_schema.py", "gw_sql.py",
+                    "actions.schema.json", "acl.schema.json"):  # the gateway finds them under LIBDIR/gateway
+            add("gateway/" + mod, LIBDIR + "/gateway/" + mod, 0o644)
+        add("gateway/bin/gw", LIBDIR + "/gateway/gw", 0o755)  # the agent client, to copy into agent images
         add("gateway/gateway.service", SYSTEMD + "/determinity-gateway.service", 0o644)
         add("gateway/actions.example.json", ETC + "/gateway/actions.json", 0o644, "config")
         add("gateway/acl.example.json", ETC + "/gateway/acl.json", 0o644, "config")
@@ -175,6 +191,15 @@ def plan_items(repo, comps, trinity_dir):
         add("caddy/tinyauth.env.example", ETC + "/caddy/tinyauth.env.example", 0o644)
     if "firewall-file" in comps:
         add("firewall/agents.nft.example", ETC + "/firewall/agents.nft", 0o644, "config")
+    if "firewall-v2" in comps:
+        add("firewall/determinity-firewall", SBIN + "/determinity-firewall", 0o755)
+        add("firewall/determinity-firewall.service", SYSTEMD + "/determinity-firewall.service", 0o644)
+        add("firewall/egress.example.json", ETC + "/firewall/egress.json", 0o644, "config")
+    if "egress-proxy" in comps:
+        add("egress-proxy/egress_proxy.py", SBIN + "/determinity-egress-proxy", 0o755)
+        add("egress-proxy/egress-proxy.service", SYSTEMD + "/determinity-egress-proxy.service", 0o644)
+        add("egress-proxy/config.example.json", ETC + "/egress-proxy/config.json", 0o644, "config")
+        add("egress-proxy/config.schema.json", ETC + "/egress-proxy/config.schema.json", 0o644)
     if "ops" in comps:
         for t in ("caretaker", "ops-desk", "capguard"):
             add("ops/%s/determinity-%s" % (t, t), "%s/determinity-%s" % (SBIN, t), 0o755)
@@ -191,6 +216,12 @@ def plan_items(repo, comps, trinity_dir):
         add("ui-mark/determinity-mark.css", trinity_dir + "/ui-mark/determinity-mark.css", 0o644)
         add("ui-mark/determinity-mark.conf", trinity_dir + "/ui-mark/determinity-mark.conf", 0o644)
         add("ui-mark/docker-compose.determinity-ui-mark.yml", trinity_dir + "/docker-compose.determinity-ui-mark.yml", 0o644)
+    if "panel" in comps:  # Determinity's page in Trinity: the applier on the host, the rest for docker compose
+        add("panel/determinity-panel-apply", SBIN + "/determinity-panel-apply", 0o755)
+        add("panel/determinity-panel-apply.path", SYSTEMD + "/determinity-panel-apply.path", 0o644)
+        add("panel/determinity-panel-apply.service", SYSTEMD + "/determinity-panel-apply.service", 0o644)
+        for f in ("determinity_panel.py", "addon-manifest.json", "Dockerfile", "docker-compose.determinity-panel.yml"):
+            add("panel/" + f, LIBDIR + "/panel/" + f, 0o644)
     return items
 
 

@@ -1,0 +1,66 @@
+# determinity model gateway, run by a user in the docker group (no root systemd unit on the host).
+#
+#   docker compose -f layer/model-gateway/docker-compose.model-gateway.yml up -d --build
+#
+# Volumes:
+#   ./etc (bind, read-only)                    config.json, tokens (sha256 hashes only)
+#   determinity-model-gateway-creds (volume)   the AWS credential: aws-credentials (a shared credentials file) or
+#                                              bedrock-api-key; files owned by uid 10001, mode 0600, written with
+#                                              ../gateway/gateway-secret --volume determinity-model-gateway-creds
+#                                              --image determinity-model-gateway:local; agents never mount it
+#   determinity-model-gateway-state (volume)   usage.json (daily budgets) and audit.jsonl
+#
+# Networks: the gateway joins the agent bridge at a fixed address (agents reach it there; with identity
+# token+source_ip their container address is part of their identity) and its own upstream network for HTTPS to
+# Bedrock, so the agent bridge's default-deny firewall rules need no exception for AWS.
+name: determinity-model-gateway
+
+services:
+  model-gateway:
+    build:
+      context: ../..
+      dockerfile: layer/model-gateway/Dockerfile
+    image: determinity-model-gateway:local
+    container_name: determinity-model-gateway
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 256m
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      MODEL_GATEWAY_CONFIG: /etc/determinity/model-gateway/config.json
+      MODEL_GATEWAY_TOKENS: /etc/determinity/model-gateway/tokens
+      MODEL_GATEWAY_AWS_AUTH: ${MODEL_GATEWAY_AWS_AUTH:-file}
+      AWS_PROFILE: ${MODEL_GATEWAY_AWS_PROFILE:-default}
+      # the host's kill-switch directory, so determinity-panic (touch /etc/determinity/model-gateway.disable) stops
+      # every model request
+      MODEL_GATEWAY_DISABLE: /run/determinity-switch/model-gateway.disable
+    volumes:
+      - ./etc:/etc/determinity/model-gateway:ro
+      - determinity-model-gateway-creds:/run/determinity-creds:ro
+      - determinity-model-gateway-state:/var/lib/determinity/model-gateway
+      - ${DETERMINITY_SWITCH_DIR:-/etc/determinity}:/run/determinity-switch:ro
+    networks:
+      agents:
+        ipv4_address: ${MODEL_GATEWAY_AGENT_IP:-172.28.255.251}
+      upstream: {}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+
+volumes:
+  determinity-model-gateway-creds:
+    name: determinity-model-gateway-creds
+  determinity-model-gateway-state:
+    name: determinity-model-gateway-state
+
+networks:
+  agents:
+    external: true
+    name: ${AGENT_NETWORK:-trinity-agent-network}
+  upstream:
+    name: determinity-model-gateway-upstream

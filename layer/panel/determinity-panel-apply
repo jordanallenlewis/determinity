@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""determinity-panel-apply: applies what Determinity's page in Trinity asked for. Runs on the host as root, started
+by determinity-panel-apply.path when the panel drops a request file. Standard library only.
+
+The panel container cannot change anything itself. It writes <state>/desired.json and one request file per kind
+under <state>/requests/; this program reads them, applies each change with the host's own tools, writes
+<state>/applied.json (what was applied and what failed, per key) and appends every step to its hash-chained audit
+log. Requests are processed once and removed.
+
+  apply        settings from desired.json:
+                 gateway_writes off|on        touch / remove /etc/determinity/gateway.disable
+                 egress_mode enforce|observe  set "mode" in the egress-proxy config, then reload the proxy
+                 attest_every_minutes N       a timer drop-in for determinity-attest.timer
+                 nav_subtitle TEXT            PUT /api/settings/nav-subtitle on Trinity (admin token file)
+  attest       systemctl start --no-block determinity-attest.service
+  panic        determinity-panic --json
+  panic-undo   determinity-panic --undo --json
+
+--init creates the panel's state directory (owned by the panel's uid), a random bearer token in
+/etc/determinity/panel/token (0600 root, readable by the panel uid through an ACL) and its copy for Trinity in
+<addons-dir>/determinity.token (readable by Trinity's backend uid), copies the manifest there, and grants the
+panel uid read access to the files it shows. --dry-run prints what would run. --root prefixes every host path
+(tests).
+"""
+import argparse
+import json
+import os
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (os.path.join(HERE, "..", "..", "lib"), "/usr/local/lib/determinity"):
+    if os.path.exists(os.path.join(_p, "audit.py")):
+        sys.path.insert(0, _p)
+        break
+import audit  # noqa: E402
+
+ETC = "/etc/determinity"
+STATE = "/var/lib/determinity-panel"
+AUDIT = "/var/lib/determinity-addon/panel-apply-audit.jsonl"
+EGRESS_CONFIG = ETC + "/egress-proxy/config.json"
+GATEWAY_DISABLE = ETC + "/gateway.disable"
+TIMER_DROPIN = "/etc/systemd/system/determinity-attest.timer.d/50-panel.conf"
+TOKEN = ETC + "/panel/token"
+TRINITY_TOKEN_FILES = ("/etc/determinity/panel/trinity-token", "/etc/determinity/panic/trinity-token")
+PANIC = "/usr/local/sbin/determinity-panic"
+PANEL_UID = 10003
+TRINITY_UID = 1000
+READ_GRANTS = (ETC + "/gateway/actions.json", ETC + "/gateway/acl.json", EGRESS_CONFIG,
+               "/var/lib/determinity/gateway", "/var/lib/determinity/egress-proxy", "/var/lib/determinity-addon/panic.json",
+               "/var/lib/determinity-attest")
+SUBTITLE_MAX = 40  # determinity_panel.SUBTITLE_MAX
+ORDER = ("panic", "panic-undo", "apply", "attest")  # a panic is applied before anything else that is waiting
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+class Applier:
+    def __init__(self, a):
+        self.a = a
+        self.root = a.root.rstrip("/")
+        self.audit = audit.AuditWriter(self.p(AUDIT), "panel-apply") if not a.dry_run else None
+        self.out = []
+
+    def p(self, logical):
+        return self.root + logical
+
+    def log(self, actor, action, ok, detail):
+        self.out.append({"action": action, "ok": ok, "detail": detail})
+        if self.audit is not None:
+            os.makedirs(os.path.dirname(self.p(AUDIT)), exist_ok=True)
+            self.audit.write(actor=actor, action=action, decision="allow" if ok else "error", detail={"result": detail[:300]})
+
+    def run_cmd(self, argv, timeout=120):
+        if self.a.dry_run:
+            return True, "would run: " + " ".join(argv)
+        try:
+            r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                               timeout=timeout)
+            return r.returncode == 0, (r.stdout.strip().splitlines() or [""])[-1][:300]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, type(exc).__name__
+
+    def write_file(self, logical, text, mode=0o644):
+        """Atomic write that never follows a link: the directory and the target must not be links, and the temp file
+        is created fresh (O_CREAT|O_EXCL|O_NOFOLLOW, random name) under the directory's fd. The state directory is
+        owned by the panel uid, so anything it can plant there (a link named like our temp file, a link in place of
+        the target) is refused or replaced, never written through."""
+        real = self.p(logical)
+        if self.a.dry_run:
+            return
+        d, base = os.path.split(real)
+        os.makedirs(d, exist_ok=True)
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            tmp = None
+            for _ in range(16):
+                name = ".%s.%s.panel-tmp" % (base, secrets.token_hex(8))
+                try:
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+                except FileExistsError:
+                    continue
+                tmp = name
+                break
+            if tmp is None:
+                raise OSError("no free temp name in %s" % d)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fchmod(fh.fileno(), mode)
+                    os.fsync(fh.fileno())
+                os.replace(tmp, base, src_dir_fd=dfd, dst_dir_fd=dfd)  # rename replaces a link, never follows it
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=dfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(dfd)
+
+    # ---- one setting each ------------------------------------------------------------------------------------
+    def set_gateway_writes(self, v):
+        real = self.p(GATEWAY_DISABLE)
+        if v == "off":
+            if os.path.exists(real):
+                return True, "kill switch already set"
+            self.write_file(GATEWAY_DISABLE, "set by determinity-panel-apply at %s\n" % now())
+            return True, "kill switch set: gateway write actions refused"
+        if not os.path.exists(real):
+            return True, "kill switch already clear"
+        if not self.a.dry_run:
+            os.remove(real)
+        return True, "kill switch removed: gateway write actions allowed"
+
+    def set_egress_mode(self, v):
+        try:
+            with open(self.p(EGRESS_CONFIG), encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError) as exc:
+            return False, "cannot read the egress-proxy config: %s" % type(exc).__name__
+        if cfg.get("mode", "enforce") == v:
+            return True, "egress mode already %s" % v
+        cfg["mode"] = v
+        self.write_file(EGRESS_CONFIG, json.dumps(cfg, indent=2) + "\n",
+                        os.stat(self.p(EGRESS_CONFIG)).st_mode & 0o777)
+        ok, out = self.run_cmd(["systemctl", "try-reload-or-restart", "determinity-egress-proxy.service"])
+        return ok, ("egress mode %s, proxy reloaded" % v) if ok else ("config written, reload failed: " + out)
+
+    def set_attest_every(self, minutes):
+        text = ("# written by determinity-panel-apply; delete this file to return to the packaged schedule\n"
+                "[Timer]\nOnCalendar=\nOnBootSec=5min\nOnUnitActiveSec=%dmin\nRandomizedDelaySec=60\n" % int(minutes))
+        self.write_file(TIMER_DROPIN, text)
+        ok, out = self.run_cmd(["systemctl", "daemon-reload"])
+        if ok:
+            ok, out = self.run_cmd(["systemctl", "restart", "determinity-attest.timer"])
+        return ok, ("attestation every %d minutes" % int(minutes)) if ok else out
+
+    def trinity_token(self):
+        for f in ([self.a.trinity_token_file] if self.a.trinity_token_file else TRINITY_TOKEN_FILES):
+            try:
+                with open(self.p(f), encoding="utf-8") as fh:
+                    t = fh.read().strip()
+                if t:
+                    return t
+            except OSError:
+                continue
+        return None
+
+    def set_nav_subtitle(self, text):
+        url = self.a.trinity_url.rstrip("/") + "/api/settings/nav-subtitle"
+        if self.a.dry_run:
+            return True, "would PUT %s" % url
+        tok = self.trinity_token()
+        if not tok:
+            return False, "no Trinity admin token file: subtitle not set"
+        req = urllib.request.Request(url, data=json.dumps({"value": text}).encode(), method="PUT",
+                                     headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20):
+                return True, "navbar subtitle set" if text else "navbar subtitle cleared"
+        except urllib.error.HTTPError as e:
+            return False, "Trinity answered HTTP %d (needs a Trinity with the nav-subtitle setting and an admin key)" % e.code
+        except Exception as exc:
+            return False, "Trinity unreachable: %s" % type(exc).__name__
+
+    SETTERS = {"gateway_writes": "set_gateway_writes", "egress_mode": "set_egress_mode",
+               "attest_every_minutes": "set_attest_every", "nav_subtitle": "set_nav_subtitle"}
+
+    # ---- requests --------------------------------------------------------------------------------------------
+    def read_json(self, logical, default):
+        """Reads panel-written JSON without following a link (O_NOFOLLOW): root never reads a host file on the
+        panel's behalf."""
+        try:
+            fd = os.open(self.p(logical), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return default
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return default
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                fd = None
+                return json.load(fh)
+        except (OSError, ValueError):
+            return default
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @staticmethod
+    def check_value(key, v):
+        """The panel's own schema (determinity_panel.SCHEMA), checked again here: desired.json is panel-writable."""
+        if key == "gateway_writes":
+            return v in ("on", "off")
+        if key == "egress_mode":
+            return v in ("enforce", "observe")
+        if key == "attest_every_minutes":
+            return isinstance(v, int) and not isinstance(v, bool) and 15 <= v <= 1440
+        if key == "nav_subtitle":
+            return isinstance(v, str) and len(v) <= SUBTITLE_MAX and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+        return False
+
+    def do_apply(self, req):
+        desired = self.read_json(STATE + "/desired.json", {})
+        applied = self.read_json(STATE + "/applied.json", {})
+        values = desired.get("values", {}) if isinstance(desired, dict) else {}
+        if not isinstance(values, dict):
+            values = {}
+        req_keys = req.get("keys") if isinstance(req.get("keys"), list) else None
+        keys = [k for k in (req_keys or list(values.keys())) if isinstance(k, str) if k in self.SETTERS and k in values]
+        if not isinstance(applied, dict):
+            applied = {}
+        # only known settings are carried over from the panel-writable applied.json
+        results = {k: v for k, v in (applied.get("results") or {}).items() if k in self.SETTERS} \
+            if isinstance(applied.get("results"), dict) else {}
+        done = {k: v for k, v in (applied.get("values") or {}).items() if k in self.SETTERS and self.check_value(k, v)} \
+            if isinstance(applied.get("values"), dict) else {}
+        for k in keys:
+            if not self.check_value(k, values[k]):
+                ok, detail = False, "refused: %s value is outside the panel's schema" % k
+            else:
+                try:
+                    ok, detail = getattr(self, self.SETTERS[k])(values[k])
+                except Exception as exc:  # one broken setting never blocks the others
+                    ok, detail = False, "failed: %s" % type(exc).__name__
+            results[k] = {"ok": ok, "detail": detail, "at": now()}
+            if ok:
+                done[k] = values[k]
+            self.log(req.get("actor", "panel"), "apply " + k, ok, detail)
+        if not self.a.dry_run:
+            self.write_file(STATE + "/applied.json", json.dumps(
+                {"values": done, "results": results, "applied_at": _iso_ms()}, indent=2) + "\n", 0o644)
+
+    def do_attest(self, req):
+        ok, out = self.run_cmd(["systemctl", "start", "--no-block", "determinity-attest.service"])
+        self.log(req.get("actor", "panel"), "attest", ok, out or "attestation started")
+
+    def do_panic(self, req, undo=False):
+        argv = [self.p(PANIC), "--json"] + (["--undo"] if undo else [])
+        ok, out = self.run_cmd(argv, timeout=300)
+        self.log(req.get("actor", "panel"), "panic-undo" if undo else "panic", ok, out)
+
+    def process(self):
+        rdir = self.p(STATE + "/requests")
+        try:
+            names = os.listdir(rdir)
+        except OSError:
+            names = []
+        for kind in ORDER:
+            name = kind + ".request"
+            if name not in names:
+                continue
+            path = os.path.join(rdir, name)
+            req = self.read_json(STATE + "/requests/" + name, {})
+            if not self.a.dry_run:
+                os.remove(path)  # removed first: a failing request is reported once, never retried in a loop
+            actor = str(req.get("actor") or "unknown")[:120]
+            req["actor"] = "user:" + actor
+            if kind == "apply":
+                self.do_apply(req)
+            elif kind == "attest":
+                self.do_attest(req)
+            else:
+                self.do_panic(req, undo=(kind == "panic-undo"))
+        return self.out
+
+    # ---- --init ----------------------------------------------------------------------------------------------
+    def init(self, addons_dir, manifest):
+        steps = []
+        state = self.p(STATE)
+        if not self.a.dry_run:
+            # the panel uid owns the state directory and can plant a link in place of requests/; chmod and chown go
+            # through O_NOFOLLOW directory fds, so a re-run of --init never hands a link's target to the panel uid
+            os.makedirs(state, exist_ok=True)
+            fds = []
+            try:
+                fds.append(_open_real_dir(state))
+                try:
+                    os.mkdir("requests", 0o750, dir_fd=fds[0])
+                except FileExistsError:
+                    pass
+                fds.append(_open_real_dir("requests", fds[0], state))
+                for fd in fds:
+                    os.fchmod(fd, 0o750)
+                    _chown(fd, PANEL_UID, PANEL_UID)
+            finally:
+                for fd in fds:
+                    os.close(fd)
+        steps.append("state directory %s owned by uid %d" % (STATE, PANEL_UID))
+        tok_real = self.p(TOKEN)
+        if os.path.exists(tok_real):
+            with open(tok_real, encoding="utf-8") as fh:
+                tok = fh.read().strip()
+            steps.append("token kept (%s)" % TOKEN)
+        else:
+            tok = secrets.token_urlsafe(32)
+            self.write_file(TOKEN, tok + "\n", 0o600)
+            steps.append("token created (%s)" % TOKEN)
+        dst = os.path.join(self.p(addons_dir), "determinity.token")
+        if not self.a.dry_run:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            try:
+                os.unlink(dst + ".tmp")
+            except FileNotFoundError:
+                pass
+            with os.fdopen(os.open(dst + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400),
+                           "w", encoding="utf-8") as fh:
+                fh.write(tok + "\n")
+            os.chmod(dst + ".tmp", 0o400)
+            _chown(dst + ".tmp", TRINITY_UID, TRINITY_UID)
+            os.replace(dst + ".tmp", dst)
+            shutil.copyfile(manifest, os.path.join(self.p(addons_dir), "determinity.json"))
+            os.chmod(os.path.join(self.p(addons_dir), "determinity.json"), 0o644)
+        steps.append("Trinity copy %s/determinity.token (uid %d, 0400) and manifest determinity.json" % (addons_dir, TRINITY_UID))
+        grants = [TOKEN] + list(READ_GRANTS)
+        for g in grants:
+            real = self.p(g)
+            if not os.path.exists(real):
+                steps.append("skipped read grant (absent): " + g)
+                continue
+            argv = ["setfacl"] + (["-R", "-m", "u:%d:rX" % PANEL_UID, "-d", "-m", "u:%d:rX" % PANEL_UID]
+                                  if os.path.isdir(real) else ["-m", "u:%d:r" % PANEL_UID]) + [real]
+            ok, out = self.run_cmd(argv)
+            steps.append(("read grant " if ok else "read grant FAILED (%s) " % out) + g)
+        return steps
+
+
+def _iso_ms():
+    t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int((t % 1) * 1000)
+
+
+def _open_real_dir(path, dir_fd=None, parent=""):
+    """An fd for a directory that is not a link (O_NOFOLLOW|O_DIRECTORY); anything else stops --init."""
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:  # ELOOP for a link, ENOTDIR for a file
+        raise SystemExit("determinity-panel-apply --init: refusing %s: it is a link or not a directory (%s); "
+                         "remove it and run --init again" % (os.path.join(parent, path), exc.strerror))
+
+
+def _chown(path, uid, gid):
+    try:
+        os.chown(path, uid, gid)
+    except PermissionError:  # tests run unprivileged
+        pass
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="determinity-panel-apply", description=__doc__.split("\n")[0])
+    ap.add_argument("--root", default="/", help="prefix for every host path (tests)")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--trinity-url", default=os.environ.get("TRINITY_URL", "http://127.0.0.1:8000"))
+    ap.add_argument("--trinity-token-file", help="Trinity admin key for the navbar subtitle (default: %s)" % ", ".join(TRINITY_TOKEN_FILES))
+    ap.add_argument("--init", action="store_true", help="create the state directory, the token and the read grants")
+    ap.add_argument("--addons-dir", default="/etc/trinity/addons.d")
+    ap.add_argument("--manifest", default="/usr/local/lib/determinity/panel/addon-manifest.json")
+    a = ap.parse_args(argv)
+    ap_ = Applier(a)
+    if a.init:
+        for s in ap_.init(a.addons_dir, a.manifest):
+            print(s)
+        return 0
+    out = ap_.process()
+    print(json.dumps({"ok": all(o["ok"] for o in out), "steps": out}, sort_keys=True))
+    return 0 if all(o["ok"] for o in out) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

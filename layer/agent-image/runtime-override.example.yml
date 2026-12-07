@@ -1,0 +1,53 @@
+# Runtime hardening for agent containers: what to set, and where it can be set.
+#
+# Trinity's backend creates agent containers itself (Docker SDK, services/agent_service/crud.py), so a compose
+# override cannot reach them. As of Trinity v1.0.5 the backend already sets, for every agent:
+#   cap_drop: [ALL] plus a small cap_add set, security_opt apparmor:docker-default, a noexec,nosuid /tmp tmpfs,
+#   mem/cpu limits, and read_only: false.
+# What is missing is no-new-privileges and a read-only root. Two ways to add them without touching Trinity:
+#
+# 1. Host-wide no-new-privileges (applies to Trinity's agents too): /etc/docker/daemon.json
+#        { "no-new-privileges": true }
+#    then `sudo systemctl restart docker`. See daemon.json.example and the caveat in README.md.
+#
+# 2. For agent containers you run yourself (a canary, a standalone agent, a CI job using the hardened image),
+#    or as the reference for an upstream change to Trinity's container create call, merge the anchor below
+#    into a compose service. Read-only root works only with every path Trinity needs writable mounted
+#    (README.md, "What Trinity needs writable").
+#
+# Usage in your own compose file:
+#   services:
+#     my-agent:
+#       image: trinity-agent-base:v1.1.0-rc1-determinity
+#       <<: *determinity-agent-runtime
+
+x-determinity-agent-runtime: &determinity-agent-runtime
+  user: "1000:1000"
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+    - apparmor:docker-default
+  cap_drop:
+    - ALL
+  # Writable paths. Named volumes keep state across restarts; tmpfs is wiped on every start.
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=256m
+    - /var/lib/trinity:rw,nosuid,size=1m,uid=1000,gid=1000
+    - /workspace:rw,nosuid,size=512m,uid=1000,gid=1000
+    - /data:rw,nosuid,size=512m,uid=1000,gid=1000
+    - /logs:rw,nosuid,size=64m,uid=1000,gid=1000
+  volumes:
+    - agent-home:/home/developer        # workspace, ~/.claude, ~/.local (pip --user at boot), TMPDIR=~/.tmp
+  environment:
+    TMPDIR: /home/developer/.tmp
+  networks:
+    - trinity-agent
+  pids_limit: 512
+  mem_limit: 4g
+
+# An equivalent docker run, for a one-off check of the image:
+#   docker run --rm -it --read-only --security-opt no-new-privileges:true --cap-drop ALL \
+#     --tmpfs /tmp:rw,noexec,nosuid --tmpfs /var/lib/trinity:rw,uid=1000,gid=1000 \
+#     --tmpfs /workspace:rw,uid=1000,gid=1000 --tmpfs /data:rw,uid=1000,gid=1000 --tmpfs /logs:rw,uid=1000,gid=1000 \
+#     -v agent-home:/home/developer -e TMPDIR=/home/developer/.tmp \
+#     --entrypoint /usr/local/bin/determinity-selftest trinity-agent-base:v1.1.0-rc1-determinity --strict

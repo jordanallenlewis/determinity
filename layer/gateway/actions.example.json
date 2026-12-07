@@ -1,39 +1,371 @@
 {
-  "_comment": "Placeholders only. 'describe' (optional, write actions) is the plain sentence the approver reads; {param} placeholders are filled with the exact values. credential.ref names a root-only file under /etc/determinity/gateway/creds/ (never the value). 'header' and 'prefix' say how the credential is sent. 'sensitive': true keeps param values out of the log. A param with 'secret': true is never sent to Trinity (the approver sees '(secret, not shown)'); a sensitive action that marks no param secret has every param treated as secret. Params used in the url go in the URL (percent-encoded); the rest of a non-GET call travel as a JSON body.",
-  "weather.read": {
+  "_comment": "Example gateway v2 catalogue. Every host, context, namespace and project id is a placeholder: replace them. Validate with: gateway.py --check",
+  "k8s.read": {
     "kind": "read",
+    "type": "exec",
+    "data_class": "internal",
+    "describe": "Read Kubernetes objects in the example-app namespaces (kubectl read-only policy, rules KR1-KR10)",
+    "argv": [
+      "/usr/local/bin/kubectl",
+      "--kubeconfig={cred:kubeconfig}",
+      "--context={context}",
+      "--namespace={namespace}",
+      "--request-timeout=30s",
+      "{cmd}"
+    ],
+    "params": {
+      "context": {
+        "pattern": "example-context"
+      },
+      "namespace": {
+        "pattern": "example-app|example-app-dev"
+      },
+      "cmd": {
+        "type": "list",
+        "max_items": 40,
+        "item_pattern": "[^\\u0000-\\u0008\\u000a-\\u001f\\u007f]{1,1024}",
+        "value_short": "olcL"
+      }
+    },
+    "validate": {
+      "kubectl": {
+        "targets": [
+          {
+            "context": "example-context",
+            "namespace": "example-app"
+          },
+          {
+            "context": "example-context",
+            "namespace": "example-app-dev"
+          }
+        ],
+        "max_tail": 2000,
+        "max_since": "24h",
+        "refuse_formats": [
+          "yaml"
+        ]
+      }
+    },
+    "env": {
+      "HOME": "/tmp",
+      "KUBECACHEDIR": "/tmp/kube-cache"
+    },
+    "timeout": 45,
+    "max_output": 8388608,
+    "response": {
+      "redact": true,
+      "drop_fields": [
+        "items.metadata.managedFields",
+        "metadata.managedFields",
+        "items.metadata.annotations",
+        "metadata.annotations",
+        "items.spec.containers.env",
+        "spec.containers.env",
+        "items.spec.template.spec.containers.env",
+        "spec.template.spec.containers.env"
+      ],
+      "max_bytes": 4194304
+    }
+  },
+  "k8s.job.get": {
+    "kind": "read",
+    "type": "exec",
+    "data_class": "metadata",
+    "describe": "Read one Job in example-app as JSON",
+    "argv": [
+      "/usr/local/bin/kubectl",
+      "--kubeconfig={cred:kubeconfig}",
+      "--context=example-context",
+      "--namespace=example-app",
+      "--request-timeout=30s",
+      "get",
+      "job",
+      "{name}",
+      "-o",
+      "json"
+    ],
+    "params": {
+      "name": {
+        "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?"
+      }
+    },
+    "env": {
+      "HOME": "/tmp"
+    },
+    "timeout": 30,
+    "response": {
+      "drop_fields": [
+        "metadata.managedFields",
+        "metadata.annotations",
+        "spec.template.spec.containers.env"
+      ]
+    }
+  },
+  "k8s.job.delete-failed": {
+    "kind": "write",
+    "type": "exec",
+    "data_class": "metadata",
+    "describe": "Delete the failed Job {name} in example-app",
+    "effect": "Deletes one failed Job created by a CronJob, and its finished pod. The CronJob and its next runs are untouched.",
+    "argv": [
+      "/usr/local/bin/kubectl",
+      "--kubeconfig={cred:kubeconfig-write}",
+      "--context=example-context",
+      "--namespace=example-app",
+      "--request-timeout=30s",
+      "delete",
+      "job",
+      "{name}",
+      "--wait=false"
+    ],
+    "params": {
+      "name": {
+        "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?"
+      }
+    },
+    "precheck": {
+      "action": "k8s.job.get",
+      "params": {
+        "name": "{name}"
+      },
+      "predicates": [
+        {
+          "path": "kind",
+          "op": "eq",
+          "value": "Job"
+        },
+        {
+          "path": "metadata.name",
+          "op": "eq",
+          "value": "{name}"
+        },
+        {
+          "path": "metadata.namespace",
+          "op": "eq",
+          "value": "example-app"
+        },
+        {
+          "path": "metadata.ownerReferences.kind",
+          "op": "contains",
+          "value": "CronJob"
+        },
+        {
+          "path": "status.conditions",
+          "op": "any_item",
+          "where": [
+            {
+              "path": "type",
+              "op": "eq",
+              "value": "Failed"
+            },
+            {
+              "path": "status",
+              "op": "eq",
+              "value": "True"
+            },
+            {
+              "path": "lastTransitionTime",
+              "op": "older_than_s",
+              "value": 3600
+            }
+          ]
+        },
+        {
+          "any": [
+            {
+              "path": "status.active",
+              "op": "absent"
+            },
+            {
+              "path": "status.active",
+              "op": "eq",
+              "value": 0
+            }
+          ]
+        }
+      ]
+    },
+    "max_per_hour": 5,
+    "env": {
+      "HOME": "/tmp"
+    },
+    "timeout": 30
+  },
+  "sql.metadata.query": {
+    "kind": "read",
+    "data_class": "metadata",
+    "describe": "Run one metadata-only SQL query",
+    "method": "POST",
+    "url": "https://sql.example.com/api/v3/sql",
+    "credential": {
+      "ref": "sql-token"
+    },
+    "body": {
+      "sql": "{sql}"
+    },
+    "params": {
+      "sql": {
+        "pattern": "(?s).{1,20000}",
+        "validate": {
+          "sql": {
+            "relations": [
+              "sys.jobs",
+              "sys.jobs_recent",
+              "sys.reflections",
+              "sys.materializations",
+              "sys.queues",
+              "sys.nodes",
+              "sys.version",
+              "information_schema.*"
+            ],
+            "macros": true,
+            "max_length": 20000
+          }
+        }
+      }
+    },
+    "max_per_hour": 120,
+    "response": {
+      "drop_fields": [
+        "rows.query_text_params"
+      ],
+      "max_bytes": 1048576
+    }
+  },
+  "gitlab.mr.read": {
+    "kind": "read",
+    "data_class": "internal",
+    "describe": "Read merge request !{mr} of project {project}",
     "method": "GET",
-    "url": "https://api.example.com/v1/forecast?lat={lat}&lon={lon}",
-    "credential": {"ref": "weather-key", "header": "X-Api-Key", "prefix": ""},
+    "url": "https://gitlab.example.com/api/v4/projects/{project}/merge_requests/{mr}",
+    "credential": {
+      "ref": "gitlab-token",
+      "header": "PRIVATE-TOKEN",
+      "prefix": ""
+    },
     "params": {
-      "lat": {"pattern": "-?[0-9]{1,2}(\\.[0-9]{1,5})?"},
-      "lon": {"pattern": "-?[0-9]{1,3}(\\.[0-9]{1,5})?"}
+      "project": {
+        "pattern": "101|102"
+      },
+      "mr": {
+        "pattern": "[0-9]{1,7}"
+      }
+    },
+    "response": {
+      "keep_fields": [
+        "iid",
+        "project_id",
+        "title",
+        "description",
+        "state",
+        "sha",
+        "source_branch",
+        "target_branch",
+        "author.username",
+        "labels",
+        "web_url",
+        "updated_at",
+        "merge_status",
+        "draft"
+      ]
     }
   },
-  "service.restart": {
-    "kind": "write",
-    "method": "POST",
-    "url": "http://192.0.2.20/api/services/{id}",
-    "credential": {"ref": "service-token", "header": "Authorization", "prefix": "Bearer "},
-    "describe": "Restart service {id} ({state})",
-    "max_per_hour": 20,
+  "gitlab.mr.diff": {
+    "kind": "read",
+    "data_class": "internal",
+    "describe": "Read the changes of merge request !{mr} of project {project}",
+    "method": "GET",
+    "url": "https://gitlab.example.com/api/v4/projects/{project}/merge_requests/{mr}/diffs?per_page=50",
+    "credential": {
+      "ref": "gitlab-token",
+      "header": "PRIVATE-TOKEN",
+      "prefix": ""
+    },
     "params": {
-      "id": {"pattern": "[a-z0-9-]{1,32}"},
-      "state": {"pattern": "on|off"},
-      "timeout": {"pattern": "[0-9]{1,3}", "optional": true}
+      "project": {
+        "pattern": "101|102"
+      },
+      "mr": {
+        "pattern": "[0-9]{1,7}"
+      }
+    },
+    "response": {
+      "max_bytes": 1048576
     }
   },
-  "deploy.rollback": {
+  "gitlab.mr.note": {
     "kind": "write",
+    "data_class": "internal",
+    "describe": "Post one review note on MR !{mr} of project {project} for commit {head_sha}",
+    "effect": "Adds one comment to the merge request. It does not approve, merge or change code.",
     "method": "POST",
-    "url": "http://198.51.100.30/api/deploy/{env}/rollback",
-    "credential": {"ref": "deploy-key", "header": "X-Auth", "prefix": ""},
-    "describe": "Roll back the {env} environment",
-    "sensitive": true,
-    "max_per_hour": 3,
+    "url": "https://gitlab.example.com/api/v4/projects/{project}/merge_requests/{mr}/notes",
+    "credential": {
+      "ref": "gitlab-note-token",
+      "header": "PRIVATE-TOKEN",
+      "prefix": ""
+    },
+    "body": {
+      "body": "{note}"
+    },
     "params": {
-      "env": {"pattern": "prod|staging"},
-      "code": {"pattern": "[0-9]{4,8}", "secret": true}
+      "project": {
+        "pattern": "101|102"
+      },
+      "mr": {
+        "pattern": "[0-9]{1,7}"
+      },
+      "head_sha": {
+        "pattern": "[0-9a-f]{40}"
+      },
+      "note": {
+        "pattern": "(?s)[^\\u0000]{1,3000}"
+      }
+    },
+    "once_per": "{project}:{mr}:{head_sha}",
+    "precheck": {
+      "action": "gitlab.mr.read",
+      "params": {
+        "project": "{project}",
+        "mr": "{mr}"
+      },
+      "predicates": [
+        {
+          "path": "state",
+          "op": "eq",
+          "value": "opened"
+        },
+        {
+          "path": "sha",
+          "op": "eq",
+          "value": "{head_sha}"
+        }
+      ]
+    },
+    "max_per_hour": 10
+  },
+  "jira.issue.read": {
+    "kind": "read",
+    "data_class": "internal",
+    "describe": "Read Jira issue {key}",
+    "method": "GET",
+    "url": "https://jira.example.com/rest/api/3/issue/{key}?fields=summary,status,assignee,priority,labels,issuetype,description,updated",
+    "credential": {
+      "ref": "jira-basic",
+      "prefix": "Basic "
+    },
+    "params": {
+      "key": {
+        "pattern": "[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}"
+      }
+    },
+    "response": {
+      "drop_fields": [
+        "fields.assignee.emailAddress",
+        "fields.assignee.avatarUrls",
+        "fields.attachment"
+      ],
+      "max_bytes": 524288
     }
   }
 }

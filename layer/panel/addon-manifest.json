@@ -1,0 +1,117 @@
+{
+  "manifest_version": 1,
+  "id": "determinity",
+  "name": "Determinity",
+  "version": "0.2.0",
+  "description": "Guardrails for agent hosts: attestation, gateway policy, egress allowlist, kill switches.",
+  "icon": "shield",
+  "base_url": "http://determinity-panel:8790",
+  "token_file": "determinity.token",
+  "nav": {
+    "label": "Determinity"
+  },
+  "panels": [
+    {
+      "id": "overview",
+      "title": "Overview",
+      "path": "/panels/overview",
+      "refresh_seconds": 30
+    },
+    {
+      "id": "attestation",
+      "title": "Attestation",
+      "path": "/panels/attestation",
+      "refresh_seconds": 120
+    },
+    {
+      "id": "gateway",
+      "title": "Gateway",
+      "path": "/panels/gateway",
+      "refresh_seconds": 30
+    },
+    {
+      "id": "egress",
+      "title": "Egress",
+      "path": "/panels/egress",
+      "refresh_seconds": 60
+    },
+    {
+      "id": "agents",
+      "title": "Agent images",
+      "path": "/panels/agents",
+      "refresh_seconds": 300
+    }
+  ],
+  "settings": {
+    "path": "/settings",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "gateway_writes": {
+          "type": "string",
+          "title": "Gateway write actions",
+          "enum": [
+            "on",
+            "off"
+          ],
+          "default": "on",
+          "description": "off sets the gateway kill switch: every write action is refused until it is on again."
+        },
+        "egress_mode": {
+          "type": "string",
+          "title": "Egress mode",
+          "enum": [
+            "enforce",
+            "observe"
+          ],
+          "default": "enforce",
+          "description": "observe lets off-list requests through and logs them, to build the allowlist."
+        },
+        "attest_every_minutes": {
+          "type": "integer",
+          "title": "Attest every (minutes)",
+          "minimum": 15,
+          "maximum": 1440,
+          "default": 60
+        },
+        "nav_subtitle": {
+          "type": "string",
+          "title": "Navbar subtitle",
+          "maxLength": 40,
+          "default": "with Determinity",
+          "description": "The line under the Trinity name in the top bar. Empty clears it."
+        },
+        "host": {
+          "type": "string",
+          "title": "Host",
+          "readOnly": true,
+          "description": "From the latest attestation."
+        }
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "attest-now",
+      "label": "Run attestation now",
+      "description": "Probes every control on this host and records a report.",
+      "path": "/actions/attest-now"
+    },
+    {
+      "id": "panic",
+      "label": "Panic",
+      "path": "/actions/panic",
+      "danger": true,
+      "confirm_text": "panic",
+      "description": "Sets every kill switch, blocks agent egress at the firewall and stops all agents and schedules."
+    },
+    {
+      "id": "panic-undo",
+      "label": "Lift panic",
+      "path": "/actions/panic-undo",
+      "danger": true,
+      "confirm_text": "undo",
+      "description": "Removes the kill switches this panic set and lifts the firewall block. Agents stay stopped."
+    }
+  ]
+}

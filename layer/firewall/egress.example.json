@@ -1,0 +1,22 @@
+{
+  "_comment": "determinity-firewall config. Replace the example addresses. \"auto\" values are read from Docker (agent_if, exempt_sources) and resolv.conf (dns) at apply time.",
+  "backend": "auto",
+  "docker_network": "trinity-agent-network",
+  "agent_net": "172.28.0.0/16",
+  "host_gw": "172.28.0.1",
+  "agent_if": "auto",
+  "_host_ports": "8780 = gateway, 3128 = egress proxy; add 8790 for the GitHub broker",
+  "host_ports": [
+    8780,
+    3128
+  ],
+  "dns": [
+    "auto"
+  ],
+  "allow_tcp": [
+    "198.51.100.10:6443"
+  ],
+  "exempt_sources": [
+    "auto"
+  ]
+}

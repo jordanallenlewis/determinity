@@ -2,7 +2,7 @@
 
 A deterministic control layer for a self-hosted Trinity: an approval gateway for agent actions, a reverse-proxy sign-in gate, an agent firewall, ops timers and a compose override. It installs on an unmodified Trinity and changes none of Trinity's own files or images.
 
-Targets `abilityai/trinity` v1.1.0-rc1 (see `release.json`). With the image pins in use (pin mode: no `TRINITY_<SVC>_IMAGE` set), the installer refuses any `TRINITY_IMAGE_TAG` other than `v1.1.0-rc1` (or `1.1.0-rc1`), including `latest` (upstream's `.env.example` default), an empty value, a missing line and a missing or unreadable `.env`; `--force` does not pass it. With all four `TRINITY_<SVC>_IMAGE` set (override mode) the variables choose the images and the version gate does not cover them; the installer and `determinity-addon-check` say so. Status: v0.1.0 draft.
+Targets `abilityai/trinity` v1.1.0-rc1 (see `release.json`). With the image pins in use (pin mode: no `TRINITY_<SVC>_IMAGE` set), the installer refuses any `TRINITY_IMAGE_TAG` other than `v1.1.0-rc1` (or `1.1.0-rc1`), including `latest` (upstream's `.env.example` default), an empty value, a missing line and a missing or unreadable `.env`; `--force` does not pass it. With all four `TRINITY_<SVC>_IMAGE` set (override mode) the variables choose the images and the version gate does not cover them; the installer and `determinity-addon-check` say so. Status: 0.3.0; enterprise hardening (below) in progress.
 
 **One-way for the database.** The first `determinity-trinity up -d` after install runs the backend at the v1.1.0-rc1 pin, and that backend migrates the database at boot. A v1.0.x backend cannot start on the migrated database, so uninstalling the add-on does not take a box back to v1.0.x. Take a database backup before that first `up -d` (`layer/ops/README.md`, "Before the first up -d"); a rollback restores it.
 
@@ -21,6 +21,31 @@ directory, unsupported or unreadable `TRINITY_IMAGE_TAG` in pin mode, a partial 
 (a real run writes nothing). `--force` overrides collisions only, never the version check.
 
 Docs: <docs-link>. Issues: <issues-link>. License: Apache-2.0.
+
+## Enterprise hardening
+
+Layers for running agents under a security review. Each installs as files only; you enable it. Start with
+`docs/threat-model.md` (attacker: a prompt-injected agent with code execution in its container) and
+`docs/control-matrix.md` (each control, its evidence command and its test).
+
+| Piece | What it does | Where |
+|---|---|---|
+| Gateway v2 | the only holder of agent credentials: named http and exec (CLI) actions, response redaction, SQL policy, prechecks, approvals answered by a person other than the gateway or the agent (optionally two), data classes, per-agent identity and rate limits; runs as a non-root container; `bin/gw` client | `layer/gateway/` |
+| Hardened agent image | overlay of Trinity's agent base image without sudo or setuid binaries; a self-test refuses to start an image that has them; tools baked in at build time | `layer/agent-image/` |
+| Model gateway | Claude Code on Amazon Bedrock with no AWS credential in agents: only the two invoke paths, per-agent token, model allow-list and mapping, pinned region, SigV4 by the gateway, `max_tokens` ceiling, daily token budgets, kill switch, streamed answers, one audit event per request without prompt content; `--mock-upstream` | `layer/model-gateway/` |
+| Egress proxy | HTTP CONNECT/forward proxy with a per-client FQDN allowlist; IP literals and private resolution refused; every request logged | `layer/egress-proxy/` |
+| Firewall v2 | default-deny for the agent bridge: only DNS, the gateway, the proxy and listed `ALLOW_TCP` pairs; IPv6 dropped; nft or iptables | `layer/firewall/` |
+| Audit | one hash-chained, fsynced JSON event log for gateway, proxy, model gateway and panic; `determinity-audit-verify`; Vector/Alloy shipping examples | `lib/audit.py`, `layer/audit/` |
+| Live check | `determinity-addon-check --live [--json]`: firewall loaded, gateway healthy, timers fresh, no sudo in agents, egress canary blocked; non-zero for alerting | `determinity-addon-check` |
+| Attest | `determinity-attest`: proves each control in the matrix against the running install (probes inside agents via `docker exec -u developer`, read-only, no secret values; platform probes for SSO header forgery, audit chains, backups, panic); pass/fail/skip per control id, JSON and Markdown reports, one hash-chained audit event per run, `--notify-cmd`; cron-friendly | `bin/`, `layer/attest/` |
+| Panic | `determinity-panic`: every kill switch, firewall panic layer, Trinity emergency stop; `--undo` | `bin/`, `docs/runbooks/panic.md` |
+| Bypass attempts | five scripted attempts that must be refused, offline in CI and live on a host | `tests/bypass/` |
+
+Order that works: build the image (`layer/agent-image/build.sh --build-arg EGRESS_PROXY=http://172.28.0.1:3128`),
+start the gateway (`layer/gateway/docker-compose.gateway.yml`, after `gateway.py --check`), the model gateway
+(`layer/model-gateway/docker-compose.model-gateway.yml`, after `--check`; build the image with `MODEL_GATEWAY_URL`) and the proxy, `determinity-firewall apply --dry-run` then `apply`, set `GATEWAY_AUDIT` and ship
+the audit files, then alert on `determinity-addon-check --live`, schedule `determinity-attest` (`layer/attest/`) and keep its reports
+and `tests/bypass/run-bypass.sh` output as evidence.
 
 ## upstream-preview (optional)
 

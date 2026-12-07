@@ -1,0 +1,12 @@
+#!/bin/sh
+# determinity-entry: run the self-test, then the agent's own start command (default: Trinity's /app/startup.sh).
+# The self-test is found next to this script (both are root-owned in /usr/local/bin), never through an
+# environment variable an agent's .env could set.
+set -u
+here=$(dirname "$0")
+if ! "$here/determinity-selftest"; then
+  echo "determinity-entry: refusing to start the agent: the image offers a way to root (see the line above)" >&2
+  exit 78
+fi
+[ "$#" -gt 0 ] || set -- /app/startup.sh
+exec "$@"

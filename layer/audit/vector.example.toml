@@ -1,0 +1,61 @@
+# Vector: ship determinity audit logs off the host. Placeholders only: replace every <...> value.
+# Run Vector as a user that can read the files (group-readable, mode 0640) and nothing else.
+# Each line is already a complete JSON event (lib/audit.py); it is shipped unchanged, so the hash chain can be
+# verified on the receiving side too. Keep at least one sink; delete the ones you do not use.
+
+data_dir = "/var/lib/vector"
+
+[sources.determinity_audit]
+type = "file"
+include = [
+  "/var/lib/determinity/gateway/audit.jsonl",
+  "/var/lib/determinity/egress-proxy/audit.jsonl",
+  # the model gateway's state volume (docker volume inspect determinity-model-gateway-state for the path)
+  "/var/lib/docker/volumes/determinity-model-gateway-state/_data/audit.jsonl",
+  "/var/lib/determinity-addon/panic-audit.jsonl",
+]
+read_from = "beginning"
+# Rotation renames files; Vector follows by inode, so nothing is read twice.
+fingerprint.strategy = "device_and_inode"
+
+[transforms.determinity_parse]
+type = "remap"
+inputs = ["determinity_audit"]
+source = '''
+. = parse_json!(.message)
+.host = get_hostname!()
+'''
+
+# 1. Syslog / SIEM collector over TCP (TLS recommended), one JSON event per line.
+[sinks.siem_syslog]
+type = "socket"
+inputs = ["determinity_parse"]
+mode = "tcp"
+address = "<siem-collector.example.com>:6514"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+tls.enabled = true
+tls.ca_file = "/etc/vector/<siem-ca>.pem"
+
+# 2. AWS CloudWatch Logs. Credentials come from the instance role, never from this file.
+[sinks.cloudwatch]
+type = "aws_cloudwatch_logs"
+inputs = ["determinity_parse"]
+region = "<aws-region>"
+group_name = "<determinity-audit>"
+stream_name = "{{ host }}"
+encoding.codec = "json"
+create_missing_group = false
+
+# 3. Grafana Loki.
+[sinks.loki]
+type = "loki"
+inputs = ["determinity_parse"]
+endpoint = "https://<loki.example.com>"
+auth.strategy = "basic"
+auth.user = "<loki-user>"
+auth.password = "${LOKI_API_KEY}"
+encoding.codec = "json"
+labels.job = "determinity-audit"
+labels.component = "{{ component }}"
+labels.host = "{{ host }}"

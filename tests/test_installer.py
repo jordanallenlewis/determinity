@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import shutil
 import unittest
 
@@ -30,7 +31,11 @@ class InstallerTests(unittest.TestCase):
         for p in ("usr/local/sbin/determinity-gateway", "etc/systemd/system/determinity-gateway.service",
                   "usr/local/sbin/determinity-trinity", "srv/trinity/docker-compose.determinity.yml",
                   "srv/trinity/patches/stuck-threshold.py", "etc/determinity/firewall/agents.nft",
-                  "usr/local/sbin/determinity-addon-check", "etc/determinity/ops-desk/rules.json"):
+                  "usr/local/sbin/determinity-addon-check", "etc/determinity/ops-desk/rules.json",
+                  "usr/local/lib/determinity/audit.py", "usr/local/sbin/determinity-audit-verify",
+                  "usr/local/sbin/determinity-firewall", "etc/determinity/firewall/egress.json",
+                  "usr/local/sbin/determinity-egress-proxy", "etc/determinity/egress-proxy/config.json",
+                  "usr/local/sbin/determinity-panic"):
             self.assertTrue(os.path.isfile(os.path.join(self.root, p)), p)
         rec = json.loads(h.slurp(self.root + "/var/lib/determinity-addon/install-record.json"))
         self.assertEqual(rec["entries"]["/usr/local/sbin/determinity-gateway"]["kind"], "new")
@@ -293,6 +298,27 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.root + "/usr/local/sbin/determinity-gateway"))
         self.assertFalse(os.path.exists(self.root + "/srv/trinity/docker-compose.determinity.yml"))
         self.assertEqual(h.install(self.root, "--components", "nope").returncode, 2)
+
+    def test_panel_is_opt_in(self):
+        h.install(self.root)
+        self.assertFalse(os.path.exists(self.root + "/usr/local/sbin/determinity-panel-apply"))
+        r = h.install(self.root, "--components", "panel")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        for p in ("/usr/local/sbin/determinity-panel-apply", "/etc/systemd/system/determinity-panel-apply.path",
+                  "/usr/local/lib/determinity/panel/addon-manifest.json",
+                  "/usr/local/lib/determinity/panel/docker-compose.determinity-panel.yml"):
+            self.assertTrue(os.path.isfile(self.root + p), p)
+
+    def test_installed_gateway_finds_its_policy_modules(self):
+        r = h.install(self.root, "--components", "gateway")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        lib = self.root + "/usr/local/lib/determinity"
+        for mod in ("gw_exec.py", "gw_sql.py", "actions.schema.json", "gw"):
+            self.assertTrue(os.path.isfile(lib + "/gateway/" + mod), mod)
+        out = h.run([sys.executable, "-I", self.root + "/usr/local/sbin/determinity-gateway", "--hash", "a.b", "{}"],
+                    env=dict(os.environ, DETERMINITY_LIB=lib))
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertRegex(out.stdout.strip(), "^[0-9a-f]{64}$")
 
     def test_upgrade_replaces_our_own_file(self):
         h.install(self.root)

@@ -33,5 +33,11 @@
         "image": "ghcr.io/abilityai/trinity-mcp-server@sha256:85995ecbdb366ef75a6b043c3cd96adc4de01bf98bb000b5f1d9511259f043e4"
       }
     }
+  },
+  "agent_image": {
+    "base": "ghcr.io/abilityai/trinity-agent-base",
+    "base_tag": "v1.1.0-rc1",
+    "base_digest": null,
+    "note": "layer/agent-image/build.sh prints the built image's digest; record the base digest here once it has been built and tested"
   }
 }
