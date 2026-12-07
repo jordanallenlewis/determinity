@@ -2,7 +2,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/determinity-addon-hero-dark.png">
-    <img src="docs/assets/determinity-addon-hero-light.png" alt="Determinity around stock Trinity v1.1.0-rc1: Caddy and a sign-in gate in front of the web UI; Trinity's web UI, backend, scheduler, MCP server and agent containers in the middle; on the host, a gateway, plus a GitHub broker and a review signer with a merge gate that are installed by hand; below, an IPv4 network filter for the agent network that is installed but loaded only with --load-firewall (outbound is open by default), ops timers, and a compose override; a note says the hardening layers (hardened agent image, model gateway, egress proxy, firewall v2) are optional files you enable." width="100%">
+    <img src="docs/assets/determinity-addon-hero-light.png" alt="Determinity around stock Trinity v1.1.0-rc1: in front of the web UI, a sign-in gate for Caddy and TinyAuth, which you set up by hand from example files; Trinity's web UI, backend, scheduler, MCP server and agent containers in the middle; on the host, a gateway that starts only with --enable, plus a GitHub broker and a review signer with a merge gate that are installed by hand; below, an IPv4 network filter for the agent network that is installed but loaded only with --load-firewall (outbound is open by default), ops timers that start only with --enable, and a compose override; a note says the hardening layers (hardened agent image, model gateway, egress proxy, firewall v2) are optional files you enable." width="100%">
   </picture>
 </p>
 
@@ -24,9 +24,11 @@ git clone https://github.com/jordanallenlewis/determinity && cd determinity
 sudo ./install.sh --trinity-dir /srv/trinity
 ```
 
+The install puts the gateway, the egress proxy and the ops timers in place but does not start them. Run it with `--enable` once you have set their credentials: that enables and starts them.
+
 Check it later with `determinity-addon-check`. Remove it with `sudo ./install.sh --uninstall`.
 
-The uninstall does not unload firewall v2. If you turned it on, first run `sudo systemctl disable --now determinity-firewall`, `sudo determinity-firewall unpanic` and `sudo determinity-firewall remove`.
+The uninstall does not unload firewall v2. If you turned it on, first run `sudo systemctl disable --now determinity-firewall`, `sudo determinity-firewall unpanic` and `sudo determinity-firewall remove`. It also leaves the network filter (`agents.nft`) loaded if you loaded it by hand rather than with `--load-firewall`; remove it with `sudo nft delete table inet determinity_agents`.
 
 Exit codes: 0 done (or a clean dry run); 2 usage error or refused (unknown component, not a stock Trinity
 directory, unsupported or unreadable `TRINITY_IMAGE_TAG` in pin mode, a partial set of image variables); 3 collisions with an older layer, in a dry run and a real run
@@ -75,12 +77,13 @@ CI runs the `test` job on pull requests and on pushes to main. It passed on main
 
 These describe the default install. The optional hardening layers above change some of them, and each says how.
 
+- **By default it starts no services.** The install puts the gateway, the egress proxy and the ops timers in place but does not enable them, so until you install with `--enable` no gateway answers agents and no timer runs.
 - **By default it is not a sandbox.** Agents run Trinity's own agent image, and inside their container the agent user has passwordless `sudo`. The add-on's services run outside the agent containers. The optional hardened agent image removes `sudo` and setuid binaries, and its self-test refuses to start an image that has them.
-- **By default it does not filter agent traffic.** The install puts the network filter (`agents.nft`) in place but does not load it; `--load-firewall`, or loading it by hand, turns it on. Once loaded, it drops private and link-local ranges; it is not an outbound allow-list. With the optional egress proxy and firewall v2 enabled, the agent bridge is default-deny: agents can reach out only through the proxy's per-client allowlist, the gateway, DNS on port 53 and any `ALLOW_TCP` pairs you list.
+- **By default it does not filter agent traffic.** The install puts the network filter (`agents.nft`) in place but does not load it; `--load-firewall`, or loading it by hand, turns it on. Once loaded, it drops private and link-local ranges; it is not an outbound allow-list. With the optional egress proxy and firewall v2 enabled, the agent bridge is default-deny: traffic leaving the bridge goes only to the proxy's per-client allowlist, the gateway, DNS on port 53 and any `ALLOW_TCP` pairs you list. Agents can still reach other containers on the bridge, ping the host and reach the host ports listed in `host_ports` (`layer/firewall/README.md`).
 - **The network filter covers IPv4 only.** Firewall v2 also drops IPv6 on the agent bridge.
-- **It does not update Trinity or itself.** Updating is manual. In pin mode the installer refuses a Trinity version it was not tested against; in override mode the image variables choose the version (see the top of this README).
-- **It changes Trinity's interface in one place only.** The `ui-mark` component (in the default set) adds a small "with Determinity" and the Determinity mark under "Trinity" in the top bar. Trinity's own name, logo, colours and screens stay as they are, and the stock frontend image is not changed (`layer/ui-mark/README.md`).
-- **It is single-server.** It was built for and run on one server.
+- **It does not follow new releases.** In pin mode the installer refuses a Trinity version it was not tested against; in override mode the image variables choose the version (see the top of this README).
+- **It changes Trinity's interface in one place only.** The `ui-mark` component (in the default set) adds a small "with Determinity" and the Determinity mark under "Trinity" in the top bar. Trinity's own name, logo and colours stay as they are, and the stock frontend image is not changed (`layer/ui-mark/README.md`).
+- **It is single-server.** It was built for one host (`docs/threat-model.md`).
 
 ## The old fork
 
