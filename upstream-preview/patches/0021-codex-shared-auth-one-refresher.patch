@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jordan Allen Lewis <42820601+jordanallenlewis@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 04:22:10 +0000
+Date: Mon, 7 Dec 2026 05:49:19 +0000
 Subject: [PATCH] fix(codex): one host-side refresher owns the shared
  ChatGPT-plan login
 
@@ -22,18 +22,34 @@ So agents never hold a refresh token:
   keeps the full login in <dir>/auth.json, never mounted, and writes the
   agents' copy to <dir>/agent/auth.json with an empty refresh token. Under an
   exclusive flock it re-reads the login and refreshes only when the access
-  token expires within 6 hours, so concurrent runs make one network refresh.
-  Every write is a temp file in the same directory, mode 600, fsynced, then
-  renamed.
+  token expires within 6 hours, and never twice within --min-interval (1 h),
+  so concurrent runs make one network refresh. Every write is a temp file in
+  the same directory, mode 600, fsynced, then renamed. The login's temp file
+  is created before the network call, so an unwritable directory fails with
+  the old token unspent; if the new login cannot replace auth.json after the
+  refresh, it is kept in a mode-600 file named on stderr (exit 3, no token
+  printed). It refuses a view directory that is the login directory or a
+  symlink, and fixes the agents' copy's owner and mode on every run.
 - CODEX_SHARED_AUTH_DIR names the agent directory. The backend mounts it
-  read-only, and the switch probe checks read access only.
+  read-only. Every switch drops the bind it carried on the mount (and the
+  recreate lets an extra bind replace a carried bind on its target), so a
+  repeated switch cannot leave two binds on one target. The switch probe
+  checks read access and refuses a file with a refresh token (the full login
+  mounted by mistake): the switch is undone and answers 409.
 - Each turn copies the shared file into $CODEX_HOME/auth.json (temp file +
   rename, mode 600, refresh token forced empty). This replaces any link an
-  earlier release made instead of writing through it.
-- A turn that fails authentication before any tool ran copies the shared file
-  again and retries once. A second rejection is the usual 503.
+  earlier release made instead of writing through it. A shared file with a
+  refresh token refuses the turn (503).
+- A turn that fails authentication before any tool ran (a 401, or the CLI's
+  "access token could not be refreshed" / "Failed to refresh token") copies
+  the shared file again and retries once. A second rejection is the usual
+  503. A cancelled turn is not retried: attempt 1 does not ask for the retry
+  once its execution was terminated, and the id is pending again between the
+  attempts, so a cancel there is recorded and stops attempt 2. A resumed
+  thread is not retried, since the CLI may already have written the prompt
+  into it.
 - The leak scan also redacts the token values of the shared file, which may be
-  newer than the turn's copy.
+  newer than the turn's copy; the stream re-reads them when the file changes.
 - startup.sh no longer links the file. It removes an old link, and it removes
   the copy once the mount is gone.
 ---
@@ -41,17 +57,18 @@ So agents never hold a refresh token:
  docker-compose.hosted.yml                     |   2 +-
  docker-compose.prod.yml                       |   2 +-
  docker-compose.yml                            |   2 +-
- .../agent_server/services/codex_runtime.py    | 150 ++++++++-
+ .../agent_server/services/codex_runtime.py    | 253 +++++++++-
  docker/base-image/startup.sh                  |  30 +-
  docs/memory/architecture/api-endpoints.md     |   2 +-
- docs/memory/requirements/runtimes.md          |  44 ++-
- scripts/deploy/codex-auth-refresh.py          | 291 ++++++++++++++++++
- src/backend/routers/agent_config.py           |  36 ++-
+ docs/memory/requirements/runtimes.md          |  44 +-
+ scripts/deploy/codex-auth-refresh.py          | 451 ++++++++++++++++++
+ src/backend/routers/agent_config.py           |  64 ++-
+ .../services/agent_service/lifecycle.py       |   7 +
  .../test_4284_no_exception_text_in_5xx.py     |   2 +-
- tests/unit/test_codex_auth_refresh.py         | 244 +++++++++++++++
- tests/unit/test_codex_guardrails.py           | 164 ++++++++++
- tests/unit/test_runtime_switch.py             |  64 +++-
- 14 files changed, 966 insertions(+), 73 deletions(-)
+ tests/unit/test_codex_auth_refresh.py         | 389 +++++++++++++++
+ tests/unit/test_codex_guardrails.py           | 391 +++++++++++++++
+ tests/unit/test_runtime_switch.py             | 126 ++++-
+ 15 files changed, 1690 insertions(+), 81 deletions(-)
  create mode 100644 scripts/deploy/codex-auth-refresh.py
  create mode 100644 tests/unit/test_codex_auth_refresh.py
 
@@ -112,7 +129,7 @@ index 17fba01e8..9263f7d56 100644
        # Gemini model overrides (#1130) — non-empty defaults so an unset var doesn't inject "" (#1076)
        - GEMINI_TEXT_MODEL=${GEMINI_TEXT_MODEL:-gemini-3.5-flash}              # image-gen prompt refinement
 diff --git a/docker/base-image/agent_server/services/codex_runtime.py b/docker/base-image/agent_server/services/codex_runtime.py
-index d3581d848..73bd76d37 100644
+index d3581d848..818e0b9a4 100644
 --- a/docker/base-image/agent_server/services/codex_runtime.py
 +++ b/docker/base-image/agent_server/services/codex_runtime.py
 @@ -466,21 +466,39 @@ _AUTH_MATERIALIZE_LOCK = asyncio.Lock()
@@ -164,7 +181,7 @@ index d3581d848..73bd76d37 100644
      try:
          target = os.path.realpath(os.path.join(codex_home, "auth.json"))
      except (OSError, ValueError):
-@@ -489,6 +507,85 @@ def _auth_is_shared(codex_home: str) -> bool:
+@@ -489,6 +507,133 @@ def _auth_is_shared(codex_home: str) -> bool:
      return target == shared or target.startswith(shared + os.sep)
  
  
@@ -174,8 +191,9 @@ index d3581d848..73bd76d37 100644
 +    Returns the copied access token, or None when no shared auth is mounted.
 +    The copy always carries an empty refresh token (Codex loads an empty one;
 +    a missing key fails to load), so Codex has nothing to spend if it tries to
-+    refresh. A refresh token found in the shared file means the host mounted
-+    the full login instead of the agents' copy: it is dropped here and logged.
++    refresh. A refresh token in the shared file means the host mounted the
++    full login instead of the agents' copy: every tool in this container can
++    read that token, so the turn is refused (503) until the mount is fixed.
 +    Written by temp file + rename (mode 600), which also replaces a link left
 +    by an earlier release instead of writing through it. A shared file that
 +    cannot be read or is not a ChatGPT-plan login refuses the turn (503).
@@ -199,9 +217,20 @@ index d3581d848..73bd76d37 100644
 +            ),
 +        ) from exc
 +    if tokens.get("refresh_token"):
-+        logger.warning(
-+            "[Codex] the shared auth file carries a refresh token; it was not "
-+            "copied. Mount the refresher's agent copy, not the full login.")
++        # Fail closed: the full login is mounted, so its single-use refresh
++        # token is readable by every tool here. Copying it out would hide that.
++        logger.error(
++            "[Codex] the shared auth file carries a refresh token: the host "
++            "mounted the full login, not the refresher's agent copy")
++        raise HTTPException(
++            status_code=503,
++            detail=(
++                f"shared Codex auth at {_shared_auth_file()} carries a refresh token: "
++                "the full login is mounted instead of the agents' copy. Point "
++                "CODEX_SHARED_AUTH_DIR at the refresher's agent directory "
++                "(scripts/deploy/codex-auth-refresh.py --view-dir) and switch the agent again."
++            ),
++        )
 +    tokens["refresh_token"] = ""
 +    target = os.path.join(codex_home, "auth.json")
 +    tmp = f"{target}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
@@ -237,6 +266,42 @@ index d3581d848..73bd76d37 100644
 +    return sorted(values, key=len, reverse=True)
 +
 +
++class _LiveAuthSecrets:
++    """Leak-scan values that follow the shared file through the turn.
++
++    The host can refresh the shared file mid-turn, and an agent can read it,
++    so a value read at turn start is not enough for output streamed later:
++    each call re-reads the token values when the file changed (inode, mtime,
++    size) and keeps the earlier ones too. Safe to call from the reader thread.
++    """
++
++    def __init__(self, codex_home: str):
++        import threading
++
++        self._home = codex_home
++        self._lock = threading.Lock()
++        self._stamp = self._shared_stamp()
++        self._values = _auth_secret_values(codex_home)
++
++    @staticmethod
++    def _shared_stamp():
++        try:
++            st = os.stat(_shared_auth_file())
++        except OSError:
++            return None
++        return (st.st_ino, st.st_mtime_ns, st.st_size)
++
++    def values(self) -> List[str]:
++        stamp = self._shared_stamp()
++        if stamp != self._stamp:
++            with self._lock:
++                if stamp != self._stamp:
++                    merged = set(self._values) | set(_auth_secret_values(self._home))
++                    self._values = sorted(merged, key=len, reverse=True)
++                    self._stamp = stamp
++        return self._values
++
++
 +class _SharedAuthRejected(HTTPException):
 +    """A shared-auth turn failed authentication before any tool ran.
 +
@@ -250,7 +315,35 @@ index d3581d848..73bd76d37 100644
  # Tri-state, because "no file" and "a file I cannot parse" must NOT collapse:
  # the first is safe to write, the second is a credential of unknown provenance
  # that we must leave exactly where it is.
-@@ -1230,7 +1327,23 @@ class CodexRuntime(AgentRuntime):
+@@ -1078,6 +1223,14 @@ _AUTH_PATTERNS = (
+     re.compile(r"\bnot\s+authenticated\b", re.IGNORECASE),
+     re.compile(r"\bauthentication\s+(?:failed|error)\b", re.IGNORECASE),
+ )
++# Codex 0.147.0 when an access token expired and the refresh could not run
++# (codex-rs/login/src/auth/manager.rs:1873-1915). On a shared-auth agent the
++# copy's refresh token is empty by design, so these end the turn there; they
++# mean "the host must refresh", which is an auth failure (503), not a 500.
++_SHARED_REFRESH_FAILED_PATTERNS = (
++    re.compile(r"\byour access token could not be refreshed\b", re.IGNORECASE),
++    re.compile(r"\bfailed to refresh token\b", re.IGNORECASE),
++)
+ _RATE_MARKERS = ("rate limit", "rate_limit", "quota", "too many requests")
+ # Numeric 429 needs status context; timestamps, process IDs and ports can
+ # contain the same digits without reporting a provider rate limit.
+@@ -1118,6 +1271,12 @@ def _classify_codex_failure(
+     return 500, f"Codex execution failed (exit code {return_code}): {detail[:300]}"
+ 
+ 
++def _shared_refresh_failed(stderr: str, metadata: ExecutionMetadata) -> bool:
++    """True when Codex ended the turn because it could not refresh its token."""
++    haystack = " ".join(s for s in (stderr or "", metadata.error_message or "") if s)
++    return any(p.search(haystack) for p in _SHARED_REFRESH_FAILED_PATTERNS)
++
++
+ # ---------------------------------------------------------------------------
+ # Runtime
+ # ---------------------------------------------------------------------------
+@@ -1230,7 +1389,45 @@ class CodexRuntime(AgentRuntime):
          return cmd
  
      # -- core subprocess execution (stubbed in unit tests) ---------------------
@@ -263,19 +356,41 @@ index d3581d848..73bd76d37 100644
 +        again (the next attempt copies it afresh, picking up a token the host
 +        refreshed meanwhile) and the turn is retried once. A second rejection
 +        is the ordinary 503.
++
++        A cancelled turn is never retried: attempt 1 does not ask for a retry
++        once its execution was terminated, and a cancel that lands between the
++        attempts is recorded (the id is pending again, so ``terminate`` marks
++        it) and refuses attempt 2. Attempt 2 reuses the execution id, and
++        ``register()`` would otherwise clear the cancel marker. A resumed
++        thread is not retried either: Codex may already have written the
++        prompt into the thread, and a retry would add it a second time.
 +        """
 +        try:
 +            return await self._execute_codex_once(**kwargs)
 +        except _SharedAuthRejected as exc:
-+            logger.warning("[Codex] shared auth rejected (%s); re-reading the shared "
-+                           "file and retrying once", str(exc.detail)[:200])
-+            return await self._execute_codex_once(**kwargs, auth_retry=True)
++            execution_id = kwargs.get("execution_id")
++            registry = get_process_registry()
++            # Pending again, so a cancel from now until attempt 2 spawns is
++            # recorded (and consumed by register(), which then kills at spawn).
++            registry.register_pending(
++                execution_id, timeout_seconds=kwargs.get("timeout_seconds"))
++            try:
++                if execution_id and registry.was_terminated(execution_id):
++                    logger.info("[Codex] %s was cancelled after a rejected auth; "
++                                "not retrying", execution_id)
++                    raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
++                logger.warning("[Codex] shared auth rejected (%s); re-reading the shared "
++                               "file and retrying once", str(exc.detail)[:200])
++                return await self._execute_codex_once(**kwargs, auth_retry=True)
++            finally:
++                # A no-op once attempt 2 registered (register() promotes it).
++                registry.discard_pending(execution_id)
 +
 +    async def _execute_codex_once(
          self,
          *,
          prompt: str,
-@@ -1242,6 +1355,7 @@ class CodexRuntime(AgentRuntime):
+@@ -1242,6 +1439,7 @@ class CodexRuntime(AgentRuntime):
          execution_id: Optional[str],
          concurrent_reader: bool = False,
          max_tool_calls: Optional[int] = None,
@@ -283,7 +398,7 @@ index d3581d848..73bd76d37 100644
      ) -> Tuple[str, List[ExecutionLogEntry], ExecutionMetadata, List[Dict], Optional[str]]:
          execution_id = execution_id or str(uuid.uuid4())
          # Codex turn cap: tool calls on the JSONL stream. A task turn
-@@ -1273,6 +1387,10 @@ class CodexRuntime(AgentRuntime):
+@@ -1273,6 +1471,10 @@ class CodexRuntime(AgentRuntime):
                  ),
              ) from exc
  
@@ -294,7 +409,7 @@ index d3581d848..73bd76d37 100644
          # #1971: an API key is required only when there is no SUBSCRIPTION
          # credential. A ChatGPT-plan Codex agent has no API key by design, and
          # the old unconditional gate 503'd it before the CLI was ever invoked —
-@@ -1333,8 +1451,9 @@ class CodexRuntime(AgentRuntime):
+@@ -1333,8 +1535,9 @@ class CodexRuntime(AgentRuntime):
          shim_dir = codex_guardrails.write_shims(
              codex_home.rstrip("/") + "-shims", python=sys.executable)
          env = codex_guardrails.shim_env(env, shim_dir)
@@ -302,28 +417,67 @@ index d3581d848..73bd76d37 100644
 -        auth_secret_values = codex_guardrails.auth_secrets(codex_home)
 +        # Exact values of the auth.json tokens, for the leak scan: this turn's
 +        # copy and, on a shared-auth agent, the shared file it came from.
-+        auth_secret_values = _auth_secret_values(codex_home)
++        auth_secrets = _LiveAuthSecrets(codex_home)
  
          metadata = ExecutionMetadata()
          metadata.context_window = self.get_context_window(model)
-@@ -1599,6 +1718,10 @@ class CodexRuntime(AgentRuntime):
+@@ -1447,14 +1650,14 @@ class CodexRuntime(AgentRuntime):
+                             event = json.loads(line.strip())
+                         except json.JSONDecodeError:
+                             sanitized = codex_guardrails.leak_scan(
+-                                sanitize_subprocess_line(line), secrets=auth_secret_values)
++                                sanitize_subprocess_line(line), secrets=auth_secrets.values())
+                             try:
+                                 event = json.loads(sanitized.strip())
+                             except json.JSONDecodeError:
+                                 continue
+                         if isinstance(event, dict):
+                             event = codex_guardrails.leak_scan_obj(
+-                                sanitize_dict(event), secrets=auth_secret_values)
++                                sanitize_dict(event), secrets=auth_secrets.values())
+                             raw_messages.append(event)
+                             try:
+                                 registry.publish_log_entry(execution_id, event)
+@@ -1520,7 +1723,7 @@ class CodexRuntime(AgentRuntime):
+                 pgid=process_pgid, execution_tag=execution_id,
+             )
+             stderr = "".join(stderr_lines)
+-            return (codex_guardrails.leak_scan(stderr, secrets=auth_secret_values)
++            return (codex_guardrails.leak_scan(stderr, secrets=auth_secrets.values())
+                     if stderr else stderr), return_code
+ 
+         # The lock-serialized chat path uses the bounded single-worker executor;
+@@ -1599,6 +1802,21 @@ class CodexRuntime(AgentRuntime):
                  status_code, detail = _classify_codex_failure(
                      return_code, stderr_output, metadata
                  )
++                if shared_access and status_code != 503 and _shared_refresh_failed(
++                        stderr_output, metadata):
++                    # The copy's access token expired and Codex had no refresh
++                    # token to spend: an auth failure, not a runtime one.
++                    status_code, detail = 503, (
++                        "Codex authentication failure: the shared login's access token "
++                        "expired and agents do not refresh it. Run the host refresher "
++                        "(scripts/deploy/codex-auth-refresh.py).")
 +                if (status_code == 503 and shared_access and not auth_retry
-+                        and not any(e.type == "tool_use" for e in execution_log)):
-+                    # Nothing ran yet, so a retry repeats no side effect.
++                        and not resume_thread_id
++                        and not any(e.type == "tool_use" for e in execution_log)
++                        and not registry.was_terminated(execution_id)):
++                    # Nothing ran yet, so a retry repeats no side effect. A
++                    # cancelled turn is not retried (the cancel would be lost).
 +                    raise _SharedAuthRejected(status_code=503, detail=detail)
                  # NOTE: no metadata.status write here — this path raises
                  # HTTPException and the local metadata is discarded, so the
                  # backend reads the failure from the HTTP status, not metadata.
-@@ -1610,7 +1733,8 @@ class CodexRuntime(AgentRuntime):
+@@ -1610,7 +1828,10 @@ class CodexRuntime(AgentRuntime):
              response_text = _finalize_codex_response(result_text, response_parts)
              response_text = codex_guardrails.leak_scan(
                  response_text,
 -                secrets=auth_secret_values + codex_guardrails.auth_secrets(codex_home))
-+                # Read again: the host may have refreshed the shared file mid-turn.
-+                secrets=auth_secret_values + _auth_secret_values(codex_home))
++                # Read again: the host may have refreshed the shared file mid-turn,
++                # and this turn's own copy may have changed.
++                secrets=sorted(set(auth_secrets.values()) | set(_auth_secret_values(codex_home)),
++                               key=len, reverse=True))
  
              tool_use_count = len([e for e in execution_log if e.type == "tool_use"])
              metadata.tool_count = tool_use_count
@@ -460,10 +614,10 @@ index 5d0718ce0..7872e838a 100644
  
 diff --git a/scripts/deploy/codex-auth-refresh.py b/scripts/deploy/codex-auth-refresh.py
 new file mode 100644
-index 000000000..4786a591c
+index 000000000..dcc37386a
 --- /dev/null
 +++ b/scripts/deploy/codex-auth-refresh.py
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,451 @@
 +#!/usr/bin/env python3
 +"""Keep the shared ChatGPT-plan Codex credential fresh, from the host only.
 +
@@ -483,10 +637,17 @@ index 000000000..4786a591c
 +Each run takes ``<dir>/.refresh.lock`` (flock), re-reads the login under it and
 +refreshes only if the access token expires within ``--min-remaining`` seconds
 +(or, for a token without an expiry, if the last refresh is older than
-+``--max-age-days``). A second run that waited on the lock finds the new token
-+and does not refresh again. Every write is a temp file in the same directory,
-+mode 600, fsynced, then renamed over the old file, so a reader sees the old
-+file or the new one and never a partial one. Tokens are never printed.
++``--max-age-days``), and never twice within ``--min-interval`` seconds unless
++``--force``. A second run that waited on the lock finds the new token and does
++not refresh again. Every write is a temp file in the same directory, mode 600,
++fsynced, then renamed over the old file, so a reader sees the old file or the
++new one and never a partial one. Tokens are never printed.
++
++The refresh token is spent by the network call, so the login's temp file is
++created and fsynced BEFORE it: a directory that cannot be written fails with
++the old token unspent. If the new tokens still cannot be put in place after a
++successful refresh, they stay in that temp file (mode 600, named on stderr)
++and the run exits 3; move it over ``auth.json`` by hand.
 +
 +Run it from a timer (every 15 minutes is plenty) or by hand::
 +
@@ -494,7 +655,9 @@ index 000000000..4786a591c
 +    sudo scripts/deploy/codex-auth-refresh.py --dir /srv/trinity/codex-auth --status
 +
 +Exit codes: 0 done (refreshed or still fresh), 1 refresh refused or failed (the
-+files are unchanged), 2 bad arguments or an unusable login file.
++files are unchanged), 2 bad arguments or an unusable login file, 3 refreshed
++but the new login could not be put in place (it is in the file named on
++stderr; the old refresh token is spent).
 +
 +Stdlib only, so it runs on any host with Python 3.8+.
 +"""
@@ -526,11 +689,26 @@ index 000000000..4786a591c
 +# there, so the host refreshes hours earlier.
 +DEFAULT_MIN_REMAINING = 6 * 3600
 +DEFAULT_MAX_AGE_DAYS = 7  # Codex's own interval for a token without exp is 8
++# Floor between two refreshes: a server that hands back short-lived tokens
++# would otherwise be asked again on every timer tick.
++DEFAULT_MIN_INTERVAL = 3600
 +AGENT_UID = 1000
 +
 +
 +class RefreshError(Exception):
 +    """The refresh was refused or failed; nothing was written."""
++
++
++class UnsavedLoginError(Exception):
++    """The refresh succeeded but the new login could not replace auth.json.
++
++    ``kept`` is the mode-600 file that holds it, or None if even that write
++    failed. The message never contains a token.
++    """
++
++    def __init__(self, message: str, kept: Optional[str]):
++        super().__init__(message)
++        self.kept = kept
 +
 +
 +Fetch = Callable[[str], Dict[str, Optional[str]]]
@@ -576,11 +754,15 @@ index 000000000..4786a591c
 +    return data
 +
 +
-+def needs_refresh(data: Dict, now: float, min_remaining: int, max_age_days: int) -> bool:
++def needs_refresh(data: Dict, now: float, min_remaining: int, max_age_days: int,
++                  min_interval: int = 0) -> bool:
++    last = _parse_time(data.get("last_refresh"))
++    if (min_interval > 0 and last is not None
++            and last > datetime.fromtimestamp(now - min_interval, tz=timezone.utc)):
++        return False
 +    exp = _jwt_exp(data["tokens"]["access_token"])
 +    if exp is not None:
 +        return exp - now < min_remaining
-+    last = _parse_time(data.get("last_refresh"))
 +    if last is None:
 +        return True
 +    return last < datetime.fromtimestamp(now, tz=timezone.utc) - timedelta(days=max_age_days)
@@ -630,6 +812,95 @@ index 000000000..4786a591c
 +        os.close(dir_fd)
 +
 +
++class _StagedWrite:
++    """A temp file next to ``path``, created and fsynced before the network
++    refresh, filled and renamed over ``path`` after it.
++
++    Creating it first proves the directory takes a new file while the old
++    refresh token is still unspent. If filling or renaming it fails after the
++    refresh, :meth:`keep` leaves the new login in this file (or, if writing it
++    failed, in a fresh mode-600 file beside it) so the spent token's successor
++    is not lost.
++    """
++
++    def __init__(self, path: str):
++        self.path = path
++        self.directory = os.path.dirname(os.path.abspath(path))
++        fd, self.tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp",
++                                        dir=self.directory)
++        try:
++            os.fchmod(fd, 0o600)
++            os.fsync(fd)
++        except BaseException:
++            os.close(fd)
++            self.discard()
++            raise
++        self.fd: Optional[int] = fd
++        self.filled = False
++        _fsync_dir(self.directory)
++
++    def commit(self, data: Dict) -> None:
++        fh = os.fdopen(self.fd, "w")
++        self.fd = None
++        with fh:
++            json.dump(data, fh, indent=2)
++            fh.write("\n")
++            fh.flush()
++            os.fsync(fh.fileno())
++        self.filled = True
++        os.replace(self.tmp, self.path)
++        _fsync_dir(self.directory)
++
++    def discard(self) -> None:
++        if getattr(self, "fd", None) is not None:
++            with contextlib.suppress(OSError):
++                os.close(self.fd)
++            self.fd = None
++        with contextlib.suppress(OSError):
++            os.unlink(self.tmp)
++
++    def keep(self, data: Dict) -> Optional[str]:
++        """Leave ``data`` on disk somewhere other than ``path``; return where."""
++        if self.filled and os.path.exists(self.tmp):
++            return self.tmp
++        self.discard()
++        fallback = f"{self.path}.unsaved-{int(time.time())}"
++        try:
++            fd = os.open(fallback, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
++            with os.fdopen(fd, "w") as fh:
++                json.dump(data, fh, indent=2)
++                fh.flush()
++                os.fsync(fh.fileno())
++        except OSError:
++            return None
++        return fallback
++
++
++def _fsync_dir(directory: str) -> None:
++    dir_fd = os.open(directory, os.O_RDONLY)
++    try:
++        os.fsync(dir_fd)
++    finally:
++        os.close(dir_fd)
++
++
++def _check_view_dir(directory: str, view_dir: str) -> None:
++    """Refuse a view directory that would expose or wipe the full login.
++
++    The same directory as the login would overwrite the login with its empty
++    refresh-token copy. A symlink is refused because this runs as root inside a
++    directory the agent user may have been able to write (0020's ACLs): a
++    planted link would point the root write and chown anywhere.
++    """
++    if os.path.islink(view_dir):
++        raise ValueError(f"{view_dir} is a symlink; refusing to write through it")
++    if os.path.realpath(view_dir) == os.path.realpath(directory):
++        raise ValueError("--view-dir is the login directory; the agents' copy would "
++                         "replace the full login and wipe its refresh token")
++    if os.path.islink(os.path.join(view_dir, AUTH_FILE)):
++        raise ValueError(f"{os.path.join(view_dir, AUTH_FILE)} is a symlink; refusing")
++
++
 +def _error_code(body: bytes) -> str:
 +    """The OAuth error code of a refusal (never a token), for the log line."""
 +    try:
@@ -664,31 +935,49 @@ index 000000000..4786a591c
 +
 +
 +def refresh(directory: str, *, view_dir: Optional[str] = None, now: Optional[float] = None,
-+            fetch: Fetch = fetch_refresh, min_remaining: int = DEFAULT_MIN_REMAINING,
++            fetch: Optional[Fetch] = None, min_remaining: int = DEFAULT_MIN_REMAINING,
 +            max_age_days: int = DEFAULT_MAX_AGE_DAYS, force: bool = False,
-+            view_uid: Optional[int] = None, view_gid: Optional[int] = None) -> Dict:
++            view_uid: Optional[int] = None, view_gid: Optional[int] = None,
++            min_interval: int = DEFAULT_MIN_INTERVAL) -> Dict:
 +    """Refresh the login if it is due, then bring the agents' copy in line.
 +
 +    Returns ``{"refreshed": bool, "view_written": bool, "expires_at": int|None}``.
 +    Everything from the read to the last write runs under the lock, so
 +    concurrent callers make at most one network refresh between them.
 +    """
++    fetch = fetch or fetch_refresh  # looked up per call, so a test can stand it in
 +    view_dir = view_dir or os.path.join(directory, DEFAULT_VIEW_SUBDIR)
 +    login_path = os.path.join(directory, AUTH_FILE)
 +    view_path = os.path.join(view_dir, AUTH_FILE)
++    _check_view_dir(directory, view_dir)
 +    os.makedirs(view_dir, mode=0o755, exist_ok=True)
++    _check_view_dir(directory, view_dir)
 +    with open(os.path.join(directory, LOCK_FILE), "a") as lock:
 +        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
 +        now = time.time() if now is None else now
 +        data = load_login(login_path)
 +        refreshed = False
-+        if force or needs_refresh(data, now, min_remaining, max_age_days):
-+            new = fetch(data["tokens"]["refresh_token"])
++        if force or needs_refresh(data, now, min_remaining, max_age_days, min_interval):
++            # Before the network call: the refresh spends the old token.
++            staged = _StagedWrite(login_path)
++            try:
++                new = fetch(data["tokens"]["refresh_token"])
++            except BaseException:
++                staged.discard()
++                raise
 +            for key in ("id_token", "access_token", "refresh_token"):
 +                if new.get(key):
 +                    data["tokens"][key] = new[key]
 +            data["last_refresh"] = _iso(now)
-+            atomic_write_json(login_path, data)
++            try:
++                staged.commit(data)
++            except OSError as exc:
++                kept = staged.keep(data)
++                where = (f"the new login is in {kept}; move it over {login_path}" if kept
++                         else "the new login could not be written anywhere; run `codex login` again")
++                raise UnsavedLoginError(
++                    f"refreshed, but {login_path} could not be replaced "
++                    f"({type(exc).__name__}): {where}", kept) from None
 +            refreshed = True
 +        view = agent_view(data)
 +        try:
@@ -696,11 +985,30 @@ index 000000000..4786a591c
 +                current = json.load(fh)
 +        except (OSError, ValueError):
 +            current = None
-+        view_written = current != view
++        view_written = current != view or not _view_owned(view_path, view_uid, view_gid)
 +        if view_written:
 +            atomic_write_json(view_path, view, uid=view_uid, gid=view_gid)
 +        return {"refreshed": refreshed, "view_written": view_written,
 +                "expires_at": _jwt_exp(data["tokens"]["access_token"])}
++
++
++def _view_owned(path: str, uid: Optional[int], gid: Optional[int]) -> bool:
++    """The agents' copy is mode 600 and, when an owner is asked for, owned by it.
++
++    Checked on every run, not only when the content changes: a copy first
++    written by a non-root run keeps the wrong owner otherwise.
++    """
++    try:
++        st = os.lstat(path)
++    except OSError:
++        return False
++    if (st.st_mode & 0o777) != 0o600:
++        return False
++    if uid is not None and st.st_uid != uid:
++        return False
++    if gid is not None and st.st_gid != gid:
++        return False
++    return True
 +
 +
 +def status(directory: str, view_dir: Optional[str] = None, now: Optional[float] = None) -> Dict:
@@ -728,6 +1036,9 @@ index 000000000..4786a591c
 +    ap.add_argument("--min-remaining", type=int, default=DEFAULT_MIN_REMAINING,
 +                    help="refresh when the access token expires within this many seconds")
 +    ap.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS)
++    ap.add_argument("--min-interval", type=int, default=DEFAULT_MIN_INTERVAL,
++                    help="never refresh again within this many seconds of the last refresh "
++                         "(--force overrides)")
 +    ap.add_argument("--force", action="store_true", help="refresh now even if fresh")
 +    ap.add_argument("--agent-uid", type=int, default=AGENT_UID,
 +                    help="owner of the agents' copy when run as root (agents read it as uid 1000)")
@@ -742,7 +1053,10 @@ index 000000000..4786a591c
 +        uid = args.agent_uid if os.geteuid() == 0 else None
 +        result = refresh(args.dir, view_dir=args.view_dir, min_remaining=args.min_remaining,
 +                         max_age_days=args.max_age_days, force=args.force,
-+                         view_uid=uid, view_gid=uid)
++                         view_uid=uid, view_gid=uid, min_interval=args.min_interval)
++    except UnsavedLoginError as exc:
++        print(f"codex-auth-refresh: {exc}", file=sys.stderr)
++        return 3
 +    except RefreshError as exc:
 +        print(f"codex-auth-refresh: {exc}; files unchanged", file=sys.stderr)
 +        return 1
@@ -756,10 +1070,10 @@ index 000000000..4786a591c
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/src/backend/routers/agent_config.py b/src/backend/routers/agent_config.py
-index 2dceeef21..2dccefa02 100644
+index 2dceeef21..e6c5acb9b 100644
 --- a/src/backend/routers/agent_config.py
 +++ b/src/backend/routers/agent_config.py
-@@ -940,16 +940,17 @@ async def set_agent_capability_grant(
+@@ -940,16 +940,26 @@ async def set_agent_capability_grant(
  # Runtimes a switch may target. `gemini-cli` is refused for now: nothing in
  # this code path runs or tests it.
  _SWITCHABLE_RUNTIMES = ("claude-code", "codex")
@@ -779,12 +1093,21 @@ index 2dceeef21..2dccefa02 100644
 -# (a rename-based refresh). On the host that is a POSIX ACL on both.
 -_SHARED_AUTH_PROBE = ["sh", "-c", 'test -r "$1" && test -w "$1" && test -w "$2"',
 -                      "sh", CODEX_AUTH_FILE, CODEX_AUTH_MOUNT]
-+# file must be readable. The refresher writes it owned by uid 1000, mode 600.
-+_SHARED_AUTH_PROBE = ["sh", "-c", 'test -r "$1"', "sh", CODEX_AUTH_FILE]
++# file must be readable (exit 1 otherwise; the refresher writes it owned by
++# uid 1000, mode 600) and must be the agents' copy, not the full login: a
++# non-empty refresh_token means the login itself is mounted and every tool in
++# the agent could read its single-use refresh token (exit 3).
++_SHARED_AUTH_PROBE = [
++    "sh", "-c",
++    'test -r "$1" || exit 1; '
++    '! grep -Eq \'"refresh_token"[[:space:]]*:[[:space:]]*"[^"]\' "$1" || exit 3',
++    "sh", CODEX_AUTH_FILE,
++]
++_PROBE_FULL_LOGIN = 3
  # A model id reaches the CLI argv (`-m <id>`) and the env, so it is held to a
  # plain id: no leading dash, no spaces, no shell or TOML characters.
  _RUNTIME_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-@@ -963,7 +964,8 @@ _CODEX_ENFORCED_DISALLOWED = frozenset({"WebSearch"})
+@@ -963,7 +973,8 @@ _CODEX_ENFORCED_DISALLOWED = frozenset({"WebSearch"})
  
  
  def _codex_shared_auth_dir() -> str:
@@ -794,7 +1117,7 @@ index 2dceeef21..2dccefa02 100644
      return (os.environ.get("CODEX_SHARED_AUTH_DIR") or "").strip()
  
  
-@@ -986,10 +988,10 @@ async def set_agent_runtime(
+@@ -986,10 +997,10 @@ async def set_agent_runtime(
      kill the turn). The container is recreated with ``AGENT_RUNTIME``, the
      ``trinity.agent-runtime`` label and ``AGENT_RUNTIME_MODEL`` set from the
      body; a stopped agent stays stopped. With ``shared_codex_auth`` the host
@@ -809,7 +1132,7 @@ index 2dceeef21..2dccefa02 100644
      runtime and model, no mount) and refused with 409. Undo: the same call with
      ``{"type": "claude-code"}``.
      """
-@@ -1039,7 +1041,7 @@ async def set_agent_runtime(
+@@ -1039,7 +1050,7 @@ async def set_agent_runtime(
                  status_code=503,
                  detail="shared Codex auth is not configured (CODEX_SHARED_AUTH_DIR unset)",
              )
@@ -818,7 +1141,43 @@ index 2dceeef21..2dccefa02 100644
  
      container = await asyncio.to_thread(get_agent_container, agent_name)
      if not container:
-@@ -1102,10 +1104,10 @@ async def set_agent_runtime(
+@@ -1080,7 +1091,11 @@ async def set_agent_runtime(
+             runtime=runtime,
+             env_overrides={"AGENT_RUNTIME_MODEL": model or ""},
+             extra_binds=binds,
+-            drop_bind_targets=None if binds else {CODEX_AUTH_MOUNT},
++            # Always: a carried bind on the mount from an earlier switch (another
++            # host directory, or 0020's rw login) would sit beside the new one,
++            # and Docker refuses two binds on one target after the old
++            # container is already gone.
++            drop_bind_targets={CODEX_AUTH_MOUNT},
+             require_running=False,
+             preserve_run_state=True,
+         )
+@@ -1089,7 +1104,8 @@ async def set_agent_runtime(
+             probe = await execute_command_in_container(
+                 switched.name, _SHARED_AUTH_PROBE, timeout=20, user="developer",
+             ) if switched else {"exit_code": 1}
+-            if probe.get("exit_code") != 0:
++            probe_exit = probe.get("exit_code")
++            if probe_exit != 0:
+                 # Undo before refusing: the agent goes back to what it ran.
+                 await recreate_container_with_updated_config(
+                     agent_name, switched or container, owner_username,
+@@ -1099,13 +1115,23 @@ async def set_agent_runtime(
+                     require_running=False,
+                     preserve_run_state=True,
+                 )
++                if probe_exit == _PROBE_FULL_LOGIN:
++                    raise HTTPException(
++                        status_code=409,
++                        detail=(
++                            "CODEX_SHARED_AUTH_DIR holds the full Codex login (it has a refresh "
++                            "token), which every tool in the agent could read. Point it at the "
++                            "refresher's agent directory (scripts/deploy/codex-auth-refresh.py "
++                            f"--view-dir). The switch was undone; the agent runs {previous} again."
++                        ),
++                    )
                  raise HTTPException(
                      status_code=409,
                      detail=(
@@ -833,6 +1192,24 @@ index 2dceeef21..2dccefa02 100644
                          f"undone; the agent runs {previous} again."
                      ),
                  )
+diff --git a/src/backend/services/agent_service/lifecycle.py b/src/backend/services/agent_service/lifecycle.py
+index 24f4ca47b..07f18130c 100644
+--- a/src/backend/services/agent_service/lifecycle.py
++++ b/src/backend/services/agent_service/lifecycle.py
+@@ -1445,6 +1445,13 @@ async def recreate_container_with_updated_config(
+         volumes = {src: spec for src, spec in volumes.items()
+                    if spec.get("bind") not in drop_bind_targets}
+     if extra_binds:
++        # Mounts are keyed by source, so a carried mount from another source on
++        # a target an extra bind claims would survive the update; Docker
++        # refuses two mounts on one destination, and by then the old container
++        # is removed. The extra bind wins its target.
++        claimed = {spec.get("bind") for spec in extra_binds.values()}
++        volumes = {src: spec for src, spec in volumes.items()
++                   if spec.get("bind") not in claimed}
+         volumes.update(extra_binds)
+ 
+     try:
 diff --git a/tests/unit/test_4284_no_exception_text_in_5xx.py b/tests/unit/test_4284_no_exception_text_in_5xx.py
 index ba4868f4b..b092bce22 100644
 --- a/tests/unit/test_4284_no_exception_text_in_5xx.py
@@ -848,10 +1225,10 @@ index ba4868f4b..b092bce22 100644
          "(trinity-enterprise#1001): an operator-remediation 503 about a file in "
 diff --git a/tests/unit/test_codex_auth_refresh.py b/tests/unit/test_codex_auth_refresh.py
 new file mode 100644
-index 000000000..da6c82e38
+index 000000000..e4d1e6456
 --- /dev/null
 +++ b/tests/unit/test_codex_auth_refresh.py
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,389 @@
 +"""Shared Codex auth: one host-side refresher owns the login.
 +
 +The refresh token of a ChatGPT-plan login is single-use, so the agents that
@@ -1023,11 +1400,15 @@ index 000000000..da6c82e38
 +        raise OSError(28, "No space left on device")
 +
 +    monkeypatch.setattr(car.json, "dump", dump_then_die)
-+    with pytest.raises(OSError):
++    # The refresh succeeded, so this is the "new login not saved" error, not a
++    # bare OSError; with every write failing there is nowhere to keep it.
++    with pytest.raises(car.UnsavedLoginError) as err:
 +        car.refresh(str(tmp_path), now=NOW,
 +                    fetch=lambda rt: {"access_token": _jwt(NOW + 864000, "new"),
 +                                      "refresh_token": "rt-new-0123456789"})
 +    monkeypatch.setattr(car.json, "dump", real_dump)
++    assert err.value.kept is None
++    assert "rt-new" not in str(err.value)
 +    assert (tmp_path / "auth.json").read_bytes() == before
 +    assert [p.name for p in tmp_path.rglob("*.tmp")] == []
 +
@@ -1096,11 +1477,161 @@ index 000000000..da6c82e38
 +    (tmp_path / "auth.json").write_text(json.dumps(data))
 +    with pytest.raises(ValueError):
 +        car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: {})
++
++
++# ---------------------------------------------------------------------------
++# Round 2: the spent token is never lost, the login is never exposed or wiped
++# ---------------------------------------------------------------------------
++
++_NEW = {"access_token": _jwt(NOW + 864000, "new"), "refresh_token": "rt-new-0123456789"}
++
++
++def test_an_unwritable_login_dir_fails_before_the_token_is_spent(tmp_path):
++    """The temp file is made before the network call: a directory that takes
++    no new file fails with the old refresh token unspent."""
++    if os.geteuid() == 0:
++        pytest.skip("root bypasses directory modes")
++    _login(tmp_path, exp=NOW + 60)
++    (tmp_path / "agent").mkdir()
++    (tmp_path / ".refresh.lock").touch()
++    before = (tmp_path / "auth.json").read_bytes()
++    spent = []
++    os.chmod(tmp_path, 0o555)
++    try:
++        with pytest.raises(OSError):
++            car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: spent.append(rt) or _NEW)
++    finally:
++        os.chmod(tmp_path, 0o755)
++    assert spent == []
++    assert (tmp_path / "auth.json").read_bytes() == before
++
++
++def test_new_tokens_are_kept_when_the_rename_fails_after_the_refresh(tmp_path, monkeypatch, capsys):
++    """Owen M1 / Ingrid M2: the refresh spent the old token; if auth.json
++    cannot be replaced the new login stays on disk (mode 600), the run exits 3
++    and names the file, and no token is printed."""
++    _login(tmp_path, exp=NOW + 60)
++    real_replace = os.replace
++
++    def replace_fails_for_the_login(src, dst):
++        if os.path.basename(dst) == "auth.json" and os.path.dirname(dst) == str(tmp_path):
++            raise OSError(5, "Input/output error")
++        return real_replace(src, dst)
++
++    monkeypatch.setattr(car.os, "replace", replace_fails_for_the_login)
++    monkeypatch.setattr(car, "fetch_refresh", lambda rt, **kw: dict(_NEW))
++    monkeypatch.setattr(car.time, "time", lambda: NOW)
++    assert car.main(["--dir", str(tmp_path)]) == 3
++    err = capsys.readouterr()
++    assert "rt-new" not in err.err + err.out and "rt-old" not in err.err + err.out
++    kept = [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
++    assert len(kept) == 1 and kept[0].name in err.err
++    assert stat.S_IMODE(kept[0].stat().st_mode) == 0o600
++    assert _read(kept[0])["tokens"]["refresh_token"] == "rt-new-0123456789"
++    # The old login is untouched, and the agents' copy was not moved ahead of it.
++    assert _read(tmp_path / "auth.json")["tokens"]["refresh_token"] == "rt-old-0123456789"
++    assert not (tmp_path / "agent" / "auth.json").exists()
++
++
++def test_new_tokens_go_to_a_fallback_file_when_the_temp_cannot_be_filled(tmp_path, monkeypatch):
++    _login(tmp_path, exp=NOW + 60)
++    real_dump = json.dump
++    calls = []
++
++    def first_dump_fails(obj, fh, **kw):
++        calls.append(1)
++        if len(calls) == 1:
++            raise OSError(28, "No space left on device")
++        return real_dump(obj, fh, **kw)
++
++    monkeypatch.setattr(car.json, "dump", first_dump_fails)
++    with pytest.raises(car.UnsavedLoginError) as err:
++        car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: dict(_NEW))
++    kept = Path(err.value.kept)
++    assert kept.name.startswith("auth.json.unsaved-")
++    assert stat.S_IMODE(kept.stat().st_mode) == 0o600
++    assert _read(kept)["tokens"]["refresh_token"] == "rt-new-0123456789"
++    assert [p.name for p in tmp_path.rglob("*.tmp")] == []
++
++
++def test_view_dir_equal_to_the_login_dir_is_refused(tmp_path, capsys):
++    """Ingrid M3: the agents' copy written over the login would wipe its
++    refresh token. Refused before anything is read or spent."""
++    _login(tmp_path, exp=NOW + 60)
++    before = (tmp_path / "auth.json").read_bytes()
++    spent = []
++    with pytest.raises(ValueError):
++        car.refresh(str(tmp_path), view_dir=str(tmp_path), now=NOW,
++                    fetch=lambda rt: spent.append(rt) or _NEW)
++    with pytest.raises(ValueError):
++        car.refresh(str(tmp_path), view_dir=str(tmp_path / "." / "agent" / ".."), now=NOW,
++                    fetch=lambda rt: spent.append(rt) or _NEW)
++    assert car.main(["--dir", str(tmp_path), "--view-dir", str(tmp_path)]) == 2
++    assert spent == []
++    assert (tmp_path / "auth.json").read_bytes() == before
++
++
++def test_a_symlinked_view_dir_is_refused(tmp_path):
++    """Ingrid L4: a link planted in a directory the agent user could write
++    must not steer the root write and chown elsewhere."""
++    login = tmp_path / "login"
++    login.mkdir()
++    _login(login, exp=NOW + 864000)
++    elsewhere = tmp_path / "elsewhere"
++    elsewhere.mkdir()
++    (login / "agent").symlink_to(elsewhere)
++    with pytest.raises(ValueError):
++        car.refresh(str(login), now=NOW, fetch=lambda rt: _NEW)
++    assert list(elsewhere.iterdir()) == []
++
++
++def test_the_agent_copy_mode_is_fixed_even_when_its_content_is_unchanged(tmp_path):
++    """Owen L1: an agent copy with the right content but the wrong mode or
++    owner is rewritten, not left as it is."""
++    _login(tmp_path, exp=NOW + 864000)
++    car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: _NEW)
++    view = tmp_path / "agent" / "auth.json"
++    os.chmod(view, 0o644)
++    r = car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: _NEW)
++    assert r["view_written"] is True
++    assert stat.S_IMODE(view.stat().st_mode) == 0o600
++    r = car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: _NEW)
++    assert r["view_written"] is False
++    # Asked for an owner it does not have: rewritten (as root it would chown).
++    assert car._view_owned(str(view), os.getuid() + 1, None) is False
++
++
++def test_no_second_refresh_within_the_floor_unless_forced(tmp_path):
++    """Ingrid L3: a token that comes back short-lived is not refreshed again
++    on every tick."""
++    data = _login(tmp_path, exp=NOW + 60)
++    data["last_refresh"] = car._iso(NOW - 600)
++    (tmp_path / "auth.json").write_text(json.dumps(data))
++    spent = []
++    r = car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: spent.append(rt) or dict(_NEW))
++    assert r["refreshed"] is False and spent == []
++    r = car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: spent.append(rt) or dict(_NEW),
++                    min_interval=300)
++    assert r["refreshed"] is True and spent == ["rt-old-0123456789"]
++    data = _login(tmp_path, exp=NOW + 60)
++    data["last_refresh"] = car._iso(NOW - 600)
++    (tmp_path / "auth.json").write_text(json.dumps(data))
++    r = car.refresh(str(tmp_path), now=NOW, fetch=lambda rt: dict(_NEW), force=True)
++    assert r["refreshed"] is True
 diff --git a/tests/unit/test_codex_guardrails.py b/tests/unit/test_codex_guardrails.py
-index 2130f4bc6..8fa6f906d 100644
+index 2130f4bc6..84256d59e 100644
 --- a/tests/unit/test_codex_guardrails.py
 +++ b/tests/unit/test_codex_guardrails.py
-@@ -516,3 +516,167 @@ def test_a_tool_call_whose_command_the_sanitizer_would_break_is_still_counted(tm
+@@ -19,6 +19,8 @@ import json
+ import os
+ import subprocess
+ import sys
++import threading
++import time
+ from pathlib import Path
+ 
+ import pytest
+@@ -516,3 +518,392 @@ def test_a_tool_call_whose_command_the_sanitizer_would_break_is_still_counted(tm
          asyncio.run(h.run())
      assert err.value.status_code == 422
      assert h.terminated == [h.children[0].pid]
@@ -1112,11 +1643,19 @@ index 2130f4bc6..8fa6f906d 100644
 +
 +# Stands in for the CLI: succeeds only when this turn's $CODEX_HOME/auth.json
 +# holds the expected access token, else fails the way a rejected token does.
-+# argv: result-file, good-token, emit-tool-call-first, record-file.
++# argv: result-file, good-token, emit-tool-call-first, record-file, and an
++# optional failure text index: 0 (default) the 401, 1 and 2 the two endings
++# Codex 0.147.0 prints when the token expired and could not be refreshed
++# (codex-rs/login/src/auth/manager.rs:1873-1915; the copy has no refresh token).
 +_AUTH_CHECK = r"""
 +import json, os, sys
 +sys.stdin.read()
 +out, good, tool_first, record = sys.argv[1:5]
++failure = [
++    "unexpected status 401 Unauthorized",
++    "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
++    "Failed to refresh token: refresh token is empty",
++][int(sys.argv[5]) if len(sys.argv) > 5 else 0]
 +data = json.load(open(os.path.join(os.environ["CODEX_HOME"], "auth.json")))
 +tokens = data["tokens"]
 +with open(record, "a") as fh:
@@ -1127,7 +1666,7 @@ index 2130f4bc6..8fa6f906d 100644
 +        "id": "c1", "type": "command_execution", "command": "true",
 +        "aggregated_output": "", "exit_code": 0}}), flush=True)
 +if tokens["access_token"] != good:
-+    sys.stderr.write("unexpected status 401 Unauthorized\n")
++    sys.stderr.write(failure + "\n")
 +    sys.exit(1)
 +open(out, "w").write("ok with " + tokens["access_token"])
 +"""
@@ -1148,8 +1687,7 @@ index 2130f4bc6..8fa6f906d 100644
 +
 +
 +def test_the_turn_copy_has_no_refresh_token_and_replaces_an_old_link(tmp_path, monkeypatch):
-+    shared = _shared_dir(monkeypatch, tmp_path, "access-token-AAAAAAAAAAAA",
-+                         refresh=_SHARED_REFRESH)  # the full login mounted by mistake
++    shared = _shared_dir(monkeypatch, tmp_path, "access-token-AAAAAAAAAAAA")
 +    before = (shared / "auth.json").read_bytes()
 +    home = tmp_path / "codex"
 +    home.mkdir()
@@ -1166,6 +1704,36 @@ index 2130f4bc6..8fa6f906d 100644
 +    # The shared file was read, never written (no write-through the old link).
 +    assert (shared / "auth.json").read_bytes() == before
 +    assert codex_runtime._auth_is_shared(str(home)) is True
++
++
++def test_a_mounted_full_login_refuses_the_turn_and_copies_nothing(tmp_path, monkeypatch):
++    """Owen M4 / Ingrid M4: the full login mounted by mistake puts its refresh
++    token where every tool can read it. Fail closed: 503, no copy, no token in
++    the detail. (Round 1 copied it with a warning and ran the turn.)"""
++    shared = _shared_dir(monkeypatch, tmp_path, "access-token-AAAAAAAAAAAA",
++                         refresh=_SHARED_REFRESH)
++    before = (shared / "auth.json").read_bytes()
++    home = tmp_path / "codex"
++    home.mkdir()
++    with pytest.raises(HTTPException) as err:
++        codex_runtime._install_shared_auth(str(home))
++    assert err.value.status_code == 503
++    assert "refresh token" in err.value.detail and "--view-dir" in err.value.detail
++    assert _SHARED_REFRESH not in err.value.detail
++    assert "access-token-AAAAAAAAAAAA" not in err.value.detail
++    assert list(home.iterdir()) == []
++    assert (shared / "auth.json").read_bytes() == before
++
++
++def test_a_mounted_full_login_refuses_the_whole_turn(tmp_path, monkeypatch):
++    _shared_dir(monkeypatch, tmp_path, "access-token-AAAAAAAAAAAA", refresh=_SHARED_REFRESH)
++    record = tmp_path / "record.jsonl"
++    h = _Harness(monkeypatch, tmp_path, script=_AUTH_CHECK,
++                 args=("access-token-AAAAAAAAAAAA", "0", str(record)))
++    with pytest.raises(HTTPException) as err:
++        asyncio.run(h.run())
++    assert err.value.status_code == 503
++    assert h.children == [] and not record.exists()
 +
 +
 +def test_no_shared_mount_means_no_copy(tmp_path, monkeypatch):
@@ -1268,18 +1836,210 @@ index 2130f4bc6..8fa6f906d 100644
 +    scanned = codex_guardrails.leak_scan(text, secrets=secrets)
 +    assert old not in scanned and new not in scanned
 +    assert "REDACTED" in scanned
++
++
++# ---------------------------------------------------------------------------
++# Round 2: a cancel is never retried away; refresh failures are auth failures
++# ---------------------------------------------------------------------------
++
++# Owen's H1 repro: a 401 on stderr, then the CLI keeps going (Codex retries
++# 401s itself) long enough for a cancel to land in attempt 1.
++_SLOW_401 = r"""
++import sys, time
++sys.stdin.read()
++out, record = sys.argv[1:3]
++open(record, "a").write("attempt\n")
++sys.stderr.write("unexpected status 401 Unauthorized, retrying 1/5\n"); sys.stderr.flush()
++time.sleep(5)
++open(out, "w").write("ran to the end")
++"""
++
++
++def test_cancel_during_attempt_one_is_not_retried(tmp_path, monkeypatch):
++    """Owen H1: a cancel during a rejected-auth attempt ends the turn. Before,
++    attempt 2 reused the id, register() cleared the cancel marker, and the
++    turn ran to the end."""
++    _shared_dir(monkeypatch, tmp_path, "access-token-OLD-AAAAAAAA")
++    record = tmp_path / "record.txt"
++    h = _Harness(monkeypatch, tmp_path, script=_SLOW_401, args=(str(record),))
++    reg = codex_runtime.get_process_registry()
++    threading.Thread(
++        target=lambda: (time.sleep(1.5), reg.terminate("exec-1", graceful_timeout=1)),
++        daemon=True).start()
++    with pytest.raises(HTTPException):
++        asyncio.run(h.run())
++    assert record.read_text().count("attempt") == 1
++    assert reg.was_terminated("exec-1")
++
++
++def test_cancel_between_the_attempts_refuses_attempt_two(tmp_path, monkeypatch):
++    """A cancel after attempt 1 ended and before attempt 2 spawned is recorded
++    (the id is pending again) and kills attempt 2 at spawn; the turn does not
++    succeed and stays marked cancelled."""
++    _shared_dir(monkeypatch, tmp_path, "access-token-OLD-AAAAAAAA")
++    record = tmp_path / "record.jsonl"
++    h = _Harness(monkeypatch, tmp_path, script=_AUTH_CHECK,
++                 args=("access-token-NEW-BBBBBBBB", "0", str(record)))
++    reg = codex_runtime.get_process_registry()
++    real_install = codex_runtime._install_shared_auth
++    calls = []
++
++    def install_then_cancel(home):
++        calls.append(home)
++        if len(calls) == 2:  # attempt 2 is about to spawn: the host refreshed, a cancel lands
++            _shared_dir(monkeypatch, tmp_path, "access-token-NEW-BBBBBBBB")
++            reg.terminate("exec-1")
++        return real_install(home)
++
++    monkeypatch.setattr(codex_runtime, "_install_shared_auth", install_then_cancel)
++    try:
++        response, *_ = asyncio.run(h.run())
++    except HTTPException:
++        response = None
++    assert len(calls) == 2
++    assert response != "ok with ***REDACTED***"
++    assert reg.was_terminated("exec-1")
++    assert "exec-1" not in reg.list_pending_ids()
++
++
++def test_a_cancel_marked_before_the_retry_check_stops_attempt_two(tmp_path, monkeypatch):
++    _shared_dir(monkeypatch, tmp_path, "access-token-OLD-AAAAAAAA")
++    record = tmp_path / "record.jsonl"
++    h = _Harness(monkeypatch, tmp_path, script=_AUTH_CHECK,
++                 args=("access-token-NEW-BBBBBBBB", "0", str(record)))
++    reg = codex_runtime.get_process_registry()
++    real_pending = reg.register_pending
++
++    def pending_then_cancel(eid, **kw):
++        real_pending(eid, **kw)
++        reg.terminate(eid)
++
++    monkeypatch.setattr(reg, "register_pending", pending_then_cancel)
++    with pytest.raises(HTTPException) as err:
++        asyncio.run(h.run())
++    assert err.value.status_code == 503
++    assert len(record.read_text().splitlines()) == 1  # attempt 2 never spawned
++    assert len(h.children) == 1
++
++
++@pytest.mark.parametrize("text", ["1", "2"])
++def test_a_failed_refresh_is_a_rejection_and_is_retried(tmp_path, monkeypatch, text):
++    """Ingrid M1: with an empty refresh token the real CLI ends with "could
++    not be refreshed" / "Failed to refresh token", not a 401. That is the same
++    rejection: retried once after the host refreshed, and 503 (not 500) if it
++    persists."""
++    _shared_dir(monkeypatch, tmp_path, "access-token-OLD-AAAAAAAA")
++    record = tmp_path / "record.jsonl"
++    h = _Harness(monkeypatch, tmp_path, script=_AUTH_CHECK,
++                 args=("access-token-NEW-BBBBBBBB", "0", str(record), text))
++    real_spawn = codex_runtime.subprocess.Popen
++
++    def spawn_then_host_refreshes(cmd, **kw):
++        proc = real_spawn(cmd, **kw)
++        if len(h.children) == 1:
++            _shared_dir(monkeypatch, tmp_path, "access-token-NEW-BBBBBBBB")
++        return proc
++
++    monkeypatch.setattr(codex_runtime.subprocess, "Popen", spawn_then_host_refreshes)
++    response, *_ = asyncio.run(h.run())
++    assert response == "ok with ***REDACTED***"
++    assert len(record.read_text().splitlines()) == 2
++
++
++@pytest.mark.parametrize("text", ["1", "2"])
++def test_a_failed_refresh_that_persists_is_503(tmp_path, monkeypatch, text):
++    _shared_dir(monkeypatch, tmp_path, "access-token-OLD-AAAAAAAA")
++    record = tmp_path / "record.jsonl"
++    h = _Harness(monkeypatch, tmp_path, script=_AUTH_CHECK,
++                 args=("access-token-NEW-BBBBBBBB", "0", str(record), text))
++    with pytest.raises(HTTPException) as err:
++        asyncio.run(h.run())
++    assert err.value.status_code == 503
++    assert len(record.read_text().splitlines()) == 2
++
++
++def test_a_failed_refresh_without_shared_auth_is_unchanged(tmp_path, monkeypatch):
++    monkeypatch.setattr(codex_runtime, "_SHARED_CODEX_AUTH_DIR", str(tmp_path / "absent"))
++    record = tmp_path / "record.jsonl"
++    h = _Harness(monkeypatch, tmp_path, script=_AUTH_CHECK,
++                 args=("access-token-NEW-BBBBBBBB", "0", str(record), "2"))
++    (h.home / "auth.json").write_text(json.dumps({
++        "auth_mode": "chatgpt", "tokens": {"access_token": "access-token-OWN-CCCCCCCC",
++                                           "refresh_token": "rt-own-0123456789"}}))
++    with pytest.raises(HTTPException) as err:
++        asyncio.run(h.run())
++    assert err.value.status_code == 500
++    assert len(record.read_text().splitlines()) == 1
++
++
++def test_no_retry_on_a_resumed_thread(tmp_path, monkeypatch):
++    """Owen L3 / Ingrid L6: Codex may already have written the prompt into a
++    resumed thread; a retry would add it twice. Not retried."""
++    _shared_dir(monkeypatch, tmp_path, "access-token-OLD-AAAAAAAA")
++    record = tmp_path / "record.jsonl"
++    h = _Harness(monkeypatch, tmp_path, script=_AUTH_CHECK,
++                 args=("access-token-NEW-BBBBBBBB", "0", str(record)))
++    with pytest.raises(HTTPException) as err:
++        asyncio.run(CodexRuntime()._execute_codex(
++            prompt="hi", model=None, system_prompt=None, resume_thread_id="thread-1",
++            timeout_seconds=30, allowed_tools=None, execution_id="exec-1"))
++    assert err.value.status_code == 503
++    assert len(record.read_text().splitlines()) == 1
++
++
++def test_stream_secrets_follow_a_mid_turn_refresh(tmp_path, monkeypatch):
++    """Ingrid L5: the values the stream scan uses are re-read when the host
++    rewrites the shared file mid-turn; the old ones stay."""
++    old = "access-token-OLD-" + "A" * 24
++    new = "access-token-NEW-" + "B" * 24
++    shared = _shared_dir(monkeypatch, tmp_path, old)
++    home = tmp_path / "codex"
++    home.mkdir()
++    codex_runtime._install_shared_auth(str(home))
++    live = codex_runtime._LiveAuthSecrets(str(home))
++    assert old in live.values() and new not in live.values()
++    tmp = shared / "auth.json.tmp"
++    tmp.write_text(json.dumps({"tokens": {"access_token": new, "id_token": "id-" + new,
++                                          "refresh_token": ""}}))
++    os.replace(tmp, shared / "auth.json")  # the refresher's rename: a new inode
++    values = live.values()
++    assert new in values and old in values
++    scanned = codex_guardrails.leak_scan(f"{old} {new}", secrets=values)
++    assert old not in scanned and new not in scanned
++
++
++def test_attempt_one_does_not_ask_for_a_retry_once_cancelled(tmp_path, monkeypatch):
++    """The attempt itself, not only the wrapper: a terminated execution ends
++    with the plain 503, never the retry request (_SharedAuthRejected)."""
++    _shared_dir(monkeypatch, tmp_path, "access-token-OLD-AAAAAAAA")
++    record = tmp_path / "record.txt"
++    _Harness(monkeypatch, tmp_path, script=_SLOW_401, args=(str(record),))
++    reg = codex_runtime.get_process_registry()
++    threading.Thread(
++        target=lambda: (time.sleep(1.5), reg.terminate("exec-1", graceful_timeout=1)),
++        daemon=True).start()
++    with pytest.raises(HTTPException) as err:
++        asyncio.run(CodexRuntime()._execute_codex_once(
++            prompt="hi", model=None, system_prompt=None, resume_thread_id=None,
++            timeout_seconds=30, allowed_tools=None, execution_id="exec-1"))
++    assert not isinstance(err.value, codex_runtime._SharedAuthRejected)
++    assert reg.was_terminated("exec-1")
 diff --git a/tests/unit/test_runtime_switch.py b/tests/unit/test_runtime_switch.py
-index f203016f8..fa163eac4 100644
+index f203016f8..def09ff15 100644
 --- a/tests/unit/test_runtime_switch.py
 +++ b/tests/unit/test_runtime_switch.py
-@@ -186,25 +186,28 @@ def test_shared_auth_mounts_the_directory(runtime_api, monkeypatch):
+@@ -186,25 +186,31 @@ def test_shared_auth_mounts_the_directory(runtime_api, monkeypatch):
      r = runtime_api.call({"type": "codex", "model": "gpt-5.6-sol", "shared_codex_auth": True})
      assert r.status_code == 200, r.text
      kw = runtime_api.recreate.call_args.kwargs
 -    assert kw["extra_binds"] == {AUTH_DIR: {"bind": MOUNT, "mode": "rw"}}
+-    assert kw["drop_bind_targets"] is None
 +    # Read-only: agents never write the shared login (the host refreshes it).
 +    assert kw["extra_binds"] == {AUTH_DIR: {"bind": MOUNT, "mode": "ro"}}
-     assert kw["drop_bind_targets"] is None
++    # Ingrid H1: a repeated switch (CODEX_SHARED_AUTH_DIR moved) must drop the
++    # bind carried from the earlier one, or the new container gets two binds on
++    # the mount and Docker refuses it after the old container is removed.
++    assert kw["drop_bind_targets"] == {MOUNT}
      assert r.json()["shared_codex_auth"] is True
 -    # The ACL check ran inside the switched container, as the agent user.
 +    # The read check ran inside the switched container, as the agent user,
@@ -1306,7 +2066,57 @@ index f203016f8..fa163eac4 100644
      assert runtime_api.recreate.call_count == 2
      undo = runtime_api.recreate.call_args_list[1].kwargs
      assert undo["runtime"] == "claude-code"
-@@ -593,7 +596,7 @@ def test_persist_failure_is_logged_not_raised(monkeypatch):
+@@ -214,6 +220,21 @@ def test_shared_auth_without_the_acl_is_undone_and_refused(runtime_api, monkeypa
+     runtime_api.audit.assert_not_called()
+ 
+ 
++def test_a_mounted_full_login_is_undone_and_refused(runtime_api, monkeypatch):
++    """Owen M4 / Ingrid M4: the probe finds a refresh token in the shared file
++    (the full login mounted): the switch is undone and refused, as for an
++    unreadable file, with the reason named."""
++    monkeypatch.setenv("CODEX_SHARED_AUTH_DIR", AUTH_DIR)
++    runtime_api.state["probe_exit"] = 3
++    r = runtime_api.call({"type": "codex", "model": "gpt-5.6-sol", "shared_codex_auth": True})
++    assert r.status_code == 409
++    assert "full Codex login" in r.json()["detail"] and "undone" in r.json()["detail"]
++    assert runtime_api.recreate.call_count == 2
++    undo = runtime_api.recreate.call_args_list[1].kwargs
++    assert undo["runtime"] == "claude-code" and undo["drop_bind_targets"] == {MOUNT}
++    runtime_api.audit.assert_not_called()
++
++
+ def test_shared_auth_on_a_stopped_agent_is_refused(runtime_api, monkeypatch):
+     monkeypatch.setenv("CODEX_SHARED_AUTH_DIR", AUTH_DIR)
+     runtime_api.container.status = "exited"
+@@ -363,6 +384,27 @@ def test_round_trip_keeps_workspace_and_moves_the_credential_with_the_runtime(mo
+     assert env3["KEEP"] == "me" and labels3["trinity.template"] == "t"
+ 
+ 
++@pytest.mark.parametrize("drop", [{MOUNT}, None])
++def test_a_repeated_switch_from_another_source_leaves_one_bind_on_the_mount(monkeypatch, drop):
++    """Ingrid H1: the agent already carries a bind on the mount from another
++    host directory (0020's rw login, or the old CODEX_SHARED_AUTH_DIR). The
++    recreate keeps exactly one bind there, the new ro one, whether or not the
++    caller names the target to drop (the recreate guards it too)."""
++    old_src = "/srv/example/codex-login"
++    claude_env = {"AGENT_NAME": AGENT, "AGENT_RUNTIME": "codex", "KEEP": "me"}
++    labels = {"trinity.agent-name": AGENT, "trinity.agent-runtime": "codex"}
++    carried = {"Type": "bind", "Source": old_src, "Destination": MOUNT, "RW": True}
++    _, _, vols = _recreate(
++        monkeypatch, _old(claude_env, labels, [WORKSPACE, carried]),
++        runtime="codex", env_overrides={"AGENT_RUNTIME_MODEL": "gpt-5.6-sol"},
++        extra_binds={AUTH_DIR: {"bind": MOUNT, "mode": "ro"}},
++        drop_bind_targets=drop, require_running=False, preserve_run_state=True,
++    )
++    on_mount = {src: spec for src, spec in vols.items() if spec["bind"] == MOUNT}
++    assert on_mount == {AUTH_DIR: {"bind": MOUNT, "mode": "ro"}}
++    assert vols[WORKSPACE["Name"]] == {"bind": "/home/developer", "mode": "rw"}
++
++
+ def test_recreate_without_runtime_keeps_the_old_runtime(monkeypatch):
+     env, labels, _ = _recreate(
+         monkeypatch,
+@@ -593,7 +635,7 @@ def test_persist_failure_is_logged_not_raised(monkeypatch):
  
  
  # ---------------------------------------------------------------------------
@@ -1315,7 +2125,7 @@ index f203016f8..fa163eac4 100644
  # ---------------------------------------------------------------------------
  
  def _run_codex_block(tmp_path, runtime, link_target=None, plain_file=False, shared_present=True):
-@@ -652,10 +655,12 @@ def test_a_link_elsewhere_or_a_plain_file_is_left_alone(tmp_path):
+@@ -652,10 +694,12 @@ def test_a_link_elsewhere_or_a_plain_file_is_left_alone(tmp_path):
      assert (home2 / "auth.json").is_file() and not (home2 / "auth.json").is_symlink()
  
  
@@ -1332,7 +2142,7 @@ index f203016f8..fa163eac4 100644
      other = tmp_path / "second"
      other.mkdir()
      home2 = _run_codex_block(other, "codex",
-@@ -664,6 +669,34 @@ def test_codex_with_the_mount_links_and_without_it_drops_the_stale_link(tmp_path
+@@ -664,6 +708,34 @@ def test_codex_with_the_mount_links_and_without_it_drops_the_stale_link(tmp_path
      assert not (home2 / "auth.json").is_symlink()
  
  
@@ -1367,8 +2177,21 @@ index f203016f8..fa163eac4 100644
  # ---------------------------------------------------------------------------
  # Create labels, env vs label, the probe, the lock
  # ---------------------------------------------------------------------------
-@@ -739,7 +772,7 @@ def _probe(tmp_path, *, file_mode, dir_mode, present=True):
-         f.write_text("{}")
+@@ -725,7 +797,7 @@ def test_start_check_follows_the_env_when_env_and_label_disagree(monkeypatch):
+     assert helpers.check_api_key_env_matches(claude, AGENT) is False
+ 
+ 
+-def _probe(tmp_path, *, file_mode, dir_mode, present=True):
++def _probe(tmp_path, *, file_mode, dir_mode, present=True, content="{}"):
+     """Run the real shared-auth probe against a real file and directory."""
+     import subprocess
+     import routers.agent_config as ac
+@@ -736,10 +808,10 @@ def _probe(tmp_path, *, file_mode, dir_mode, present=True):
+     if f.exists():
+         f.unlink()
+     if present:
+-        f.write_text("{}")
++        f.write_text(content)
          f.chmod(file_mode)
      d.chmod(dir_mode)
 -    cmd = list(ac._SHARED_AUTH_PROBE[:-2]) + [str(f), str(d)]
@@ -1376,7 +2199,7 @@ index f203016f8..fa163eac4 100644
      try:
          return subprocess.run(cmd, capture_output=True).returncode
      finally:
-@@ -748,15 +781,14 @@ def _probe(tmp_path, *, file_mode, dir_mode, present=True):
+@@ -748,15 +820,14 @@ def _probe(tmp_path, *, file_mode, dir_mode, present=True):
              f.chmod(0o600)
  
  
@@ -1396,6 +2219,27 @@ index f203016f8..fa163eac4 100644
      assert _probe(tmp_path, file_mode=0o200, dir_mode=0o700) != 0   # not readable
      assert _probe(tmp_path, file_mode=0o600, dir_mode=0o700, present=False) != 0
  
+@@ -850,3 +921,20 @@ def test_put_guardrails_still_stores_what_codex_can_enforce(monkeypatch):
+ def test_put_guardrails_on_a_claude_agent_is_unchanged(monkeypatch):
+     _, stored = _put_guardrails(monkeypatch, "claude-code", {"disallowed_tools": ["Bash"]})
+     assert stored == [{"disallowed_tools": ["Bash"]}]
++
++
++@pytest.mark.parametrize("content,expected", [
++    # the refresher's agent copy (json.dump indent=2) and a compact one
++    ('{\n  "tokens": {\n    "access_token": "a",\n    "refresh_token": ""\n  }\n}', 0),
++    ('{"tokens":{"access_token":"a","refresh_token":""}}', 0),
++    # the full login, either layout: refused with its own exit code
++    ('{\n  "tokens": {\n    "refresh_token": "rt-0123456789"\n  }\n}', 3),
++    ('{"tokens":{"refresh_token":"rt-0123456789","access_token":"a"}}', 3),
++])
++def test_probe_refuses_the_full_login(tmp_path, content, expected):
++    """Owen M4 / Ingrid M4: a shared file with a non-empty refresh token is
++    the full login mounted; the probe says so (exit 3) and the switch is
++    undone."""
++    import routers.agent_config as ac
++    assert ac._PROBE_FULL_LOGIN == 3
++    assert _probe(tmp_path, file_mode=0o600, dir_mode=0o700, content=content) == expected
 -- 
 2.39.5
 

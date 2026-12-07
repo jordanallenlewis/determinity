@@ -3,18 +3,20 @@
 #
 #   ./build.sh --check                 fetch, verify, apply, write the manifest (no Docker)
 #   ./build.sh --check --tests         ... and run upstream's unit suites against its baselines
-#   ./build.sh --preview N [--tests]   ... and build local/trinity-<svc>:v1.0.5-preview.N
+#   ./build.sh --preview N [--tests]   ... and build local/trinity-<svc>:v1.1.0-rc1-preview.N
 #
 # Options:
 #   --workdir DIR    where the source tree and the manifest go (default: ./.work)
 #   --upstream URL   git URL of abilityai/trinity (default: https://github.com/abilityai/trinity.git)
 #   --jobs N         pytest workers for --tests (default: 8)
-#   --force          replace an existing local/trinity-*:v1.0.5-preview.N tag
+#   --force          replace an existing local/trinity-*:v1.1.0-rc1-preview.N tag
 #
 # Exit codes: 0 ok, 2 usage, 3 upstream commit could not be verified,
 # 4 a patch did not apply, 5 a unit suite is worse than upstream's baseline, 6 a build failed.
 #
-# The agent base image is not built: agents keep upstream's image.
+# The agent base image (local/trinity-agent-base:...) is built only when a patch
+# in the series changes docker/base-image/; it is never tagged
+# trinity-agent-base:latest here (README "Agent image" says how and how to undo).
 set -euo pipefail
 
 UPSTREAM_TAG="v1.1.0-rc1"
@@ -41,7 +43,7 @@ while [ $# -gt 0 ]; do
     --upstream) upstream_url="${2:-}"; shift ;;
     --jobs) jobs="${2:-}"; shift ;;
     --force) force=1 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) die 2 "unknown option: $1" ;;
   esac
   shift
@@ -59,6 +61,12 @@ mapfile -t patches < <(grep -v -e '^\s*#' -e '^\s*$' "$series_file")
 for p in "${patches[@]}"; do
   [ -f "$here/patches/$p" ] || die 4 "series names $p, but patches/$p does not exist"
 done
+# A patch that changes the agent image ships only if that image is built too.
+agent_image=0
+for p in "${patches[@]}"; do
+  if grep -q '^diff --git a/docker/base-image/' "$here/patches/$p"; then agent_image=1; fi
+done
+[ "$agent_image" = 1 ] && SERVICES+=(agent-base)
 
 src="$workdir/src"
 out="$workdir/out"
@@ -135,7 +143,7 @@ if [[ "$test_backend" == FAIL* ]] || [[ "$test_frontend" == FAIL* ]]; then
   echo "   a unit suite is worse than upstream's baseline: no images are built" >&2
 fi
 
-# 4. Build the four images (not with --check, not after a test failure).
+# 4. Build the images (not with --check, not after a test failure).
 declare -A image_id=()
 if [ "$check_only" = 0 ] && [ "$tests_failed" = 0 ]; then
   for svc in "${SERVICES[@]}"; do
@@ -158,6 +166,8 @@ if [ "$check_only" = 0 ] && [ "$tests_failed" = 0 ]; then
       frontend)   ctx="$src/src/frontend";     file="$src/docker/frontend/Dockerfile.prod" ;;
       scheduler)  ctx="$src";                  file="$src/docker/scheduler/Dockerfile" ;;
       mcp-server) ctx="$src/src/mcp-server";   file="$src/src/mcp-server/Dockerfile" ;;
+      agent-base) ctx="$src/docker/base-image"; file="$src/docker/base-image/Dockerfile"
+                  args=(--build-arg "VERSION=$(cat "$src/VERSION")-preview.$preview") ;;
     esac
     echo "== build $tag"
     docker build --pull -q -f "$file" -t "$tag" "${args[@]}" "$ctx" > /dev/null \
@@ -218,8 +228,13 @@ if [ "$check_only" = 0 ] && [ "$tests_failed" = 0 ]; then
   echo
   echo "== compose: put these in Trinity's .env (see upstream-preview/README.md)"
   for svc in "${SERVICES[@]}"; do
+    [ "$svc" = agent-base ] && continue  # not a compose service: README "Agent image"
     var="TRINITY_$(echo "$svc" | tr 'a-z-' 'A-Z_')_IMAGE"
     echo "$var=local/trinity-$svc:$UPSTREAM_TAG-preview.$preview"
   done
+  if [ "$agent_image" = 1 ]; then
+    echo
+    echo "== agent image: local/trinity-agent-base:$UPSTREAM_TAG-preview.$preview (see README \"Agent image\")"
+  fi
 fi
 [ "$tests_failed" = 0 ] || exit 5
