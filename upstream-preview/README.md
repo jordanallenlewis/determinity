@@ -28,6 +28,13 @@ This is not a fork. Each file in `patches/` is exactly the diff of one upstream 
 
 Shared Codex auth (patch 0020): the preview's backend gets `CODEX_SHARED_AUTH_DIR` only from `docker-compose.hosted.yml`, which with 0020 applied passes `${CODEX_SHARED_AUTH_DIR:-}` through from Trinity's `.env` or the shell. Neither `docker-compose.determinity.yml` nor `docker-compose.upstream-preview.yml` sets it, so with the variable unset in `.env` the shared option stays off (`shared_codex_auth` answers 503); set it in `.env` to a host directory holding the shared `auth.json` to exercise it. A host file that sets it for the backend is not in this repo and was not checked.
 
+One refresher for the shared Codex login (patch 0021): a ChatGPT-plan refresh token is single-use, so agents no longer refresh the shared login. A read-only `auth.json` alone is not enough, because the Codex CLI (0.147.0) sends the network refresh before it writes the file, and drops the new tokens when the write fails. With 0021:
+
+- The host runs `scripts/deploy/codex-auth-refresh.py --dir <login dir>` as root, from a timer (every 15 minutes) or by hand. `<login dir>/auth.json` is the full `codex login` output, mode 600, and is never mounted. The script writes the agents' copy to `<login dir>/agent/auth.json` (empty refresh token, owned by uid 1000, mode 600). Under an exclusive lock it refreshes only when the access token expires within 6 hours. `--status` prints the expiry and whether the agents' copy is in sync, with no network call and no token.
+- `CODEX_SHARED_AUTH_DIR` must name `<login dir>/agent`, not the login directory. The backend mounts it read-only.
+- Each turn copies that file into the agent's `$CODEX_HOME/auth.json`. A turn rejected for auth before any tool ran copies it again and retries once.
+- Moving a box from 0020 alone: put the current shared `auth.json` in the login directory, run the script once, point `CODEX_SHARED_AUTH_DIR` at `<login dir>/agent`, recreate the backend, then repeat the runtime switch with `shared_codex_auth` on each shared-auth agent. A recreate keeps a carried mount's old rw mode, and the repeated switch makes it read-only. The agent's next start removes the old link. Undo: drop 0021 from `series`, rebuild, and point `CODEX_SHARED_AUTH_DIR` back at the directory of the full login.
+
 The preview images already contain the stuck-threshold fix, so the override switches off the add-on's start-time `stuck-threshold` hook; run `determinity-addon-check --no-log` while they are in use.
 
 ## The patches
