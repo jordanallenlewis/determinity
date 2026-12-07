@@ -99,6 +99,16 @@ class Policy(unittest.TestCase):
         self.bad(["get", "pods", "--"], "KR3")
         self.bad(["get", "pods", "-f", "x.yaml"], "KR3")
 
+    def test_underscore_spellings_of_refused_flags_refused(self):
+        # review r4 (principal, gw_kubectl.py:168): kubectl's flag parser reads "_" as "-", so --cache_dir is
+        # --cache-dir. The gateway normalises the same way before any flag rule looks at the name.
+        for flag in ("--cache_dir=/tmp", "--insecure_skip_tls_verify", "--request_timeout=0",
+                     "--Request_Timeout=0", "--as_group=system:masters", "--log_file=/tmp/x"):
+            self.bad(["get", "pods", flag], "KR3")
+        self.bad(["get", "pods", "-l", "--cache_dir=/tmp"], "KR3")
+        self.bad(["get", "pods", "--watch_only"], "KR6")
+        self.bad(["logs", "p", "--since_time=2020-01-01T00:00:00Z"], "KR7")
+
     def test_value_flags_cannot_swallow_refused_flags(self):
         for cmd in (["get", "pods", "-l", "--namespace=x"], ["get", "pods", "--selector", "--token=x"],
                     ["get", "pods", "-o", "-n"], ["logs", "p", "-c", "--kubeconfig=/x"],
@@ -140,7 +150,8 @@ class Policy(unittest.TestCase):
         # review r3 (principal C2): =false turns any missing leaf into a run-time failure, and kubectl then prints
         # the whole object on stderr. The gateway withholds that stderr (EndToEnd); the flag is refused as well.
         for tok in ("--allow-missing-template-keys=false", "--allow-missing-template-keys",
-                    "--Allow-Missing-Template-Keys=true"):
+                    "--Allow-Missing-Template-Keys=true", "--allow_missing_template_keys=false",
+                    "--allow_missing_template_keys"):
             self.bad(["get", "pods", "-o", "jsonpath={.items[*].status.reason}", tok], "KR8")
             self.bad(["get", "pods", tok], "KR8")
 

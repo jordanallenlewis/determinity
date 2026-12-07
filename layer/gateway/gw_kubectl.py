@@ -166,7 +166,8 @@ def parse_duration_s(text):
 
 
 def _name(tok):
-    return tok.split("=", 1)[0].lower()
+    # kubectl's flag parser reads "_" as "-" (--cache_dir is --cache-dir), so every rule sees one spelling
+    return tok.split("=", 1)[0].lower().replace("_", "-")
 
 
 def _forbidden_long(name):
