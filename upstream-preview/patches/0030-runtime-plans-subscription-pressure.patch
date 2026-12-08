@@ -1,0 +1,2783 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jordan Allen Lewis <42820601+jordanallenlewis@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:15:06 +0000
+Subject: [PATCH] feat(subscriptions): show the shared Codex ChatGPT plan in
+ Subscription pressure
+
+Codex agents switched with shared_codex_auth draw on one ChatGPT plan that is
+configured on the host (CODEX_SHARED_AUTH_DIR), not registered as a
+subscription, so the Dashboard's Subscription pressure tile and Settings ->
+Subscriptions showed only the Claude subscriptions and the plan's limits were
+invisible.
+
+The Codex CLI already records the plan's state: every turn writes a
+token_count event with a rate_limits block (primary / secondary used_percent,
+window_minutes, resets_at, plan_type) into its session log. Nothing new calls
+the provider.
+
+- Agent server: GET /api/codex/usage returns the newest reading from
+  $CODEX_HOME/sessions (the 8 newest rollout files, a 512 KiB tail of each,
+  opened without following links) and the login's mode, access-token expiry
+  and plan claim, decoded from the token payload. No token or auth-file
+  content leaves the container. A non-Codex agent answers reading: null.
+- Backend: GET /api/subscriptions/runtime-plans lists the plan. The agents on
+  it are the Codex containers carrying the shared-auth mount (one sparse
+  Docker list, docker_service.codex_shared_auth_agents); the freshest reading
+  among the running ones is the plan's state, cached 30 s across callers. An
+  admin sees every agent; anyone else sees the plan only when an agent in
+  their reach is on it, with the list cut to that reach. Registered before
+  /{subscription_id}.
+- No reading is an empty windows list with a reason (no reading yet, agents
+  unreachable, reset since the last reading), never 0%. A window whose reset
+  time has passed is dropped. An expired or missing shared login is the auth
+  chip.
+- Frontend: the plan is a row in the tile, sorted, capped and counted with the
+  Claude rows (same chips: auth, limit, near, ?), and a read-only "Other
+  plans" card in Settings -> Subscriptions. Every row leads with its
+  provider's mark (ProviderMark: the Claude mark, the OpenAI mark). The row
+  and card say how old the reading is and which agent's turn wrote it, since
+  other clients on the same plan after it are not counted. A failure of
+  either read keeps the other's rows on screen.
+
+Tests: tests/unit/test_runtime_plans.py and test_codex_usage_reader.py (52),
+and the tile and store specs (about 51 more).
+---
+ docker/base-image/agent_server/main.py        |   2 +
+ .../agent_server/routers/__init__.py          |   2 +
+ .../agent_server/routers/codex_usage.py       |  39 ++
+ .../agent_server/services/codex_usage.py      | 335 ++++++++++++++++++
+ docs/memory/architecture/agent-runtime.md     |   2 +
+ docs/memory/architecture/api-endpoints.md     |   1 +
+ docs/memory/architecture/frontend.md          |   2 +-
+ docs/memory/requirements/runtimes.md          |  31 ++
+ .../credentials/subscription-credentials.md   |   6 +
+ docs/user-docs/operations/dashboard.md        |   6 +-
+ src/backend/models.py                         |  39 ++
+ src/backend/routers/subscriptions.py          |  30 +-
+ src/backend/services/docker_service.py        |  50 +++
+ src/backend/services/runtime_plan_service.py  | 276 +++++++++++++++
+ src/frontend/src/components/ProviderMark.vue  |  67 ++++
+ .../settings/RuntimePlansSection.vue          | 107 ++++++
+ .../settings/SubscriptionsPanel.vue           |   5 +
+ .../tiles/SubscriptionPressureTile.vue        |  62 ++--
+ src/frontend/src/stores/subscriptions.js      |  42 ++-
+ .../src/utils/subscriptionPressureTile.js     | 286 ++++++++++++++-
+ .../unit/subscriptionPressureTile.spec.js     | 278 +++++++++++++++
+ .../unit/subscriptionsPressureStore.spec.js   |  98 ++++-
+ tests/unit/test_codex_usage_reader.py         | 204 +++++++++++
+ tests/unit/test_runtime_plans.py              | 319 +++++++++++++++++
+ 24 files changed, 2245 insertions(+), 44 deletions(-)
+ create mode 100644 docker/base-image/agent_server/routers/codex_usage.py
+ create mode 100644 docker/base-image/agent_server/services/codex_usage.py
+ create mode 100644 src/backend/services/runtime_plan_service.py
+ create mode 100644 src/frontend/src/components/ProviderMark.vue
+ create mode 100644 src/frontend/src/components/settings/RuntimePlansSection.vue
+ create mode 100644 tests/unit/test_codex_usage_reader.py
+ create mode 100644 tests/unit/test_runtime_plans.py
+
+diff --git a/docker/base-image/agent_server/main.py b/docker/base-image/agent_server/main.py
+index 70579b676..66bdef571 100644
+--- a/docker/base-image/agent_server/main.py
++++ b/docker/base-image/agent_server/main.py
+@@ -26,6 +26,7 @@ from .routers import (
+     skills_router,
+     snapshot_router,
+     brain_orb_router,
++    codex_usage_router,
+ )
+ from .state import agent_state
+ from .services.execution_env import arm_subscription_auth_guard
+@@ -87,6 +88,7 @@ app.include_router(dashboard_router)  # Dashboard endpoint
+ app.include_router(skills_router)  # Skills/playbooks listing endpoint
+ app.include_router(snapshot_router)  # Snapshot/restore primitives (#384, S3)
+ app.include_router(brain_orb_router)  # Brain Orb visualization data (#58)
++app.include_router(codex_usage_router)  # Codex plan usage for Subscription pressure
+ 
+ # #2114: when the boot baseline says subscription auth is active (truthy
+ # CLAUDE_CODE_OAUTH_TOKEN on a Claude runtime), force-unset API-key-style auth
+diff --git a/docker/base-image/agent_server/routers/__init__.py b/docker/base-image/agent_server/routers/__init__.py
+index 49a8f9ca4..aaa4e980e 100644
+--- a/docker/base-image/agent_server/routers/__init__.py
++++ b/docker/base-image/agent_server/routers/__init__.py
+@@ -12,6 +12,7 @@ from .dashboard import router as dashboard_router
+ from .skills import router as skills_router
+ from .snapshot import router as snapshot_router
+ from .brain_orb import router as brain_orb_router
++from .codex_usage import router as codex_usage_router
+ 
+ __all__ = [
+     "chat_router",
+@@ -25,4 +26,5 @@ __all__ = [
+     "skills_router",
+     "snapshot_router",
+     "brain_orb_router",
++    "codex_usage_router",
+ ]
+diff --git a/docker/base-image/agent_server/routers/codex_usage.py b/docker/base-image/agent_server/routers/codex_usage.py
+new file mode 100644
+index 000000000..ec490dd71
+--- /dev/null
++++ b/docker/base-image/agent_server/routers/codex_usage.py
+@@ -0,0 +1,39 @@
++"""
++Codex plan usage for the platform's "Subscription pressure" views.
++
++``GET /api/codex/usage`` reports the newest ChatGPT-plan rate-limit reading
++this agent's Codex CLI wrote, plus the state of the login it runs on. The
++backend asks the Codex agents on a shared login and shows the freshest reading
++as one plan row (``GET /api/subscriptions/runtime-plans``).
++
++Behind the agent server's token middleware like every other route here. The
++body never carries a token: only percentages, window sizes, times, the plan
++type and the login's mode and expiry (``services/codex_usage.py``).
++"""
++import asyncio
++import logging
++
++from fastapi import APIRouter
++
++from ..runtime_names import normalize_runtime
++from ..services.codex_runtime import _codex_home
++from ..services.codex_usage import usage_report
++
++logger = logging.getLogger(__name__)
++router = APIRouter()
++
++
++@router.get("/api/codex/usage")
++async def get_codex_usage():
++    """The latest plan reading, or ``reading: null`` when none exists yet.
++
++    On an agent that is not on the Codex runtime this answers
++    ``{"runtime": ..., "reading": null, "auth": null}`` rather than reading a
++    directory that runtime never writes.
++    """
++    runtime = normalize_runtime()
++    if runtime != "codex":
++        return {"runtime": runtime, "reading": None, "auth": None}
++    # Filesystem walk + bounded reads: off the event loop.
++    report = await asyncio.to_thread(usage_report, _codex_home())
++    return {"runtime": "codex", **report}
+diff --git a/docker/base-image/agent_server/services/codex_usage.py b/docker/base-image/agent_server/services/codex_usage.py
+new file mode 100644
+index 000000000..58db76802
+--- /dev/null
++++ b/docker/base-image/agent_server/services/codex_usage.py
+@@ -0,0 +1,335 @@
++"""
++Codex plan usage, read from the agent's own Codex session logs.
++
++A Codex agent on a ChatGPT plan has no Trinity subscription row, so the
++Dashboard's "Subscription pressure" tile had nothing to show for it. The CLI
++already records the plan's state: every turn writes a ``token_count`` event into
++its session log (``$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl``) carrying a
++``rate_limits`` block::
++
++    {"timestamp": "2026-12-08T15:40:12.000Z", "type": "event_msg",
++     "payload": {"type": "token_count", "info": {...},
++                 "rate_limits": {"primary":   {"used_percent": 12.0, "window_minutes": 300,   "resets_at": 1765224000},
++                                 "secondary": {"used_percent": 41.0, "window_minutes": 10080, "resets_at": 1765508400},
++                                 "plan_type": "pro"}}}
++
++This module finds the newest such block and reports it with the time it was
++written. It also reports the state of the login the agent runs on (mode,
++access-token expiry, plan type), decoded from the token CLAIMS only.
++
++What it never does:
++
++- return or log a token, or any part of ``auth.json`` other than the three
++  derived facts above;
++- invent a reading: no block found means ``reading: None``, never zeroes;
++- follow a link or read a whole file: the session directory is agent-writable,
++  so every file is opened without following symlinks, must be a regular file,
++  and only its last ``_TAIL_BYTES`` are read, from at most ``_MAX_FILES`` files.
++"""
++from __future__ import annotations
++
++import base64
++import json
++import logging
++import os
++import stat
++from datetime import datetime, timezone
++from typing import Any, Dict, List, Optional, Tuple
++
++logger = logging.getLogger(__name__)
++
++# Newest session files to look through. A turn that hit an error before any
++# model call writes a log with no rate_limits block, so the newest file alone
++# can be empty of readings; a few more cover a run of failed turns without
++# turning one request into a directory crawl.
++_MAX_FILES = 8
++# The block rides the LAST token_count event of a turn, so the tail of the file
++# is where it is. 512 KiB holds many turns of events.
++_TAIL_BYTES = 512 * 1024
++# Walk bound: YYYY/MM/DD is three levels below sessions/.
++_MAX_DEPTH = 4
++_MAX_ENTRIES = 20000
++
++_SHARED_AUTH_FILE = "/opt/trinity/codex-auth/auth.json"
++
++
++def _iso(dt: datetime) -> str:
++    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def _parse_ts(value: Any) -> Optional[datetime]:
++    """An ISO-8601 string or epoch seconds as an aware UTC datetime, else None."""
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, (int, float)):
++        try:
++            return datetime.fromtimestamp(float(value), tz=timezone.utc)
++        except (OverflowError, OSError, ValueError):
++            return None
++    if isinstance(value, str) and value:
++        text = value.strip()
++        if text.endswith("Z"):
++            text = text[:-1] + "+00:00"
++        try:
++            dt = datetime.fromisoformat(text)
++        except ValueError:
++            return None
++        if dt.tzinfo is None:
++            dt = dt.replace(tzinfo=timezone.utc)
++        return dt
++    return None
++
++
++def _number(value: Any) -> Optional[float]:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return None
++    v = float(value)
++    if v != v or v in (float("inf"), float("-inf")):
++        return None
++    return v
++
++
++def parse_window(raw: Any, observed_at: Optional[datetime]) -> Optional[Dict[str, Any]]:
++    """One ``primary``/``secondary`` window, normalised, or None.
++
++    ``resets_at`` is epoch seconds in current CLIs; older ones wrote
++    ``resets_in_seconds`` relative to the event, which is resolved against the
++    event's own timestamp (never against "now": the log may be hours old).
++    """
++    if not isinstance(raw, dict):
++        return None
++    used = _number(raw.get("used_percent"))
++    if used is None or used < 0:
++        return None
++    minutes = _number(raw.get("window_minutes"))
++    resets_at = _parse_ts(raw.get("resets_at"))
++    if resets_at is None:
++        rel = _number(raw.get("resets_in_seconds"))
++        if rel is not None and rel >= 0 and observed_at is not None:
++            try:
++                resets_at = datetime.fromtimestamp(observed_at.timestamp() + rel, tz=timezone.utc)
++            except (OverflowError, OSError, ValueError):
++                resets_at = None
++    return {
++        "used_percent": round(used, 2),
++        "window_minutes": int(minutes) if minutes is not None and minutes > 0 else None,
++        "resets_at": _iso(resets_at) if resets_at else None,
++    }
++
++
++def parse_event_line(line: str) -> Optional[Dict[str, Any]]:
++    """A reading from one JSONL line, or None when the line carries none."""
++    try:
++        event = json.loads(line)
++    except ValueError:
++        return None
++    if not isinstance(event, dict):
++        return None
++    payload = event.get("payload")
++    if event.get("type") != "event_msg" or not isinstance(payload, dict):
++        return None
++    if payload.get("type") != "token_count":
++        return None
++    limits = payload.get("rate_limits")
++    if not isinstance(limits, dict):
++        return None
++    observed_at = _parse_ts(event.get("timestamp"))
++    windows: List[Dict[str, Any]] = []
++    for key in ("primary", "secondary"):
++        win = parse_window(limits.get(key), observed_at)
++        if win is not None:
++            windows.append(win)
++    if not windows:
++        return None
++    plan_type = limits.get("plan_type")
++    return {
++        "observed_at": _iso(observed_at) if observed_at else None,
++        "plan_type": plan_type if isinstance(plan_type, str) and plan_type else None,
++        "windows": windows,
++    }
++
++
++def _read_tail(path: str) -> Optional[bytes]:
++    """The last ``_TAIL_BYTES`` of a regular file, never through a link."""
++    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
++    try:
++        fd = os.open(path, flags)
++    except OSError:
++        return None
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            return None
++        start = max(0, st.st_size - _TAIL_BYTES)
++        os.lseek(fd, start, os.SEEK_SET)
++        chunks = []
++        remaining = st.st_size - start
++        while remaining > 0:
++            chunk = os.read(fd, min(remaining, 65536))
++            if not chunk:
++                break
++            chunks.append(chunk)
++            remaining -= len(chunk)
++        data = b"".join(chunks)
++        if start > 0:
++            # Drop the partial first line the cut landed in.
++            nl = data.find(b"\n")
++            data = data[nl + 1:] if nl >= 0 else b""
++        return data
++    except OSError:
++        return None
++    finally:
++        os.close(fd)
++
++
++def latest_reading_in_file(path: str) -> Optional[Dict[str, Any]]:
++    data = _read_tail(path)
++    if not data:
++        return None
++    for raw in reversed(data.splitlines()):
++        if b"rate_limits" not in raw:
++            continue
++        reading = parse_event_line(raw.decode("utf-8", errors="replace"))
++        if reading is not None:
++            return reading
++    return None
++
++
++def _session_files(sessions_dir: str) -> List[Tuple[float, str]]:
++    """``(mtime, path)`` of rollout logs under ``sessions_dir``, links skipped."""
++    found: List[Tuple[float, str]] = []
++    seen = 0
++    stack: List[Tuple[str, int]] = [(sessions_dir, 0)]
++    while stack:
++        current, depth = stack.pop()
++        try:
++            entries = list(os.scandir(current))
++        except OSError:
++            continue
++        for entry in entries:
++            seen += 1
++            if seen > _MAX_ENTRIES:
++                return found
++            try:
++                if entry.is_dir(follow_symlinks=False):
++                    if depth + 1 < _MAX_DEPTH:
++                        stack.append((entry.path, depth + 1))
++                elif entry.is_file(follow_symlinks=False):
++                    if entry.name.startswith("rollout-") and entry.name.endswith(".jsonl"):
++                        found.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
++            except OSError:
++                continue
++    return found
++
++
++def latest_reading(codex_home: str) -> Optional[Dict[str, Any]]:
++    """The newest rate-limit reading in ``$CODEX_HOME/sessions``, or None."""
++    sessions = os.path.join(codex_home, "sessions")
++    try:
++        st = os.lstat(sessions)
++    except OSError:
++        return None
++    if not stat.S_ISDIR(st.st_mode):
++        return None
++    files = sorted(_session_files(sessions), reverse=True)[:_MAX_FILES]
++    best: Optional[Dict[str, Any]] = None
++    best_at: Optional[datetime] = None
++    for _mtime, path in files:
++        reading = latest_reading_in_file(path)
++        if reading is None:
++            continue
++        at = _parse_ts(reading.get("observed_at"))
++        if best is None or (at is not None and (best_at is None or at > best_at)):
++            best, best_at = reading, at
++    return best
++
++
++def _jwt_claims(token: Any) -> Dict[str, Any]:
++    """The payload of a JWT, decoded WITHOUT verification, or {}.
++
++    Only to read ``exp`` and the plan claim for display. Nothing here is a
++    trust decision, so no signature is checked.
++    """
++    if not isinstance(token, str) or token.count(".") != 2:
++        return {}
++    part = token.split(".")[1]
++    try:
++        raw = base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
++        claims = json.loads(raw)
++    except (ValueError, TypeError):
++        return {}
++    return claims if isinstance(claims, dict) else {}
++
++
++def _plan_claim(claims: Dict[str, Any]) -> Optional[str]:
++    auth = claims.get("https://api.openai.com/auth")
++    if isinstance(auth, dict):
++        plan = auth.get("chatgpt_plan_type")
++        if isinstance(plan, str) and plan:
++            return plan
++    return None
++
++
++def describe_auth(data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
++    """Mode, access-token expiry and plan type of a parsed ``auth.json``.
++
++    Returns only derived facts. ``mode``: ``chatgpt`` (a plan login),
++    ``api_key`` (an OpenAI API key, not a plan), ``missing``.
++    """
++    out: Dict[str, Any] = {"mode": "missing", "access_expires_at": None, "plan_type": None}
++    if not isinstance(data, dict):
++        return out
++    tokens = data.get("tokens")
++    if isinstance(tokens, dict) and tokens.get("access_token"):
++        out["mode"] = "chatgpt"
++        access = _jwt_claims(tokens.get("access_token"))
++        exp = _parse_ts(_number(access.get("exp")))
++        out["access_expires_at"] = _iso(exp) if exp else None
++        out["plan_type"] = _plan_claim(_jwt_claims(tokens.get("id_token"))) or _plan_claim(access)
++    elif data.get("OPENAI_API_KEY"):
++        out["mode"] = "api_key"
++    return out
++
++
++def _load_json_file(path: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
++    """``(present, data)``. Never logs the content."""
++    try:
++        with open(path, "rb") as fh:
++            raw = fh.read(256 * 1024)
++    except FileNotFoundError:
++        return False, None
++    except OSError:
++        return True, None
++    try:
++        data = json.loads(raw)
++    except ValueError:
++        return True, None
++    return True, data if isinstance(data, dict) else None
++
++
++def auth_state(codex_home: str, shared_auth_file: str = _SHARED_AUTH_FILE) -> Dict[str, Any]:
++    """The login this agent's turns run on.
++
++    The shared, read-only file wins when it is mounted: each turn copies it into
++    ``$CODEX_HOME/auth.json``, so it is what the next turn will use. Otherwise
++    the agent's own ``auth.json``.
++    """
++    present, data = _load_json_file(shared_auth_file)
++    shared = present
++    if not present:
++        present, data = _load_json_file(os.path.join(codex_home, "auth.json"))
++    out = describe_auth(data)
++    if present and data is None:
++        out["mode"] = "unreadable"
++    out["shared"] = shared
++    return out
++
++
++def usage_report(codex_home: str, shared_auth_file: str = _SHARED_AUTH_FILE) -> Dict[str, Any]:
++    """The body of ``GET /api/codex/usage``."""
++    try:
++        reading = latest_reading(codex_home)
++    except Exception as exc:  # pragma: no cover - defensive, never a 500 for a tile
++        logger.warning("[Codex] usage read failed: %s", type(exc).__name__)
++        reading = None
++    return {"reading": reading, "auth": auth_state(codex_home, shared_auth_file)}
+diff --git a/docs/memory/architecture/agent-runtime.md b/docs/memory/architecture/agent-runtime.md
+index 5703dbf4f..2803760e7 100644
+--- a/docs/memory/architecture/agent-runtime.md
++++ b/docs/memory/architecture/agent-runtime.md
+@@ -89,6 +89,8 @@ A Trinity **harness IS an `AgentRuntime`** — the pluggable execution engine in
+ 
+ **Codex** (`codex_runtime.py`, built independently on the per-runtime primitives — NOT a shared helper, so it never inherits Gemini's blanket `kill_cgroup_orphans()`): `codex exec --json … -- -` with the prompt on stdin (#3838: one argv element is capped at 131,072 bytes on Linux) → JSONL events (`thread.started`→session id, `turn.completed.usage`→tokens with `reasoning_output_tokens` ⊂ `output_tokens`, `item.completed`→activity, `turn.failed`/`error`); `-o/--output-last-message` is the authoritative result (read-then-delete in `finally`); `codex exec resume <thread_id>` for continuity; cost estimated via `CODEX_PRICING`. Concurrency-safe orphan cleanup via `_drain_bounded` (`kill_cgroup_orphans(extra_pids=…)` preserves siblings). Error→HTTP: auth→503, rate→429, runtime-unavailable→**500** (avoids the AUTH collision), pipe-drop→**502** (SUB-003 guard).
+ 
++**Codex plan usage** (`routers/codex_usage.py` → `services/codex_usage.py`): `GET /api/codex/usage` returns the newest `rate_limits` reading (`primary`/`secondary` `used_percent`, `window_minutes`, `resets_at`; `plan_type`) from `$CODEX_HOME/sessions/**/rollout-*.jsonl` (the 8 newest files, a 512 KiB tail of each, opened `O_NOFOLLOW`, links and non-regular files skipped) plus the login's mode, access-token expiry and plan claim, decoded from the JWT payload without verification. Never a token. A non-Codex agent answers `reading: null`. Consumer: the backend's runtime-plan row ([api-endpoints.md](api-endpoints.md), `/api/subscriptions/runtime-plans`).
++
+ **Gemini** (`gemini_runtime.py`; argv built only in `gemini_cli_args.py`, #2971): the base image pins `@google/gemini-cli` (currently 0.62.0, `GEMINI_CLI_VERSION` must match the Dockerfile) and the image build runs `gemini_cli_args.py --smoke`, a real `--list-sessions` argument parse of every argv shape the runtime builds, so a CLI release that drops a flag fails the build instead of every turn. Its parser is strict and has no `--system-prompt` or `--max-turns`: the platform system prompt is prepended to the turn input as on Codex (`GEMINI_SYSTEM_MD` would replace the built-in tool/safety prompt wholesale), and because stream-json echoes the whole stdin as the turn's `role:user` message, the chat reader rewrites that event's content back to the caller's prompt so the persisted execution log never carries the composed platform prompt, and `max_turns` is logged and bounded only by the wall-clock timeout. Every spawn passes `--skip-trust` (without it the CLI exits 55 and downgrades `--yolo`). Chat resumes only its own session, as Claude does (#2958): `--resume <agent_state.chat_session_id>`, never a bare `--resume` (= newest session in the store headless runs share); captured after a successful turn under an unchanged `chat_session_generation`; a model change starts fresh; a resumed session the CLI cannot find (`Error resuming session`, exit 42) gets one cold retry unless the turn was cancelled. Gemini sessions live under `~/.gemini/tmp/`, outside the JSONL reaper, so no chat-session marker is written.
+ 
+ **OpenCode** (`opencode_runtime.py`, Abilityai/lilu#257 — same per-runtime primitives as Codex, so `_drain_bounded` preserves siblings): `opencode run --format json --auto` → JSON lines (`step_start`/`step_finish`/`tool_use`/`text`/`reasoning`/`error`; `sessionID` on EVERY line, so capture never depends on one event type arriving). **There is no separate result line** — the response is the LAST step's concatenated `text` parts. Cost is **native** (`step_finish.cost`), so there is deliberately no pricing table (#2207); `tokens.input` excludes `tokens.cache.read`/`write` and `tokens.output` excludes `tokens.reasoning`, so the parser adds them back into `input_tokens` / `output_tokens`. **An empty final text is a FAILED turn (#520), and exit 0 is not proof**: `qwen3.6:27b` via Ollama answers in a non-standard `reasoning` field with `content: ""` while reporting success — empty+reasoning fails `reasoning_only` (500) and the reasoning is NOT promoted into the response, empty+tools is `"(Task completed)"` (Codex parity), empty+nothing fails `empty_response` (500). `opencode run` has **no system-prompt flag** (verified against the real `--help`), so the platform prompt travels via the `instructions:` config key in a **per-turn** `XDG_CONFIG_HOME` — per-turn because one shared config file would race across the parallel `/api/task` path — with the image's pre-seeded provider `node_modules` symlinked in (OpenCode otherwise installs providers from the live npm registry on every cold container). `-m` takes `provider/model`, shape-validated at both boundaries as a parity pair (`helpers.validate_runtime_model` / `validate_provider_model`) because the backend cannot import the base image. Error→HTTP matches Codex: auth→503, rate→429, generic→**500**, pipe-drop→**502**, timeout→504. **Trinity MCP reaches the session by TRANSLATION, not a second store** (step 2, `opencode_mcp.py`): `.mcp.json` stays the one store (Claude's, the Trinity injector's, credential injection's) and is mapped per turn onto OpenCode's `mcp:` key against the published v1.18.32 schema — `url` ⇒ `McpRemoteConfig` (`type: remote` + headers), `command` ⇒ `McpLocalConfig` (Claude's `command` + `args` collapse into OpenCode's single `command` **array**, `env` ⇒ `environment`). `url`, not `type`, is the discriminator: Claude makes `type` optional and Trinity's own template omits it on stdio entries. A second persistent copy was rejected precisely because a re-injected Trinity key would then reach one file and not the other. An unmappable entry is skipped with a named warning rather than emitted half-formed — OpenCode rejects a malformed `mcp` entry at config-parse time, killing a turn that had nothing to do with MCP — and a missing/corrupt `.mcp.json` degrades to "no MCP tools this turn". The per-turn config now holds the Trinity bearer token, so it is written **0600**. **OpenCode is a THIRD tool-naming scheme:** tools are `<server-id>_<tool>` (measured — a real `ollama/gemma4:12b` turn emitted `tool: "trinity_list_agents"`), so the backend's `_adapt_instructions_for_runtime` **rewrites** `mcp__trinity__` → `trinity_` for `opencode`; the Claude spelling and the Codex bare spelling are both unknown tools to it. **The custom-provider block is computed per turn, not baked at boot** (step 6, `opencode_provider.py`): OpenCode resolves models.dev providers itself but a local Ollama it does not, so `provider.ollama` (`@ai-sdk/openai-compatible` + `<OPENCODE_OLLAMA_BASE_URL>/v1` + the union of the turn's `-m`, `AGENT_RUNTIME_MODEL` and `OPENCODE_OLLAMA_MODELS`) is merged into the per-turn `opencode.json` — per turn because `.env` is re-read at every spawn (#1999) and a boot-baked block is stale from the operator's first change onward; an operator's own declaration wins on `npm`/`options` and has its models unioned, and an unset base URL emits no `provider` key at all so the Anthropic path is untouched. **A silent turn is a failed turn:** `step_start` is the FIRST stdout line and everything before it (config load, session create, the cold ripgrep fetch from github.com, the git/project walk, the provider's prefill) emits nothing, so a wedged turn produces zero bytes and would burn the whole execution timeout holding the chat lock — `OPENCODE_STALL_TIMEOUT_SEC` (default 300s, clamped to the turn timeout) kills the group and relaunches on a **fresh** session up to `OPENCODE_STALL_RETRIES` times (default **2** → 3 attempts, clamped 0–5), and zero bytes is 504, never a success, however many attempts it took. **The stall is host-dependent and unexplained** — 16/16 completions on one agent container against ~13% per attempt on the control plane, same binary/flags/provider/Ollama — so the retry count is a knob rather than a constant, the ceiling is the turn's OWN deadline (each attempt gets the time actually left; no retry starts under 90s, below the measured 59.3s worst-case silent window it could only delay the 504), and every relaunch plus the give-up detail carries the greppable `[OpenCode][STALL-RETRY]` marker while a recovered turn reports `metadata.stall_retries`. Without that field a flaky host is recorded as a plain success and reads as slow-but-fine; the empty-stdout-is-failure rule is deliberately not loosened to compensate. The settling instrument is the DGX agent container, which nobody has yet (Abilityai/lilu#257 F6, open). 300s is ~5x the worst measured silent window (7.2s–59.3s for byte-identical configs on a real DGX Ollama — the variance is the provider's model load, not OpenCode), because a watchdog that kills healthy turns is the worse failure.
+diff --git a/docs/memory/architecture/api-endpoints.md b/docs/memory/architecture/api-endpoints.md
+index 4bf83302b..0663d81ef 100644
+--- a/docs/memory/architecture/api-endpoints.md
++++ b/docs/memory/architecture/api-endpoints.md
+@@ -18,6 +18,7 @@
+ | GET | `/api/agents/autonomy-status` | Autonomy status for all accessible agents |
+ | GET | `/api/agents/sync-health` | Per-agent git sync health for dashboard dots (#389); carries the backend's `state` / `reason` / `recommendation` / `binding` / `freeze` (ent#706) |
+ | GET | `/api/agents/subscription-pressure` | Batch subscription-pressure rows for dashboard badges (#471): per accessible agent (pure-DB `visible_agent_names`, ent#384 helper) — `auth_mode` (`AgentAuthStatus` vocabulary), `subscription_name`, `failure_events_24h` + its auth-kind slice `auth_failures_24h` (#2352), one-gate `rate_limited_now`, the probe's own `token_status` (`ok`|`invalid_token`|`rate_limited`|`error`), fresh `utilization_5h_pct`. Explicit `response_model`; registered before `/{agent_name}` (Invariant #4) |
++| GET | `/api/subscriptions/runtime-plans` | Plans an agent runtime signs in with that are not registered Claude subscriptions: today the ChatGPT plan behind shared Codex auth (`CODEX_SHARED_AUTH_DIR`). Agents on it = Codex containers carrying the `/opt/trinity/codex-auth` mount (`docker_service.codex_shared_auth_agents`); usage = the freshest `rate_limits` reading their CLI wrote, read through each agent's `GET /api/codex/usage` (`services/runtime_plan_service.py`, 30 s cache). No reading → `windows: []` + `unknown_reason`, never 0%; a rolled window is dropped. Admin sees every agent; anyone else only agents in reach, and no plan when none. Read-only, `get_current_user`; registered before `/{subscription_id}` |
+ | POST | `/api/agents` | Create agent. Accepts an optional `display_label` (ent#1640) — the human-facing name set at creation (normalized + named-error validated like `PUT /label`); omit/blank → renders under the slug. Accepts `import_intent: fork\|copy\|clone` for `github:` templates (ent#15 — copy = backend-materialized snapshot, no sync/row/PAT; see [github-import-intents.md](../feature-flows/github-import-intents.md)) and an `Idempotency-Key` header (Invariant #18, scope `agent_create:{user_id}`) |
+ | POST | `/api/agents/deploy-local` | Deploy a packaged local agent (base64 tar.gz; `require_role("creator")`). #2060 integrity contract: embedded `.trinity-manifest.json` verified post-extract + post-copy (fail-closed `MANIFEST_DRIFT`/`MANIFEST_REQUIRED`), in-root symlinks preserved, caps carry observed+limit, evidence-bearing response (`verified`/counts/`compatibility_hard_count`), `Idempotency-Key` (scope `agent_deploy:{user_id}`) + per-base-name `agent:deploy_op:` lock, failed deploys compensate (residue removed, workspace volume reclaimed, stopped previous version restarted). See [local-agent-deploy.md](../feature-flows/local-agent-deploy.md) |
+ | GET | `/api/agents/{name}` | Get agent details (incl. `kind` from the `trinity.kind` label, null = unknown — ent#1007) |
+diff --git a/docs/memory/architecture/frontend.md b/docs/memory/architecture/frontend.md
+index ab2c2ea9a..364e7a0b6 100644
+--- a/docs/memory/architecture/frontend.md
++++ b/docs/memory/architecture/frontend.md
+@@ -76,7 +76,7 @@
+ **First-run credential steps (ent#582):** `steps/StepClaude.vue` (required — *Subscription token* / *API key* tabs, validate-then-save through `stores/subscriptions.js` `testToken`/`registerToken` or `stores/platformKeys.js` `test`/`save`, emits `complete` only after a validated save) and `steps/StepKeys.vue` (GitHub · Resend · Gemini, each skippable). The optional keys are one shared field, `components/settings/PlatformKeyField.vue` (check → save → remove over `stores/platformKeys.js`, one `GET /api/settings/api-keys` read shared by every field), mounted by both StepKeys and the Settings → Integrations tab, so a key set in either place is managed in the other. Every rule and line of copy is in the pure `steps/credentialSteps.js` (twin of `services/platform_keys_service.py`; the `sk-ant-oat` rejection copy is the ent#581 spec's, verbatim). The chassis' post-`complete` `sessions.loadFeatureFlags(true)` is what turns `claude_auth_configured` true.
+ **Ambient onboarding — activation checklist + empty states (ent#238):** `components/onboarding/ActivationChecklist.vue` (+ `stores/onboarding.js`) is a dismissible, non-gating card on the Dashboard — the one first-run surface ent#581 deliberately left inline — listing the four first-value milestones (agent → chat → schedule → channel). It is **derivation-only on the client**: the store holds no progress of its own, so an item unticks when the state behind it goes away, and it renders **nothing** when the server-driven surface it reads is absent (404) or not entitled (403) — the OSS bundle ships the component either way and stays silent, logging only on a genuine failure. It hides itself once every milestone is reached. Paired empty-state work on the first-hour path: the Schedules panel's zero-state carries the same primary action as its header (Dashboard, Chat and Operations already had explainer + action).
+ 
+-**Dashboard Grid view (trinity-enterprise#47):** one of three dashboard modes (Timeline / Grid / List; choice in `localStorage['trinity-dashboard-view']`; with nothing stored the dashboard opens in Grid — `viewModes.js::initialViewMode` / `FIRST_VIEW_MODE`, trinity-enterprise#1357 — and opening writes nothing, so only a click or `v` records a choice). The legacy **Graph** mode (Vue Flow node canvas) was decommissioned in #1689 — a persisted stale mode (`'graph'`, or `'list'` on an older bundle) degrades to the default via the `VIEW_MODES.includes()` guard (`VIEW_MODES` lives in the zero-import leaf `utils/viewModes.js` since #2536 — one home for the store whitelist, the switcher's `v-for`, the `v` cycle order and the e2e specs; the switcher is deliberately the LAST child of the header controls cluster so its x-position is mode- and fetch-independent, and `v` cycles modes through `handleDashboardKeydown`'s shared guard ladder). Magnetic tile canvas: `components/FleetGrid.vue` (pan/zoom viewport + drag/swap/tidy/keyboard on an unbounded lattice — no Vue Flow) renders `components/AgentTile.vue` five-zone tiles (composing AgentAvatar/RuntimeBadge/Running+Autonomy toggles); the identity zone's `.t-repo` meta line leads with the slug as selectable secondary text whenever a distinct display label hides it (#2358, §1.3.1 FR-4), so the tile gains no third line and the 384×216 footprint is unchanged; `stores/fleetGrid.js` owns the per-user self-healing layout (localStorage v1) and lazy per-tile analytics hydration (viewport-gated, concurrency-capped, stale-while-revalidate over the `executions` store `${name}:${window}` cache); lattice math in `utils/gridLayout.js`. Chip data from batch endpoints (sync-health #389, operator-queue pending) on a visibility-aware poll active only while mounted. `network.js` additions: 3-state `viewMode`, `circuitBreakers` map, WS-driven `workingState`. A `/` **type-to-filter** (trinity-enterprise#261) layers a non-persisted query predicate (slug + display label via `agentDisplayName()`) into the store `visibleAgents` seam covering all three modes — the timeline consumes it via its `:agents` prop, so the persisted **owner filter now applies to timeline rows too**; node rebuilds stay on the pre-query `ownerFilteredAgents`. **No new backend endpoints.** A second occupant type — **info tiles** on the ent#325 widget chassis (`components/InfoTile.vue` + the `GRID_WIDGETS` registry in `utils/gridWidgets.js`, `widget:*` keys in the same layout map) — shares the lattice with agent tiles; the chassis itself is documented under #2126. The chassis renders `.it-skel` for `state === 'loading'` unless a tile passes `owns-loading` and renders its own face inside the slot — which the **Executions** tile does (ent#449): one persistent `ScanlineReveal` around its 70px chart zone, keyed off the pure `tileState` (never an in-flight flag — `execTimelineLoaded` latches on the first success, so the 60s refresh swaps values in place with no beam), `reveal` only for a data terminal, the headline outside the zone showing `—` while loading (the wipe's first frame clips all slot content, so a headline inside it would blink), `--scan-*` overridden from `--gv-*` at (0,4,0), and `display: flow-root` on the zone because `.scan-content`'s negative margin otherwise collapses through the primitive's non-BFC root and lands the chart 4px below its own track; the two row-list tiles keep the chassis skeleton until `TileRowList` is re-based on definite heights (recorded decision — its `height: 100%` tracks overflow the body inside the primitive's auto-height wrapper). The first data tile is **Recent failures** (ent#100): newest failed executions fleet-wide plus the 24h total, from the existing `GET /api/executions?status=failed` + `/api/executions/stats`, ridden on the one 60s batch poll and gated on the tile being enabled — so the no-new-endpoints property still holds. Its green "No failures in 24h ✓" is treated as a **positive claim needing positive evidence** and is unreachable from a failed rows GET, a failed `/stats` GET, or an unenumerable fleet (`accessible_agent_names` → `list_all_agents_fast()` returns `[]` on any Docker fault, which for a non-admin yields HTTP 200 + zeros — the ent#384 hazard, mitigated client-side here by requiring a non-empty roster); the rule is the pure `utils/executionFailure.js::failuresTileState`. Tiles receive the **unfiltered** roster (`orgAgents || agents`) so the type-to-filter cannot degrade a fleet tile's labels, and the shared 1s tick only when the catalog entry declares `wantsTick`. **Subscription pressure** (ent#259) is the first `adminOnly` tile: one row per SUBSCRIPTION (the inverse unit of #471's per-agent chip, which cannot say *which* subscription is the bottleneck since agents share one 5h window), composing the existing `GET /api/subscriptions` + `/{id}/usage` in `stores/subscriptions.js::fetchPressureData` on the same batch poll — **still no new endpoints**, per the operator ruling that it be "a small build" on #471's surfaces; a batched route was designed and rejected (it optimizes ~0.5 q/s and `assert_admin` rejects agent principals, so ent#351 could not reuse it anyway). `adminOnly` is load-bearing rather than cosmetic: every endpoint it reads is admin-gated because the payload carries per-subscription spend, and the flag doubles as the fetch gate (the widget key is absent for non-admins, so no 403 loop) — with a key-appearance watch because `isAdmin` is only confirmed once `fetchUserProfile()` lands. Its display rules live in `utils/subscriptionPressureTile.js`: a real utilization % only while the provider snapshot is fresh (#471 made the number real, so the AC's "never a fake-precise X% left" governs *framing*, not disclosure), "429s" from the `rate_limit` kind alone (never `failure_events_24h`, which also carries `auth` + pre-#471 `unknown` — the conflation migration 0040 exists to fix), and `input_tokens` kept off the row face as **context occupancy, not tokens consumed** — the same ruling this document already records for the sibling ent#101 tile against `/executions/timeline`. **A rejected provider token is its own state (#2352/#2353), never a limit:** the tile shipped claiming "rate-limited" for a dead credential from BOTH directions — the backend predicate counted auth failures (fixed by the split above), and `pressureHeadline` tested `rate_limited_now` before it ever read `headroom.status`, so `invalid_token` — described in the row tooltip as "the most actionable state the payload can carry" — was reachable only by hovering. Precedence is now `unavailable → token invalid → rate-limited → N× 429 → failures → no provider data → nearing limit → ok` (#2396 added the penultimate tier: a forecast, not a failure, so it ranks below everything that has actually gone wrong and above `ok`, which the row is not — reached on the tile only when `row.windows` is null, since the bars are otherwise the reading; the operator-visible half of that fix is the lead chip going from red `limit` to amber `near`), with a rejected token outranking `rate_limited_now` because a probe that could not authenticate learned nothing about the quota, and a probe `error` ranked below the failure states but ABOVE `ok`, which would assert health on no evidence. `headroomStatus` is read regardless of snapshot freshness, the deliberate inverse of `windowReadings`: a *number* decays, "this credential was refused" does not. A new `auth` severity outranks `crit` in the row sort (the row needing a person above the row needing a wait) and carries its own chip word, as does the warn-tier `warnReason: "auth"` for an auth-only 24h history — after the predicate split that history no longer reaches `crit`, so without the word it would have rendered as "429s", trading one wrong label for another. **When the limit comes back is on the row face (#447):** `resetReading` reads `headroom.*.resets_at` **directly**, deliberately bypassing `windowReadings` and therefore its freshness gate — the same asymmetry `headroomStatus` documents, for the same reason one level along: a *number* decays, an *instant* does not. That gate is precisely what hid the reset on the rows that need it, since a 429 probe sets `status: 'rate_limited'`, so `decorate_usage` never promotes `source` to `anthropic`, so `windowReadings` returns null — while `resets_at` sits populated in the same object. The binding window is chosen by `representative_claim` first (live-verified populated; both windows can report the SAME utilization, so a "fullest wins" tiebreak has no answer there and would pick by array order), then any window the shared vocabulary calls BLOCKING (#2396 — `allowed_warning` is near the limit, not blocked by it, so it reaches binding status on the merits below rather than by being mistaken for a block), then the fullest. A lapsed instant renders as `reset due`, never a stale future time; a limited row with no reset says `reset unknown` rather than blank; a rejected token gets none at all (a dead credential has no quota clock). Placement is decided in the pure module so the SFC needs no change: the reset takes whichever text slot is free — joining the headline on the primary line when there are no bars, leading the second line when there are, because the fixed-width bars cannot take more without overflowing a row that clips silently. See [dashboard-grid-view.md](../feature-flows/dashboard-grid-view.md).
++**Dashboard Grid view (trinity-enterprise#47):** one of three dashboard modes (Timeline / Grid / List; choice in `localStorage['trinity-dashboard-view']`; with nothing stored the dashboard opens in Grid — `viewModes.js::initialViewMode` / `FIRST_VIEW_MODE`, trinity-enterprise#1357 — and opening writes nothing, so only a click or `v` records a choice). The legacy **Graph** mode (Vue Flow node canvas) was decommissioned in #1689 — a persisted stale mode (`'graph'`, or `'list'` on an older bundle) degrades to the default via the `VIEW_MODES.includes()` guard (`VIEW_MODES` lives in the zero-import leaf `utils/viewModes.js` since #2536 — one home for the store whitelist, the switcher's `v-for`, the `v` cycle order and the e2e specs; the switcher is deliberately the LAST child of the header controls cluster so its x-position is mode- and fetch-independent, and `v` cycles modes through `handleDashboardKeydown`'s shared guard ladder). Magnetic tile canvas: `components/FleetGrid.vue` (pan/zoom viewport + drag/swap/tidy/keyboard on an unbounded lattice — no Vue Flow) renders `components/AgentTile.vue` five-zone tiles (composing AgentAvatar/RuntimeBadge/Running+Autonomy toggles); the identity zone's `.t-repo` meta line leads with the slug as selectable secondary text whenever a distinct display label hides it (#2358, §1.3.1 FR-4), so the tile gains no third line and the 384×216 footprint is unchanged; `stores/fleetGrid.js` owns the per-user self-healing layout (localStorage v1) and lazy per-tile analytics hydration (viewport-gated, concurrency-capped, stale-while-revalidate over the `executions` store `${name}:${window}` cache); lattice math in `utils/gridLayout.js`. Chip data from batch endpoints (sync-health #389, operator-queue pending) on a visibility-aware poll active only while mounted. `network.js` additions: 3-state `viewMode`, `circuitBreakers` map, WS-driven `workingState`. A `/` **type-to-filter** (trinity-enterprise#261) layers a non-persisted query predicate (slug + display label via `agentDisplayName()`) into the store `visibleAgents` seam covering all three modes — the timeline consumes it via its `:agents` prop, so the persisted **owner filter now applies to timeline rows too**; node rebuilds stay on the pre-query `ownerFilteredAgents`. **No new backend endpoints.** A second occupant type — **info tiles** on the ent#325 widget chassis (`components/InfoTile.vue` + the `GRID_WIDGETS` registry in `utils/gridWidgets.js`, `widget:*` keys in the same layout map) — shares the lattice with agent tiles; the chassis itself is documented under #2126. The chassis renders `.it-skel` for `state === 'loading'` unless a tile passes `owns-loading` and renders its own face inside the slot — which the **Executions** tile does (ent#449): one persistent `ScanlineReveal` around its 70px chart zone, keyed off the pure `tileState` (never an in-flight flag — `execTimelineLoaded` latches on the first success, so the 60s refresh swaps values in place with no beam), `reveal` only for a data terminal, the headline outside the zone showing `—` while loading (the wipe's first frame clips all slot content, so a headline inside it would blink), `--scan-*` overridden from `--gv-*` at (0,4,0), and `display: flow-root` on the zone because `.scan-content`'s negative margin otherwise collapses through the primitive's non-BFC root and lands the chart 4px below its own track; the two row-list tiles keep the chassis skeleton until `TileRowList` is re-based on definite heights (recorded decision — its `height: 100%` tracks overflow the body inside the primitive's auto-height wrapper). The first data tile is **Recent failures** (ent#100): newest failed executions fleet-wide plus the 24h total, from the existing `GET /api/executions?status=failed` + `/api/executions/stats`, ridden on the one 60s batch poll and gated on the tile being enabled — so the no-new-endpoints property still holds. Its green "No failures in 24h ✓" is treated as a **positive claim needing positive evidence** and is unreachable from a failed rows GET, a failed `/stats` GET, or an unenumerable fleet (`accessible_agent_names` → `list_all_agents_fast()` returns `[]` on any Docker fault, which for a non-admin yields HTTP 200 + zeros — the ent#384 hazard, mitigated client-side here by requiring a non-empty roster); the rule is the pure `utils/executionFailure.js::failuresTileState`. Tiles receive the **unfiltered** roster (`orgAgents || agents`) so the type-to-filter cannot degrade a fleet tile's labels, and the shared 1s tick only when the catalog entry declares `wantsTick`. **Subscription pressure** (ent#259) is the first `adminOnly` tile: one row per SUBSCRIPTION (the inverse unit of #471's per-agent chip, which cannot say *which* subscription is the bottleneck since agents share one 5h window), composing the existing `GET /api/subscriptions` + `/{id}/usage` in `stores/subscriptions.js::fetchPressureData` on the same batch poll — **still no new endpoints**, per the operator ruling that it be "a small build" on #471's surfaces; a batched route was designed and rejected (it optimizes ~0.5 q/s and `assert_admin` rejects agent principals, so ent#351 could not reuse it anyway). `adminOnly` is load-bearing rather than cosmetic: every endpoint it reads is admin-gated because the payload carries per-subscription spend, and the flag doubles as the fetch gate (the widget key is absent for non-admins, so no 403 loop) — with a key-appearance watch because `isAdmin` is only confirmed once `fetchUserProfile()` lands. Its display rules live in `utils/subscriptionPressureTile.js`: a real utilization % only while the provider snapshot is fresh (#471 made the number real, so the AC's "never a fake-precise X% left" governs *framing*, not disclosure), "429s" from the `rate_limit` kind alone (never `failure_events_24h`, which also carries `auth` + pre-#471 `unknown` — the conflation migration 0040 exists to fix), and `input_tokens` kept off the row face as **context occupancy, not tokens consumed** — the same ruling this document already records for the sibling ent#101 tile against `/executions/timeline`. **A rejected provider token is its own state (#2352/#2353), never a limit:** the tile shipped claiming "rate-limited" for a dead credential from BOTH directions — the backend predicate counted auth failures (fixed by the split above), and `pressureHeadline` tested `rate_limited_now` before it ever read `headroom.status`, so `invalid_token` — described in the row tooltip as "the most actionable state the payload can carry" — was reachable only by hovering. Precedence is now `unavailable → token invalid → rate-limited → N× 429 → failures → no provider data → nearing limit → ok` (#2396 added the penultimate tier: a forecast, not a failure, so it ranks below everything that has actually gone wrong and above `ok`, which the row is not — reached on the tile only when `row.windows` is null, since the bars are otherwise the reading; the operator-visible half of that fix is the lead chip going from red `limit` to amber `near`), with a rejected token outranking `rate_limited_now` because a probe that could not authenticate learned nothing about the quota, and a probe `error` ranked below the failure states but ABOVE `ok`, which would assert health on no evidence. `headroomStatus` is read regardless of snapshot freshness, the deliberate inverse of `windowReadings`: a *number* decays, "this credential was refused" does not. A new `auth` severity outranks `crit` in the row sort (the row needing a person above the row needing a wait) and carries its own chip word, as does the warn-tier `warnReason: "auth"` for an auth-only 24h history — after the predicate split that history no longer reaches `crit`, so without the word it would have rendered as "429s", trading one wrong label for another. **When the limit comes back is on the row face (#447):** `resetReading` reads `headroom.*.resets_at` **directly**, deliberately bypassing `windowReadings` and therefore its freshness gate — the same asymmetry `headroomStatus` documents, for the same reason one level along: a *number* decays, an *instant* does not. That gate is precisely what hid the reset on the rows that need it, since a 429 probe sets `status: 'rate_limited'`, so `decorate_usage` never promotes `source` to `anthropic`, so `windowReadings` returns null — while `resets_at` sits populated in the same object. The binding window is chosen by `representative_claim` first (live-verified populated; both windows can report the SAME utilization, so a "fullest wins" tiebreak has no answer there and would pick by array order), then any window the shared vocabulary calls BLOCKING (#2396 — `allowed_warning` is near the limit, not blocked by it, so it reaches binding status on the merits below rather than by being mistaken for a block), then the fullest. A lapsed instant renders as `reset due`, never a stale future time; a limited row with no reset says `reset unknown` rather than blank; a rejected token gets none at all (a dead credential has no quota clock). Placement is decided in the pure module so the SFC needs no change: the reset takes whichever text slot is free — joining the headline on the primary line when there are no bars, leading the second line when there are, because the fixed-width bars cannot take more without overflowing a row that clips silently. **Runtime plans on the same tile:** agents on the Codex runtime share one ChatGPT login configured on the host, which no `subscriptions` row represents, so `GET /api/subscriptions/runtime-plans` (`{plans: [...]}`) is read in parallel with the roster by `fetchPressureData` (`runtimePlans` / `runtimePlansLoaded` / `runtimePlansError`; a 404 from an older backend is no plans and no error, a body not shaped `{plans: [...]}` is an error that keeps the last good plans, and neither read blanks the other). `runtimePlanRow` turns a plan into the same row shape the Claude rows use and `subscriptionPressureRows(…, {runtimePlans})` sorts, caps and counts the two kinds as ONE list; severity is `auth` (login expired/missing) → `unknown` (no windows: the row says why and never renders 0% or a bar) → `crit` (≥100) → `warn`/`near` (≥85) → `ok`. The tile's empty state needs both reads to have succeeded (`subscriptionPressureLoadState`). `components/ProviderMark.vue` draws the provider logo before each name via `TileRowList`'s existing `primary` slot, and `components/settings/RuntimePlansSection.vue` renders the read-only "Other plans" cards in Settings → Subscriptions from the same `runtimePlanCard` decisions. See [dashboard-grid-view.md](../feature-flows/dashboard-grid-view.md).
+ 
+ **Dashboard List view (trinity-enterprise#260):** the third dashboard mode — the retired standalone Agents page (`views/Agents.vue`, deleted) consolidated into the chassis. `components/AgentListPanel.vue` is the page's row list extracted as a **props-driven panel**: `:agents` comes from the store-level `visibleAgents` computed in `stores/network.js` (server-side tag filter ∘ client-side owner filter ∘ the ent#261 type-to-filter query — the named **ent#261 seam**, now feeding all three panes including ReplayTimeline's `:agents` prop), `:available-tags` from the chassis `/api/tags` fetch. Rows read `tags`/`read_only_enabled`/`display_label` off the fleet payload — **both Agents-page N+1 mount loops were deleted, not migrated** (zero per-row HTTP; also more correct: the old per-agent read-only GET 404'd on stopped containers and was coerced to `false`). Run/Autonomy toggles rewired to networkStore actions (`isTogglingRunning` map; result-object `{success,error}` toasts); system rows hide the Run toggle (grid-tile guard adopted — stopping `trinity-system` stays on its detail page). agentsStore is composed in for exactly `sortBy` + `syncHealth`/`fetchSyncHealth` (60s visibility-aware refresh while mounted); the sort comparator is the pure `utils/agentSort.js::sortAgents` (system rows re-pinned first, #1642 display-name sort, zero-task tiebreak); `networkStore.fetchAgents` write-throughs the fleet to `agentsStore.agents` (#1643 tab titles; gated — a quick-tag-filtered fetch narrows the response server-side and never clobbers the full-fleet store; shallow copy, so rows are shared but the arrays aren't). Name/status filters persist under NEW `trinity-dashboard-list-filter-*` keys; tag/owner filtering migrated to the chassis quick-tag/owner controls (Clear-all clears both layers via a `clear-chassis-filters` emit). Chassis-level **Create Agent** button + modal (all modes); `/agents` is a query-preserving redirect to `/?view=list` — a one-shot, **non-persisting** intent the Dashboard applies via a route watch then strips (`setViewMode(mode, {persist:false})` skips only the localStorage write); NavBar's Agents entry removed (the Dashboard link inherits the agent-detail highlight). **One sizing context, and an honest name (#2358):** at `lg` the column header and every row are items of ONE CSS grid declared once on the list container (`grid-cols-subgrid`, ten tracks — the `CapacityMeter` joins as track 10 so header and rows share a right edge), edge insets are ordinary item margins rather than padding on a subgrid item, and the two off-row-1 items carry definite placement in BOTH axes (secondary line `row-start-2`, meter `col-start-10 row-start-1 row-span-2`) because sparse auto-placement would otherwise open an implicit third row; header and rows can no longer resolve `auto` tracks independently, which is what made the Controls/Success/Exec-Sched columns ragged row-to-row. The name cell renders the LABEL and the slug follows as selectable `<code>` on the row's existing always-rendered secondary line at all three breakpoints, resolved once through `utils/agentName.js::agentNameParts` (no `display_label ||` chains at call sites), so a labelled row is never taller than an unlabelled one; the name cell keeps only exception markers (SYSTEM/GHOST/Shared) while the #471 pressure badge and a **non-default-runtime** badge (`utils/agentRuntime.js::showsRuntimeBadgeInList` — a homogeneous fleet shows none) ride that secondary line in a fixed no-wrap order. **No new backend endpoints, zero backend changes.** See [dashboard-list-view.md](../feature-flows/dashboard-list-view.md).
+ 
+diff --git a/docs/memory/requirements/runtimes.md b/docs/memory/requirements/runtimes.md
+index 41556fdf3..adeebe2f9 100644
+--- a/docs/memory/requirements/runtimes.md
++++ b/docs/memory/requirements/runtimes.md
+@@ -439,6 +439,37 @@ existing agent between `claude-code` and `codex` (`gemini-cli` refused for now).
+ - **Undo:** the same call with `{"type": "claude-code"}`. Every switch is audited
+   (`configuration` / `update_agent_runtime`).
+ 
++
++### 40.3 The shared Codex plan in Subscription pressure
++
++Codex agents on shared Codex auth (40.2) draw on one ChatGPT plan that has no
++row in Settings → Subscriptions, so its limits were invisible beside the
++Claude subscriptions.
++
++- **Where it shows:** one read-only row in the Dashboard "Subscription
++  pressure" tile and an "Other plans" card in Settings → Subscriptions:
++  name ("ChatGPT Pro (Codex)" from the plan type), plan type, each rolling
++  window's used % with its reset time, the agents on it, the OpenAI mark, and
++  the same severity chips as Claude rows (`auth`, `limit`, `near`, `?`).
++- **Source of truth:** the `rate_limits` block the Codex CLI writes into its
++  session log on every turn (`primary` / `secondary`: `used_percent`,
++  `window_minutes`, `resets_at`; `plan_type`). Each Codex agent serves its
++  newest reading at `GET /api/codex/usage` (agent server); the backend asks
++  the agents carrying the shared-auth mount and shows the freshest
++  (`GET /api/subscriptions/runtime-plans`). Nothing calls the provider.
++- **Honesty:** no reading is "unknown" with a reason (no reading yet, agents
++  unreachable, reset since the last reading), never 0%. A window whose reset
++  time has passed is dropped. The reading's time and source agent are shown,
++  since usage by other clients on the same plan after it is not included.
++- **Auth chip:** from the shared login's access-token expiry (decoded claim,
++  never the token): expired → `auth` (the host refresher stopped renewing it);
++  no login file → `auth`.
++- **Secrets:** no token, auth-file content or host path leaves the agent or
++  the backend; the agent reads session logs without following links and
++  reads only a bounded tail of each file.
++- **Reach:** an admin sees every agent on the plan; anyone else sees the plan
++  only when one of their agents is on it, with the list cut to their reach.
++
+ ---
+ 
+ ## 41. Model-Conditional Prompt Tiers (ent#243)
+diff --git a/docs/user-docs/credentials/subscription-credentials.md b/docs/user-docs/credentials/subscription-credentials.md
+index 07c396304..e4da4ceac 100644
+--- a/docs/user-docs/credentials/subscription-credentials.md
++++ b/docs/user-docs/credentials/subscription-credentials.md
+@@ -115,6 +115,12 @@ All four controls live under the subscriptions table in **Settings → Integrati
+ | **Fall back to the platform API key** | On | Lets a turn run on the platform API key when no subscription can serve it; the agent keeps its subscription. Shows a warning when no key is configured. |
+ | **Warn me before the weekly limit** | 75 | Weekly-limit alert threshold (50–99, or 0 = off). |
+ 
++### Other plans (Codex)
++
++Agents on the Codex runtime share one ChatGPT-plan login that is configured on the host (`CODEX_SHARED_AUTH_DIR`), not registered as a subscription. When one is present, **Settings → Integrations → Claude Subscriptions** shows a read-only **Other plans** section below the table, and the Dashboard's Subscription pressure tile lists it as a row marked with the OpenAI logo.
++
++Each card shows the plan type, the share of each limit window spent with its reset time, the agents on the plan, and how old the reading is and which agent's last Codex turn it came from. Usage by anything else on the plan since that turn is not included. When there is no reading the card says so (`no reading yet`, `agents unreachable`, or `reset since last reading`) instead of showing 0%. If the shared login has expired or is not mounted, the card shows `auth` and says which. There is nothing to assign or delete here: the plan is managed on the host.
++
+ ## For Agents
+ 
+ ### API Endpoints
+diff --git a/docs/user-docs/operations/dashboard.md b/docs/user-docs/operations/dashboard.md
+index d21a7b4ef..57778d8a9 100644
+--- a/docs/user-docs/operations/dashboard.md
++++ b/docs/user-docs/operations/dashboard.md
+@@ -81,9 +81,9 @@ Four ship today, all on by default:
+ | **Fleet summary** | Running (`n/total`), Autonomous, and Stopped counts, with the fleet size in the header | **Open the fleet →** — the fleet in List view |
+ | **Recent failures** | The 4 newest failed executions across every agent you can access — agent, trigger, age, and the truncated error — plus the 24-hour failure total in the header | **Open executions →** — the Executions tab; each row opens that execution's detail page |
+ | **Executions** | The last 24 hours as 24 hourly columns, each stacked by trigger type (Chat/Tasks, MCP, Channels, Public, Scheduled, and so on, in the server's order), with failures drawn as a separate red rail below each column so they are never hidden inside totals. The headline reads `N runs · N ok · N failed`; live **N running** / **N queued** chips sit beside it. A legend names the trigger types; when they don't all fit, a `+N` chip names the rest on hover. Header stamp `24h`, or `24h · stale` after a failed refresh | **Open executions →** — the Executions tab |
+-| **Subscription pressure** *(admins only)* | One row per Claude subscription: the share of its 5-hour and 7-day limits already spent, each as a small bar plus the number, colour-banded — green below 60%, amber from 60%, red from 85% — with a chip on the left when something needs attention. Header stamp `N subscriptions`, or `3 of 9` when the tile can't fit them all (the last row becomes **+N more**), with `· stale` after a failed refresh | **Open subscriptions →** — Settings → Integrations → Claude Subscriptions |
++| **Subscription pressure** *(admins only)* | One row per Claude subscription, plus one row for the shared ChatGPT plan when agents on the Codex runtime use one (a small provider logo leads each name): the share of its 5-hour and 7-day limits already spent, each as a small bar plus the number, colour-banded — green below 60%, amber from 60%, red from 85% — with a chip on the left when something needs attention. Header stamp `N subscriptions` (`N plans` when a Codex plan is listed), or `3 of 9` when the tile can't fit them all (the last row becomes **+N more**), with `· stale` after a failed refresh | **Open subscriptions →** — Settings → Integrations → Claude Subscriptions |
+ 
+-**Subscription pressure chips.** `auth` — the provider rejected the token; re-register it. `limit` — rate-limited right now; the row says when the limit resets (`resets 19:10`, `reset due` once that time has passed, or `reset unknown`). `429s` — rate-limit errors in the last 24h, but not limited right now. `near` — inside the red band, or the provider's own "approaching limit" warning even below it. `?` — no usable reading. Rows sort by severity, so a token that needs a person outranks a limit that needs a wait. Percentages appear only from a provider reading under 30 minutes old; otherwise the row shows a short status (`rate-limited`, `3× 429`, `token invalid`, `no provider data`, `unavailable`, `ok`) rather than a stale number. What each state means, and how to read the same figures in Settings, is on [Subscription Credentials](../credentials/subscription-credentials.md).
++**Subscription pressure chips.** `auth` — the provider rejected the token; re-register it. `limit` — rate-limited right now; the row says when the limit resets (`resets 19:10`, `reset due` once that time has passed, or `reset unknown`). `429s` — rate-limit errors in the last 24h, but not limited right now. `near` — inside the red band, or the provider's own "approaching limit" warning even below it. `?` — no usable reading. Rows sort by severity, so a token that needs a person outranks a limit that needs a wait. Percentages appear only from a provider reading under 30 minutes old; otherwise the row shows a short status (`rate-limited`, `3× 429`, `token invalid`, `no provider data`, `unavailable`, `ok`) rather than a stale number. **The Codex row** reads `auth` when the shared ChatGPT login has expired or is not mounted, and `?` with `no reading yet`, `agents unreachable` or `reset since last reading` instead of a number when there is no current reading — it never shows 0%. Its figures come from the last Codex turn of an agent on the plan, so the row says how old the reading is, and usage by anything else on the plan since then is not included. What each state means, and how to read the same figures in Settings, is on [Subscription Credentials](../credentials/subscription-credentials.md).
+ 
+ **Readiness badge.** An agent whose owner has stamped its readiness shows a **ready** (green) or **calibrating** (amber) badge — after the runtime badge on a Grid tile, and after the pressure badge on a List row. Hover it for the date the stamp changed. A calibrating tooltip says the agent's scheduled brief is paused only when one is actually held (an enabled Workspace-delivery schedule and autonomy on); otherwise it says the agent is not yet marked ready. Agents with no stamp show no badge. The badge updates on the next background poll, without a reload.
+ 
+@@ -145,7 +145,7 @@ The header's left side carries live fleet telemetry: `n/total agents`, `N workin
+ | `/api/executions` | GET | Recent executions — the Recent-failures tile reads it with `status=failed&hours=24&limit=4` |
+ | `/api/executions/stats` | GET | Windowed fleet totals plus live running/queued counts — the source of the tile headers |
+ | `/api/executions/timeline` | GET | Bucketed fleet rollups — the Executions tile reads `group_by=hour&hours=24&split=trigger`, which folds a trigger breakdown into each hour. See [Executions](executions.md) |
+-| `/api/subscriptions` + `/api/subscriptions/{id}/usage` | GET | Admin-only; what the Subscription pressure tile reads. See [Subscription Credentials](../credentials/subscription-credentials.md) |
++| `/api/subscriptions` + `/api/subscriptions/{id}/usage` + `/api/subscriptions/runtime-plans` | GET | What the Subscription pressure tile reads (the roster and usage are admin-only; `runtime-plans` lists the host-configured Codex plan, if any). See [Subscription Credentials](../credentials/subscription-credentials.md) |
+ | `/api/agents/{name}/tags` | PUT | Set an agent's full tag list — including `dept-*` and `reports-to-*` org tags. Rejected for agent-scoped keys. |
+ | `/api/users/me/preferences` | GET | Your board preferences (`grid_layout`, `grid_widgets`, `grid_org`). Interactive sessions only — rejected for MCP and agent keys, since a board has no machine consumer |
+ | `/api/users/me/preferences/{key}` | PUT / DELETE | Save one preference conditionally (`base_updated_at`: `null` inserts, a timestamp compares-and-sets; 409 returns the live record) or remove it |
+diff --git a/src/backend/models.py b/src/backend/models.py
+index 35c4c948d..b65e605f5 100644
+--- a/src/backend/models.py
++++ b/src/backend/models.py
+@@ -387,6 +387,45 @@ class SubscriptionPressureResponse(BaseModel):
+     agents: List[AgentSubscriptionPressure] = []
+ 
+ 
++class RuntimePlanWindow(BaseModel):
++    """One rolling limit of a runtime's own plan (the Codex CLI's `primary` /
++    `secondary` windows). `used_percent` is the provider's figure as the CLI
++    recorded it; a window whose `resets_at` has passed is never sent, because
++    its number is no longer true."""
++    label: str                              # "5h" | "7d" | derived from window_minutes
++    window_minutes: Optional[int] = None
++    used_percent: float
++    resets_at: Optional[str] = None         # ISO-8601 UTC
++
++
++class RuntimePlan(BaseModel):
++    """A plan an agent runtime is signed in with that is NOT a registered
++    Claude subscription — today the ChatGPT plan behind shared Codex auth
++    (`CODEX_SHARED_AUTH_DIR`). Read-only: configured on the host, never
++    registered or assigned through `/api/subscriptions`.
++
++    An explicit allow-list (the ent#334 rule for disclosure-bearing payloads):
++    agent names are cut to the caller's reach, and no credential material or
++    path can ride along. `windows` is empty — never zeroes — when there is no
++    reading; `unknown_reason` then says why."""
++    id: str
++    provider: str                           # "openai"
++    runtime: str                            # "codex"
++    name: str
++    plan_type: Optional[str] = None
++    agents: List[str] = []
++    auth_status: str = "unknown"            # "ok" | "expired" | "missing" | "unknown"
++    windows: List[RuntimePlanWindow] = []
++    observed_at: Optional[str] = None       # when the CLI wrote the reading
++    observed_by: Optional[str] = None       # the agent whose session log it came from
++    unknown_reason: Optional[str] = None    # "no_reading" | "agents_unreachable" | "reset_since_reading"
++
++
++class RuntimePlansResponse(BaseModel):
++    """Payload for `GET /api/subscriptions/runtime-plans`."""
++    plans: List[RuntimePlan] = []
++
++
+ class HeadroomHistoryWindow(BaseModel):
+     """One rolling-limit window inside a history bucket (ent#433).
+ 
+diff --git a/src/backend/routers/subscriptions.py b/src/backend/routers/subscriptions.py
+index 0fb7ea997..d54ed37d5 100644
+--- a/src/backend/routers/subscriptions.py
++++ b/src/backend/routers/subscriptions.py
+@@ -1,4 +1,4 @@
+-# mcp: subscriptions.ts (register_subscription, list_subscriptions, assign_subscription, clear_agent_subscription, get_agent_auth, delete_subscription)
++# mcp: subscriptions.ts (register_subscription, list_subscriptions, assign_subscription, clear_agent_subscription, get_agent_auth, delete_subscription); runtime-plans is UI-only (Dashboard tile, Settings)
+ """
+ Subscription credential management routes (SUB-002).
+ 
+@@ -16,7 +16,10 @@ import os
+ from fastapi import APIRouter, Depends, HTTPException, Query, Request
+ from typing import Optional, List
+ 
+-from models import SubscriptionHeadroomHistory, SubscriptionRegistration, SubscriptionTokenTest, User
++from models import (
++    RuntimePlansResponse, SubscriptionHeadroomHistory, SubscriptionRegistration,
++    SubscriptionTokenTest, User,
++)
+ from database import db
+ from utils.log_masking import masked_traceback
+ from dependencies import (
+@@ -261,6 +264,29 @@ async def list_subscriptions(
+     return subs
+ 
+ 
++@router.get("/runtime-plans", response_model=RuntimePlansResponse)
++async def list_runtime_plans(
++    current_user: User = Depends(get_current_user)
++):
++    """Plans an agent runtime is signed in with that are not registered Claude
++    subscriptions — today the ChatGPT plan behind shared Codex auth.
++
++    Read-only and host-configured (`CODEX_SHARED_AUTH_DIR`), so there is
++    nothing to register, assign or delete here. The usage figures are the
++    newest rate-limit reading a Codex agent's CLI recorded (see
++    `services/runtime_plan_service.py`); no reading is an empty `windows` list
++    with a reason, never 0%. An admin sees the plan with every agent on it;
++    anyone else sees it only when an agent they can see is on it, with the
++    agent list cut to their reach. Registered before `/{subscription_id}`
++    (Invariant #4).
++    """
++    from services.agent_service.helpers import visible_agent_names
++    from services.runtime_plan_service import codex_plan, visible_plan
++
++    plan = visible_plan(await codex_plan(), visible_agent_names(current_user))
++    return RuntimePlansResponse(plans=[plan] if plan is not None else [])
++
++
+ @router.get("/{subscription_id}/usage", response_model=SubscriptionUsage)
+ async def get_subscription_usage(
+     subscription_id: str,
+diff --git a/src/backend/services/docker_service.py b/src/backend/services/docker_service.py
+index 897463548..29d513e21 100644
+--- a/src/backend/services/docker_service.py
++++ b/src/backend/services/docker_service.py
+@@ -496,6 +496,56 @@ def agent_container_runtime_labels() -> Optional[Dict[str, Optional[str]]]:
+         return None
+ 
+ 
++CODEX_SHARED_AUTH_MOUNT = "/opt/trinity/codex-auth"
++
++
++def codex_shared_auth_agents() -> Optional[Dict[str, bool]]:
++    """Codex agents that carry the shared Codex auth mount, in ONE Docker round
++    trip: ``{agent_name: running}``, or ``None`` when Docker could not be asked.
++
++    The mount is the fact that puts an agent on the shared ChatGPT plan (the
++    runtime switch adds it with ``shared_codex_auth`` and drops it on any other
++    switch), so it is read here rather than inferred from the runtime label
++    alone: a Codex agent on an API key is not on the plan. Same ``sparse=True``
++    discipline as :func:`agent_container_runtimes` — labels, mounts and state
++    come from the ``/containers/json`` summary keys, never the inspect-only
++    properties that raise under ``sparse``.
++    """
++    if not docker_client:
++        return None
++    try:
++        containers = docker_client.containers.list(
++            all=True,
++            filters={"label": "trinity.platform=agent"},
++            sparse=True,
++        )
++        out: Dict[str, bool] = {}
++        for container in containers:
++            raw = (container.attrs.get("Names") or [""])[0] or ""
++            name = raw.lstrip("/").removeprefix("agent-")
++            if not name:
++                continue
++            labels = container.attrs.get("Labels") or {}
++            if not isinstance(labels, dict):
++                labels = {}
++            if (labels.get("trinity.agent-runtime") or "").strip().lower() != "codex":
++                continue
++            mounts = container.attrs.get("Mounts") or []
++            if not any(
++                isinstance(m, dict) and m.get("Destination") == CODEX_SHARED_AUTH_MOUNT
++                for m in mounts
++            ):
++                continue
++            out[name] = (container.attrs.get("State") or "") == "running"
++        return out
++    except Exception as e:  # noqa: BLE001 — unreadable Docker is a valid answer here
++        _warn_throttled(
++            "codex_shared_auth_agents",
++            "Failed to read Codex agent mounts from Docker: %s", e,
++        )
++        return None
++
++
+ def agent_container_state(name: str) -> Optional[str]:
+     """One agent's coarse state: ``"running"``/``"stopped"``/``"missing"``, or
+     ``None`` when Docker could not be asked.
+diff --git a/src/backend/services/runtime_plan_service.py b/src/backend/services/runtime_plan_service.py
+new file mode 100644
+index 000000000..7cf65057d
+--- /dev/null
++++ b/src/backend/services/runtime_plan_service.py
+@@ -0,0 +1,276 @@
++"""
++Runtime plans: subscriptions an agent runtime signs in with that are not
++registered Claude subscriptions.
++
++Today that is one plan: the ChatGPT plan behind shared Codex auth
++(``CODEX_SHARED_AUTH_DIR``, mounted read-only into every Codex agent switched
++with ``shared_codex_auth``). It has no row in ``subscription_credentials`` — the
++host's refresher owns the login — so the Dashboard's "Subscription pressure"
++tile and Settings → Subscriptions could not show it.
++
++Where the numbers come from. The provider reports the plan's rate limits to the
++Codex CLI on every turn, and the CLI writes them into the agent's session log.
++Each Codex agent's server returns its newest reading (``GET /api/codex/usage``,
++``docker/base-image/agent_server/services/codex_usage.py``); every agent on the
++shared login draws on the same plan, so the freshest reading among them is the
++plan's state. Nothing here calls the provider, and no token or auth file
++content crosses this module: the agents report percentages, times, the plan
++type and the login's mode and expiry only.
++
++Honesty rules:
++
++- no reading is ``windows: []`` with an ``unknown_reason``, never 0%;
++- a window whose ``resets_at`` has passed is dropped (the window rolled and the
++  old figure is no longer true) — when that empties the list the reason is
++  ``reset_since_reading``;
++- the reading's time and source agent ride along, because usage by anything
++  else on the plan since then (another client signed in to the same plan) is
++  not in it.
++"""
++from __future__ import annotations
++
++import asyncio
++import logging
++import os
++import time
++from datetime import datetime, timezone
++from typing import Any, Dict, Iterable, List, Optional
++
++from models import RuntimePlan, RuntimePlanWindow
++
++logger = logging.getLogger(__name__)
++
++CODEX_PLAN_ID = "codex-shared"
++
++# One answer serves every viewer for this long. The tile polls every 60 s per
++# open dashboard; without this each poll would fan out to every Codex agent.
++_CACHE_TTL_S = 30.0
++# Per-agent read budget. The endpoint is a bounded file read; an agent that
++# cannot answer in this time is reported as unreachable, never waited on.
++_AGENT_TIMEOUT_S = 4.0
++
++_PLAN_LABELS = {
++    "free": "ChatGPT Free",
++    "go": "ChatGPT Go",
++    "plus": "ChatGPT Plus",
++    "pro": "ChatGPT Pro",
++    "team": "ChatGPT Team",
++    "business": "ChatGPT Business",
++    "enterprise": "ChatGPT Enterprise",
++    "edu": "ChatGPT Edu",
++}
++
++_cache: Dict[str, Any] = {"at": 0.0, "plan": None}
++_lock = asyncio.Lock()
++
++
++def shared_auth_configured() -> bool:
++    return bool((os.environ.get("CODEX_SHARED_AUTH_DIR") or "").strip())
++
++
++def plan_display_name(plan_type: Optional[str]) -> str:
++    label = _PLAN_LABELS.get((plan_type or "").strip().lower(), "ChatGPT plan")
++    return f"{label} (Codex)"
++
++
++def window_label(minutes: Optional[int], fallback: str) -> str:
++    """``300`` → ``5h``, ``10080`` → ``7d``; the CLI names no window itself."""
++    if not minutes or minutes <= 0:
++        return fallback
++    if minutes % 1440 == 0:
++        return f"{minutes // 1440}d"
++    if minutes % 60 == 0:
++        return f"{minutes // 60}h"
++    return f"{minutes}m"
++
++
++def _parse_iso(value: Any) -> Optional[datetime]:
++    if not isinstance(value, str) or not value:
++        return None
++    text = value[:-1] + "+00:00" if value.endswith("Z") else value
++    try:
++        dt = datetime.fromisoformat(text)
++    except ValueError:
++        return None
++    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
++
++
++def _number(value: Any) -> Optional[float]:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return None
++    v = float(value)
++    return None if v != v or v in (float("inf"), float("-inf")) else v
++
++
++def live_windows(reading: Dict[str, Any], now: datetime) -> List[RuntimePlanWindow]:
++    """The reading's windows that are still current, shortest first."""
++    out: List[RuntimePlanWindow] = []
++    raw = reading.get("windows") if isinstance(reading, dict) else None
++    for i, win in enumerate(raw if isinstance(raw, list) else []):
++        if not isinstance(win, dict):
++            continue
++        used = _number(win.get("used_percent"))
++        if used is None or used < 0:
++            continue
++        minutes = _number(win.get("window_minutes"))
++        minutes_i = int(minutes) if minutes and minutes > 0 else None
++        resets = _parse_iso(win.get("resets_at"))
++        if resets is not None and resets <= now:
++            continue
++        out.append(RuntimePlanWindow(
++            label=window_label(minutes_i, "primary" if i == 0 else "secondary"),
++            window_minutes=minutes_i,
++            used_percent=round(used, 2),
++            resets_at=resets.strftime("%Y-%m-%dT%H:%M:%SZ") if resets else None,
++        ))
++    out.sort(key=lambda w: (w.window_minutes is None, w.window_minutes or 0))
++    return out
++
++
++def auth_status(reports: Iterable[Dict[str, Any]], now: datetime) -> str:
++    """The shared login's state from the agents' reports.
++
++    ``ok`` when any agent sees a plan login whose access token is still valid
++    (or whose expiry it cannot read); ``expired`` when every plan login seen has
++    expired — the host refresher has stopped renewing it and every turn will
++    fail; ``missing`` when agents answered and none holds a login; ``unknown``
++    when no agent answered.
++    """
++    seen = False
++    expired = False
++    for report in reports:
++        auth = report.get("auth") if isinstance(report, dict) else None
++        if not isinstance(auth, dict):
++            continue
++        seen = True
++        if auth.get("mode") != "chatgpt":
++            continue
++        exp = _parse_iso(auth.get("access_expires_at"))
++        if exp is None or exp > now:
++            return "ok"
++        expired = True
++    if expired:
++        return "expired"
++    return "missing" if seen else "unknown"
++
++
++def build_codex_plan(
++    agents: Dict[str, bool],
++    reports: Dict[str, Dict[str, Any]],
++    now: Optional[datetime] = None,
++) -> RuntimePlan:
++    """The plan row from ``{agent: running}`` and ``{agent: usage report}``.
++
++    ``reports`` holds only the agents that answered. Pure, so every rule is
++    testable without Docker or HTTP.
++    """
++    now = now or datetime.now(timezone.utc)
++    best_agent: Optional[str] = None
++    best: Optional[Dict[str, Any]] = None
++    best_at: Optional[datetime] = None
++    for name in sorted(reports):
++        reading = reports[name].get("reading") if isinstance(reports[name], dict) else None
++        if not isinstance(reading, dict):
++            continue
++        at = _parse_iso(reading.get("observed_at"))
++        if best is None or (at is not None and (best_at is None or at > best_at)):
++            best_agent, best, best_at = name, reading, at
++
++    plan_type = best.get("plan_type") if best else None
++    if not plan_type:
++        for name in sorted(reports):
++            auth = reports[name].get("auth") if isinstance(reports[name], dict) else None
++            if isinstance(auth, dict) and auth.get("plan_type"):
++                plan_type = auth["plan_type"]
++                break
++    plan_type = plan_type if isinstance(plan_type, str) and plan_type else None
++
++    windows = live_windows(best, now) if best else []
++    if windows:
++        reason = None
++    elif best:
++        reason = "reset_since_reading"
++    elif agents and not reports:
++        reason = "agents_unreachable"
++    else:
++        reason = "no_reading"
++
++    return RuntimePlan(
++        id=CODEX_PLAN_ID,
++        provider="openai",
++        runtime="codex",
++        name=plan_display_name(plan_type),
++        plan_type=plan_type,
++        agents=sorted(agents),
++        auth_status=auth_status(reports.values(), now),
++        windows=windows,
++        observed_at=best_at.strftime("%Y-%m-%dT%H:%M:%SZ") if best_at else None,
++        observed_by=best_agent,
++        unknown_reason=reason,
++    )
++
++
++async def _read_agent(name: str) -> Optional[Dict[str, Any]]:
++    from services.agent_client import get_agent_client
++
++    try:
++        response = await get_agent_client(name).get("/api/codex/usage", timeout=_AGENT_TIMEOUT_S)
++        if response.status_code != 200:
++            return None
++        body = response.json()
++    except Exception as exc:  # noqa: BLE001 — one agent never fails the plan
++        logger.debug("runtime plan: %s did not answer (%s)", name, type(exc).__name__)
++        return None
++    if not isinstance(body, dict) or body.get("runtime") != "codex":
++        return None
++    return body
++
++
++async def _collect() -> Optional[RuntimePlan]:
++    from services import docker_service
++
++    agents = await asyncio.to_thread(docker_service.codex_shared_auth_agents)
++    if agents is None:
++        agents = {}
++    if not agents and not shared_auth_configured():
++        return None
++    running = [name for name, up in agents.items() if up]
++    answers = await asyncio.gather(*(_read_agent(name) for name in running))
++    reports = {name: body for name, body in zip(running, answers) if body is not None}
++    return build_codex_plan(agents, reports)
++
++
++async def codex_plan() -> Optional[RuntimePlan]:
++    """The shared Codex plan, or ``None`` when shared Codex auth is not in use.
++
++    Cached for ``_CACHE_TTL_S`` across all callers; the lock keeps concurrent
++    polls from fanning out more than once.
++    """
++    async with _lock:
++        if time.monotonic() - _cache["at"] < _CACHE_TTL_S:
++            return _cache["plan"]
++        plan = await _collect()
++        _cache["plan"], _cache["at"] = plan, time.monotonic()
++        return plan
++
++
++def visible_plan(plan: Optional[RuntimePlan], visible: Optional[set]) -> Optional[RuntimePlan]:
++    """The plan as one caller may see it.
++
++    ``visible`` is ``visible_agent_names(user)``: ``None`` for an admin (the
++    whole plan), else the set the caller may see. A caller with no agent on the
++    plan does not see the plan at all — its usage is other people's agents'.
++    """
++    if plan is None:
++        return None
++    if visible is None:
++        return plan
++    agents = [a for a in plan.agents if a in visible]
++    if not agents:
++        return None
++    observed_by = plan.observed_by if plan.observed_by in visible else None
++    return plan.model_copy(update={"agents": agents, "observed_by": observed_by})
++
++
++def _reset_cache_for_tests() -> None:
++    _cache["at"], _cache["plan"] = 0.0, None
+diff --git a/src/frontend/src/components/ProviderMark.vue b/src/frontend/src/components/ProviderMark.vue
+new file mode 100644
+index 000000000..8567a68fc
+--- /dev/null
++++ b/src/frontend/src/components/ProviderMark.vue
+@@ -0,0 +1,67 @@
++<template>
++  <!-- Provider logo for a limit row or card. Decorative next to the name, so it
++       is hidden from assistive tech unless a caller passes `label`. -->
++  <svg
++    v-if="provider === 'anthropic'"
++    class="provider-mark"
++    :width="size"
++    :height="size"
++    overflow="visible"
++    viewBox="0 0 100 101"
++    fill="currentColor"
++    :role="label ? 'img' : undefined"
++    :aria-label="label || undefined"
++    :aria-hidden="label ? undefined : 'true'"
++  >
++      <path d="M96.0000 40.0000 L99.5002 42.0000 L99.5002 43.5000 L98.5000 47.0000 L56.0000 57.0000 L52.0040 47.0708 L96.0000 40.0000" style="transform-origin: 50px 50px; transform: rotate(330deg) scaleY(1.16883) rotate(-330deg);"/>
++      <path d="M80.1032 10.5903 L84.9968 11.6171 L86.2958 13.2179 L87.5346 17.0540 L87.0213 19.5007 L58.5000 58.5000 L49.0000 49.0000 L75.3008 14.4873 L80.1032 10.5903" style="transform-origin: 50px 50px; transform: rotate(300deg) scaleY(1.11716) rotate(-300deg);"/>
++      <path d="M55.5002 4.5000 L58.5005 2.5000 L61.0002 3.5000 L63.5002 7.0000 L56.6511 48.1620 L52.0005 45.0000 L50.0005 39.5000 L53.5003 8.5000 L55.5002 4.5000" style="transform-origin: 50px 50px; transform: rotate(270deg) scaleY(1.015) rotate(-270deg);"/>
++      <path d="M23.4253 5.1588 L26.5075 1.2217 L28.5175 0.7632 L32.5063 1.3458 L34.4748 2.8868 L48.8202 34.6902 L54.0089 49.8008 L47.9378 53.1760 L24.8009 11.1886 L23.4253 5.1588" style="transform-origin: 50px 50px; transform: rotate(240deg) scaleY(1.03) rotate(-240deg);"/>
++      <path d="M8.4990 27.0019 L7.4999 23.0001 L10.5003 19.5001 L14.0003 20.0001 L15.0003 20.0001 L36.0000 35.5000 L42.5000 40.5000 L51.5000 47.5000 L46.5000 56.0000 L42.0002 52.5000 L39.0001 49.5000 L10.0000 29.0001 L8.4990 27.0019" style="transform-origin: 50px 50px; transform: rotate(210deg) scaleY(0.925) rotate(-210deg);"/>
++      <path d="M2.5003 53.0000 L0.2370 50.5000 L0.2373 48.2759 L2.5003 47.5000 L28.0000 49.0000 L53.0000 51.0000 L52.1885 55.9782 L4.5000 53.5000 L2.5003 53.0000" style="transform-origin: 50px 50px; transform: rotate(180deg) scaleY(1.09) rotate(-180deg);"/>
++      <path d="M17.5002 79.0264 L12.5005 79.0264 L10.5124 76.7369 L10.5124 74.0000 L19.0005 68.0000 L53.5082 46.0337 L57.0005 52.0000 L17.5002 79.0264" style="transform-origin: 50px 50px; transform: rotate(150deg) scaleY(0.985) rotate(-150deg);"/>
++      <path d="M27.0004 92.9999 L25.0003 93.4999 L22.0003 91.9999 L22.5004 89.4999 L52.0003 50.5000 L56.0004 55.9999 L34.0003 85.0000 L27.0004 92.9999" style="transform-origin: 50px 50px; transform: rotate(120deg) scaleY(0.955) rotate(-120deg);"/>
++      <path d="M51.9998 98.0000 L50.5002 100.0000 L47.5002 101.0000 L45.0001 99.0000 L43.5000 96.0000 L51.0003 55.4999 L55.5001 55.9999 L51.9998 98.0000" style="transform-origin: 50px 50px; transform: rotate(90deg) scaleY(1.08451) rotate(-90deg);"/>
++      <path d="M77.5007 86.9997 L77.5007 90.9997 L77.0006 92.4997 L75.0004 93.4997 L71.5006 93.0339 L47.4669 57.2642 L56.9998 50.0002 L64.9994 64.5004 L65.7507 69.7497 L77.5007 86.9997" style="transform-origin: 50px 50px; transform: rotate(60deg) scaleY(1.07317) rotate(-60deg);"/>
++      <path d="M89.0008 80.9991 L89.5008 83.4991 L88.0008 85.4991 L86.5007 84.9991 L78.0007 78.9991 L65.0007 67.4991 L55.0007 60.4991 L58.0000 51.0000 L62.9999 54.0001 L66.0007 59.4991 L89.0008 80.9991" style="transform-origin: 50px 50px; transform: rotate(30deg) scaleY(1.08284) rotate(-30deg);"/>
++      <path d="M82.5003 55.5000 L95.0003 56.5000 L98.0003 58.5000 L100.0000 61.5000 L100.0000 63.6587 L94.5003 66.0000 L66.5005 59.0000 L55.0003 58.5000 L58.0000 48.0000 L66.0005 54.0000 L82.5003 55.5000" style="transform-origin: 50px 50px; transform: rotate(0deg) scaleY(1.16049) rotate(0deg);"/>
++  </svg>
++  <svg
++    v-else-if="provider === 'openai'"
++    class="provider-mark"
++    :width="size"
++    :height="size"
++    viewBox="0 0 24 24"
++    fill="currentColor"
++    :role="label ? 'img' : undefined"
++    :aria-label="label || undefined"
++    :aria-hidden="label ? undefined : 'true'"
++  >
++    <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
++  </svg>
++</template>
++
++<script setup>
++/**
++ * ProviderMark — the model provider's logo, drawn in `currentColor` so the
++ * parent sets its tint. The Anthropic mark is the sunburst `RuntimeBadge` uses;
++ * the OpenAI mark is the simple-icons glyph (CC0). An unknown provider renders
++ * nothing rather than a placeholder that would imply one.
++ */
++defineProps({
++  provider: { type: String, default: '' },
++  size: { type: [Number, String], default: 14 },
++  label: { type: String, default: '' },
++})
++</script>
++
++<style scoped>
++.provider-mark {
++  /* Inline, not the preflight's `display: block`: the mark leads a name in a
++     single nowrap text line (TileRowList's primary slot), and a block svg
++     would push the name onto a line of its own. */
++  display: inline-block;
++  flex: none;
++  vertical-align: -2px;
++}
++</style>
+diff --git a/src/frontend/src/components/settings/RuntimePlansSection.vue b/src/frontend/src/components/settings/RuntimePlansSection.vue
+new file mode 100644
+index 000000000..ba17ab515
+--- /dev/null
++++ b/src/frontend/src/components/settings/RuntimePlansSection.vue
+@@ -0,0 +1,107 @@
++<template>
++  <section v-if="cards.length" aria-labelledby="runtime-plans-heading">
++    <h3 id="runtime-plans-heading" class="text-sm font-medium text-gray-700 dark:text-gray-300">
++      Other plans
++    </h3>
++    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++      Configured on the host (<code class="px-1 py-0.5 bg-gray-100 dark:bg-gray-700 rounded">CODEX_SHARED_AUTH_DIR</code>); not registered here.
++    </p>
++
++    <ul class="mt-3 space-y-3">
++      <li
++        v-for="card in cards"
++        :key="card.id"
++        class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4"
++      >
++        <div class="flex items-center justify-between gap-3">
++          <div class="flex min-w-0 items-center gap-2">
++            <ProviderMark :provider="card.mark" :size="16" class="text-gray-600 dark:text-gray-300" />
++            <span class="truncate text-sm font-medium text-gray-900 dark:text-gray-100">{{ card.name }}</span>
++            <span
++              v-if="card.planType"
++              class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-200"
++            >{{ card.planType }}</span>
++          </div>
++          <span
++            class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium"
++            :class="CHIP_CLASS[card.severity]"
++          >{{ card.chip }}</span>
++        </div>
++
++        <p v-if="card.authLine" class="mt-2 text-xs text-status-danger-700 dark:text-status-danger-300">
++          {{ card.authLine }}
++        </p>
++
++        <!-- No reading is stated as no reading: never a 0% bar. -->
++        <p v-if="card.noReadingText" class="mt-3 text-xs text-gray-500 dark:text-gray-400">
++          Usage unknown: {{ card.noReadingText }}.
++        </p>
++        <ul v-else class="mt-3 space-y-2">
++          <li v-for="w in card.windows" :key="w.label" class="flex items-center gap-3 text-xs">
++            <span class="w-8 flex-none uppercase text-gray-500 dark:text-gray-400">{{ w.label }}</span>
++            <span
++              class="relative h-1.5 w-32 flex-none overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700"
++              role="img"
++              :aria-label="`${w.label} limit ${w.pct}% used`"
++            >
++              <span
++                class="absolute inset-y-0 left-0 rounded-full"
++                :class="BAR_CLASS[w.level] || BAR_CLASS.ok"
++                :style="{ width: w.fill + '%' }"
++              ></span>
++            </span>
++            <span class="w-10 flex-none text-right font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ w.pct }}%</span>
++            <span v-if="w.resetText" class="text-gray-500 dark:text-gray-400">resets {{ w.resetText }}</span>
++          </li>
++        </ul>
++
++        <p v-if="card.observed" class="mt-3 text-xs text-gray-500 dark:text-gray-400">
++          {{ card.observed }}. Usage by anything else on this plan since then is not included.
++        </p>
++        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++          <template v-if="card.agents.length">
++            {{ card.agents.length }} agent{{ card.agents.length === 1 ? '' : 's' }}: {{ card.agents.join(', ') }}
++          </template>
++          <template v-else>No agents visible</template>
++        </p>
++      </li>
++    </ul>
++  </section>
++</template>
++
++<script setup>
++/**
++ * Read-only cards for plans that are configured on the host rather than
++ * registered as a subscription (today: the shared Codex login). No assign or
++ * delete controls — there is nothing here to change from the UI.
++ *
++ * Every decision (severity, which windows, the wording of a missing reading)
++ * comes from `runtimePlanCard`, the same function family that builds the
++ * Dashboard tile row, so the two surfaces cannot disagree about one plan.
++ */
++import { computed } from 'vue'
++import ProviderMark from '../ProviderMark.vue'
++import { runtimePlanCard } from '../../utils/subscriptionPressureTile'
++
++const props = defineProps({
++  plans: { type: Array, default: () => [] },
++})
++
++const CHIP_CLASS = {
++  auth: 'bg-status-danger-100 text-status-danger-800 dark:bg-status-danger-900/50 dark:text-status-danger-300',
++  crit: 'bg-status-danger-100 text-status-danger-800 dark:bg-status-danger-900/50 dark:text-status-danger-300',
++  warn: 'bg-status-warning-100 text-status-warning-800 dark:bg-status-warning-900/50 dark:text-status-warning-300',
++  unknown: 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300',
++  ok: 'bg-status-success-100 text-status-success-800 dark:bg-status-success-900/50 dark:text-status-success-300',
++}
++
++const BAR_CLASS = {
++  ok: 'bg-status-success-500',
++  warm: 'bg-status-warning-500',
++  high: 'bg-status-danger-500',
++}
++
++const cards = computed(() =>
++  props.plans.filter((p) => p && p.id).map((p) => runtimePlanCard(p)),
++)
++</script>
+diff --git a/src/frontend/src/components/settings/SubscriptionsPanel.vue b/src/frontend/src/components/settings/SubscriptionsPanel.vue
+index 29146febc..14d182b7b 100644
+--- a/src/frontend/src/components/settings/SubscriptionsPanel.vue
++++ b/src/frontend/src/components/settings/SubscriptionsPanel.vue
+@@ -415,6 +415,9 @@
+           Expand a subscription row to see usage, live headroom, and assign or remove agents. Running agents will restart automatically.
+         </p>
+ 
++        <!-- Plans configured on the host, not registered here (read-only). -->
++        <RuntimePlansSection :plans="subsStore.runtimePlans" />
++
+         <!-- Auto-Switch Toggle (SUB-003) -->
+         <div class="mt-6 pt-4 border-t border-gray-200 dark:border-gray-700">
+           <div class="flex items-center justify-between">
+@@ -588,6 +591,7 @@ import { useSubscriptionsStore } from '../../stores/subscriptions'
+ import BaseInput from '../base/BaseInput.vue'
+ import BaseButton from '../base/BaseButton.vue'
+ import InlineError from '../InlineError.vue'
++import RuntimePlansSection from './RuntimePlansSection.vue'
+ import {
+   thresholdValidationError,
+   thresholdChanged as isThresholdChanged,
+@@ -947,5 +951,6 @@ onMounted(() => {
+   loadAutoSwitchSetting()
+   subsStore.fetchHeadroomAutoRefresh()
+   subsStore.fetchApiKeyFallback()
++  subsStore.fetchRuntimePlans()
+ })
+ </script>
+diff --git a/src/frontend/src/components/tiles/SubscriptionPressureTile.vue b/src/frontend/src/components/tiles/SubscriptionPressureTile.vue
+index 4087f9985..d48353c3b 100644
+--- a/src/frontend/src/components/tiles/SubscriptionPressureTile.vue
++++ b/src/frontend/src/components/tiles/SubscriptionPressureTile.vue
+@@ -23,6 +23,14 @@
+     </template>
+ 
+     <TileRowList :rows="rows" :track-count="SUBSCRIPTION_TILE_MAX_ROWS">
++      <!-- The provider mark leads the name so a Claude subscription and a Codex
++           plan are told apart at a glance. It sits inside the primary slot, so
++           the name still takes the slack and ellipsizes after it. -->
++      <template #primary="{ row }">
++        <ProviderMark v-if="row.mark" :provider="row.mark" :size="12" class="sp-mark" />
++        {{ row.primary }}
++      </template>
++
+       <template #lead="{ row }">
+         <span v-if="row.overflow" class="sp-chip sp-more">···</span>
+         <!-- "auth" before "limit": the provider refused the credential, so it
+@@ -113,13 +121,16 @@
+ import { computed } from 'vue'
+ import InfoTile from '../InfoTile.vue'
+ import TileRowList from './parts/TileRowList.vue'
++import ProviderMark from '../ProviderMark.vue'
+ import { useSubscriptionsStore } from '@/stores/subscriptions'
+ import {
+   SUBSCRIPTION_SETTINGS_ROUTE,
+   SUBSCRIPTION_TILE_MAX_ROWS,
++  subscriptionPressureLoadState,
+   subscriptionPressureRows,
+   subscriptionPressureTileState,
+   subscriptionTileStamp,
++  subscriptionTileStampTitle,
+ } from '@/utils/subscriptionPressureTile'
+ 
+ defineProps({
+@@ -136,15 +147,29 @@ const WARN_CHIP = { events: '429s', auth: 'auth', utilization: 'near' }
+ const subsStore = useSubscriptionsStore()
+ 
+ const model = computed(() =>
+-  subscriptionPressureRows(subsStore.subscriptions, subsStore.usageBySub),
++  subscriptionPressureRows(subsStore.subscriptions, subsStore.usageBySub, {
++    runtimePlans: subsStore.runtimePlans,
++  }),
+ )
+ 
+ const rows = computed(() => model.value.rows)
+ 
++// One state for two reads: a failure of either keeps the other's rows on screen
++// (stale-while-revalidate), and "empty" needs both reads to have succeeded.
++const load = computed(() =>
++  subscriptionPressureLoadState({
++    listLoaded: subsStore.listLoaded,
++    listError: subsStore.listError,
++    plansLoaded: subsStore.runtimePlansLoaded,
++    plansError: subsStore.runtimePlansError,
++    totalRows: model.value.totalRows,
++  }),
++)
++
+ const state = computed(() =>
+   subscriptionPressureTileState({
+-    loaded: subsStore.listLoaded,
+-    error: subsStore.listError,
++    loaded: load.value.loaded,
++    error: load.value.error,
+     totalRows: model.value.totalRows,
+   }),
+ )
+@@ -153,29 +178,22 @@ const stamp = computed(() =>
+   subscriptionTileStamp({
+     visibleRows: model.value.visibleRows,
+     totalRows: model.value.totalRows,
++    unit: model.value.unit,
+     // A poll that failed AFTER a good one keeps its rows on screen rather than
+     // replacing real data with an error panel — the staleness is disclosed here
+     // instead (stale-while-revalidate, the discipline the sibling tiles use).
+-    stale: subsStore.listLoaded && subsStore.listError,
++    stale: load.value.stale,
+   }),
+ )
+ 
+-const stampTitle = computed(() => {
+-  const { totalRows, visibleRows } = model.value
+-  const parts = []
+-  if (totalRows > visibleRows) {
+-    parts.push(
+-      `${visibleRows} of ${totalRows} subscriptions shown — most pressured first. `
+-      + 'Open Settings → Integrations for the full list.',
+-    )
+-  } else {
+-    parts.push('Every registered Claude subscription.')
+-  }
+-  if (subsStore.listLoaded && subsStore.listError) {
+-    parts.push('The last refresh failed — showing the previous reading.')
+-  }
+-  return parts.join(' ')
+-})
++const stampTitle = computed(() =>
++  subscriptionTileStampTitle({
++    visibleRows: model.value.visibleRows,
++    totalRows: model.value.totalRows,
++    unit: model.value.unit,
++    stale: load.value.stale,
++  }),
++)
+ 
+ function retry() {
+   subsStore.fetchPressureData()
+@@ -225,6 +243,10 @@ function retry() {
+   color: var(--gv-muted);
+   letter-spacing: 0;
+ }
++.sp-mark {
++  margin-right: 3px;
++  color: var(--gv-muted);
++}
+ .sp-dot {
+   display: inline-block;
+   width: 7px;
+diff --git a/src/frontend/src/stores/subscriptions.js b/src/frontend/src/stores/subscriptions.js
+index 029fa677e..4d82b50b5 100644
+--- a/src/frontend/src/stores/subscriptions.js
++++ b/src/frontend/src/stores/subscriptions.js
+@@ -32,6 +32,12 @@ export const useSubscriptionsStore = defineStore('subscriptions', {
+     subscriptions: [],
+     listLoaded: false,     // latches true on first success, never back
+     listError: false,      // this cycle only
++    // Plans for runtimes whose login is configured on the host rather than
++    // registered here (the shared Codex login). Same honesty flags as the
++    // roster: `runtimePlansLoaded` latches, `runtimePlansError` is this cycle.
++    runtimePlans: [],
++    runtimePlansLoaded: false,
++    runtimePlansError: false,
+   }),
+ 
+   actions: {
+@@ -80,11 +86,14 @@ export const useSubscriptionsStore = defineStore('subscriptions', {
+      * which is the point of the tile.
+      */
+     async fetchPressureData() {
++      // The two reads are independent: neither waits on, nor blanks, the other.
++      const plansDone = this.fetchRuntimePlans()
+       let ids = []
+       try {
+         const { data } = await api.get('/api/subscriptions')
+         if (!Array.isArray(data)) {
+           this.listError = true
++          await plansDone
+           return
+         }
+         this.subscriptions = data
+@@ -94,9 +103,40 @@ export const useSubscriptionsStore = defineStore('subscriptions', {
+       } catch (e) {
+         // Keep the last-known roster: a failed poll is not "no subscriptions".
+         this.listError = true
++        await plansDone
+         return
+       }
+-      if (ids.length) await this.fetchUsageForAll(ids)
++      await Promise.all([plansDone, ids.length ? this.fetchUsageForAll(ids) : null])
++    },
++
++    /**
++     * Plans configured on the host (today: the shared Codex login).
++     *
++     * Same three outcomes as the roster. A failed or wrong-shaped answer sets
++     * `runtimePlansError` and keeps the last good plans; a wrong shape is never
++     * laundered into "no plans". The one deliberate exception is 404: a backend
++     * that predates the route has no such plans to report, which is a fact about
++     * that backend, not a fault, so it reads as an empty list with no error.
++     */
++    async fetchRuntimePlans() {
++      try {
++        const { data } = await api.get('/api/subscriptions/runtime-plans')
++        if (!data || !Array.isArray(data.plans)) {
++          this.runtimePlansError = true
++          return
++        }
++        this.runtimePlans = data.plans
++        this.runtimePlansError = false
++        this.runtimePlansLoaded = true
++      } catch (e) {
++        if (e?.response?.status === 404) {
++          this.runtimePlans = []
++          this.runtimePlansError = false
++          this.runtimePlansLoaded = true
++          return
++        }
++        this.runtimePlansError = true
++      }
+     },
+ 
+     async fetchBreakdown(subscriptionId) {
+diff --git a/src/frontend/src/utils/subscriptionPressureTile.js b/src/frontend/src/utils/subscriptionPressureTile.js
+index 379f1d8fb..ba49765d1 100644
+--- a/src/frontend/src/utils/subscriptionPressureTile.js
++++ b/src/frontend/src/utils/subscriptionPressureTile.js
+@@ -19,6 +19,7 @@ import {
+   providerWarnsNearLimit,
+   usageSourceLabel,
+ } from './subscriptionPressure'
++import { formatCompactAge } from './timestamps'
+ 
+ /**
+  * Row tracks the tile renders. `InfoTile`'s body is `overflow: hidden` and
+@@ -504,6 +505,226 @@ export function rowTooltip(sub, usage, now = Date.now()) {
+   return lines.join('\n')
+ }
+ 
++// ── Runtime plans (Codex) ────────────────────────────────────────────────────
++//
++// A plan that is configured on the host rather than registered as a Claude
++// subscription: the agents on the Codex runtime share one ChatGPT login, so no
++// `subscriptions` row exists to drive a tile row. The backend sends one `Plan`
++// per such login; these functions turn it into the SAME row shape the Claude
++// rows use, so both kinds share one sort, one row cap and one overflow count.
++
++/** Mark shown before the name: which provider the limit belongs to. */
++const MARK_CLAUDE = 'anthropic'
++
++/** `unknown_reason` → the short phrase the row's meta slot carries. */
++const UNKNOWN_META = {
++  no_reading: 'no reading yet',
++  agents_unreachable: 'agents unreachable',
++  reset_since_reading: 'reset since last reading',
++}
++
++/** `auth_status` values that mean the shared login cannot be used. */
++function planAuthBroken(plan) {
++  return plan.auth_status === 'expired' || plan.auth_status === 'missing'
++}
++
++/**
++ * The plan's limit windows in the shape `windowReadings` returns, so the same
++ * bars render. Labels come from the payload (the provider decides which windows
++ * exist). Returns `null`, never `[]` or zeroes, when there is no reading: a bar
++ * at 0% is a claim of headroom the payload does not make.
++ */
++export function runtimePlanWindows(plan) {
++  const out = []
++  for (const w of Array.isArray(plan?.windows) ? plan.windows : []) {
++    if (!w || w.used_percent == null || !Number.isFinite(Number(w.used_percent))) continue
++    const pct = Math.round(Number(w.used_percent))
++    const minutes = Number(w.window_minutes)
++    out.push({
++      label: w.label || (Number.isFinite(minutes) && minutes > 0 ? `${Math.round(minutes / 60)}h` : '?'),
++      pct,
++      fill: barWidthPct(pct),
++      level: utilizationLevel(pct),
++      resetsAt: w.resets_at || null,
++    })
++  }
++  return out.length ? out : null
++}
++
++/**
++ * Severity for a plan, in the order that keeps the claims honest:
++ * a dead login first (it blocks every agent on the plan, and the quota number
++ * says nothing about that), then "no reading", then the same limit/near bands
++ * the Claude rows use.
++ */
++export function runtimePlanSeverity(plan, windows = runtimePlanWindows(plan)) {
++  if (planAuthBroken(plan)) return 'auth'
++  if (!windows) return 'unknown'
++  if (windows.some((w) => w.pct >= 100)) return 'crit'
++  if (windows.some((w) => w.pct >= UTILIZATION_HIGH_PCT)) return 'warn'
++  return 'ok'
++}
++
++/** Age of the reading, e.g. "read 12m ago"; `null` when the plan has none. */
++function readAge(plan, now) {
++  const t = Date.parse(plan?.observed_at)
++  if (!Number.isFinite(t)) return null
++  // Under a minute (or a browser clock behind the server) is "just now", never
++  // "read now ago" or a negative age.
++  if (now - t < 60_000) return 'just now'
++  return `${formatCompactAge(now - t)} ago`
++}
++
++function planTypeLabel(plan) {
++  const t = typeof plan?.plan_type === 'string' ? plan.plan_type.trim() : ''
++  return t ? t.charAt(0).toUpperCase() + t.slice(1) : null
++}
++
++function planAgents(plan) {
++  return Array.isArray(plan?.agents) ? plan.agents.filter((a) => typeof a === 'string' && a) : []
++}
++
++function agentCountText(plan) {
++  const n = planAgents(plan).length
++  return `${n} agent${n === 1 ? '' : 's'}`
++}
++
++/** The window whose clock to show: the fullest one that carries a reset. */
++function planBindingWindow(windows) {
++  const withReset = (windows || []).filter((w) => w.resetsAt && formatResetTime(w.resetsAt))
++  if (!withReset.length) return null
++  return withReset.reduce((a, b) => (b.pct > a.pct ? b : a))
++}
++
++/** "resets 14:05", "reset due" once the instant has passed, or `null`. */
++function planResetText(windows, now) {
++  const win = planBindingWindow(windows)
++  if (!win) return null
++  const t = Date.parse(win.resetsAt)
++  return Number.isFinite(t) && t <= now ? 'reset due' : `resets ${formatResetTime(win.resetsAt)}`
++}
++
++/** Why there is no number, in the words the meta slot / chip text uses. */
++export function runtimePlanMeta(plan, severity) {
++  if (severity === 'auth') return plan.auth_status === 'missing' ? 'login missing' : 'login expired'
++  if (severity === 'unknown') return UNKNOWN_META[plan.unknown_reason] || UNKNOWN_META.no_reading
++  return severity
++}
++
++/** Auth sentence for the tooltip / card, or `null` when the login is usable. */
++export function runtimePlanAuthLine(plan) {
++  if (plan?.auth_status === 'expired') {
++    return 'The shared ChatGPT login has expired — the host refresher must renew it'
++  }
++  if (plan?.auth_status === 'missing') return 'No shared ChatGPT login is mounted'
++  return null
++}
++
++/** The sentence that says what the number is, and what it leaves out. */
++function planReadingLine(plan, now) {
++  const age = readAge(plan, now)
++  if (!age) return null
++  const who = plan.observed_by ? `${plan.observed_by}'s last Codex turn` : 'the last Codex turn'
++  return `Reading from ${who}, ${age} — usage by anything else on this plan since then is not included`
++}
++
++function runtimePlanTooltip(plan, windows, severity, now) {
++  const lines = [plan.name || 'Codex plan']
++  for (const w of windows || []) {
++    const reset = formatResetTime(w.resetsAt)
++    lines.push(`${w.pct}% of the ${w.label} limit used` + (reset ? ` · resets ${reset}` : ''))
++  }
++  if (!windows) lines.push(`No usage reading: ${runtimePlanMeta(plan, 'unknown')}`)
++  const reading = planReadingLine(plan, now)
++  if (reading) lines.push(reading)
++  const agents = planAgents(plan)
++  lines.push(agents.length ? `Agents: ${agents.join(', ')}` : 'No agents visible')
++  const auth = runtimePlanAuthLine(plan)
++  if (auth) lines.push(auth)
++  return lines.join('\n')
++}
++
++/**
++ * One runtime plan as a tile row. Same fields as a Claude row (`mark` tells the
++ * template which provider logo goes before the name).
++ */
++export function runtimePlanRow(plan, now = Date.now()) {
++  const windows = runtimePlanWindows(plan)
++  const severity = runtimePlanSeverity(plan, windows)
++  const nearing = severity === 'warn'
++  // Same rule as Claude rows: a reset time is only worth the space under pressure.
++  const reset = showsReset(severity, windows, nearing) ? planResetText(windows, now) : null
++  const utilization = windows ? Math.max(...windows.map((w) => w.pct)) : null
++
++  const meta = runtimePlanMeta(plan, severity)
++  const age = readAge(plan, now)
++  const parts = [
++    planTypeLabel(plan),
++    agentCountText(plan),
++    age ? `read ${age}` : null,
++  ].filter(Boolean)
++  // With bars on the row the meta slot is not rendered, so a dead login says so
++  // on the second line instead.
++  if (severity === 'auth' && windows) parts.unshift(meta)
++  const sub = reset ? `${reset} · ${parts.join(' · ')}` : parts.join(' · ')
++
++  return {
++    key: `runtime:${plan.id}`,
++    id: `runtime:${plan.id}`,
++    to: SUBSCRIPTION_SETTINGS_ROUTE,
++    name: plan.name || 'Codex plan',
++    mark: plan.provider === 'openai' ? 'openai' : null,
++    severity,
++    warnReason: severity === 'warn' ? 'utilization' : null,
++    windows,
++    utilization,
++    events: 0,
++    reset,
++    primary: plan.name || 'Codex plan',
++    meta,
++    sub,
++    title: runtimePlanTooltip(plan, windows, severity, now),
++  }
++}
++
++/**
++ * Display model for a Settings card: the same decisions as the tile row, laid
++ * out for a wider surface (every reset time, the agent list, the reading's age).
++ */
++export function runtimePlanCard(plan, now = Date.now()) {
++  const row = runtimePlanRow(plan, now)
++  const chip = { auth: 'auth', crit: 'limit', warn: 'near', unknown: 'no reading', ok: 'ok' }[row.severity]
++  const age = readAge(plan, now)
++  return {
++    id: plan.id,
++    name: row.name,
++    mark: row.mark,
++    severity: row.severity,
++    chip,
++    planType: planTypeLabel(plan),
++    windows: (row.windows || []).map((w) => ({
++      ...w,
++      resetText: formatResetTime(w.resetsAt),
++    })),
++    noReadingText: row.windows ? null : runtimePlanMeta(plan, 'unknown'),
++    observed: age
++      ? `Read ${age}${plan.observed_by ? ` from ${plan.observed_by}'s last Codex turn` : ''}`
++      : null,
++    agents: planAgents(plan),
++    authLine: runtimePlanAuthLine(plan),
++  }
++}
++
++/** Sort comparator shared by every row kind — one total order for the tile. */
++function compareRows(a, b) {
++  const rank = (RANK[b.severity] ?? 0) - (RANK[a.severity] ?? 0)
++  if (rank !== 0) return rank
++  if (b.events !== a.events) return b.events - a.events
++  const util = (b.utilization ?? -1) - (a.utilization ?? -1)
++  if (util !== 0) return util
++  return String(a.name).localeCompare(String(b.name))
++}
++
+ /** Settings → Integrations. The ONLY surface where a subscription is acted on. */
+ export const SUBSCRIPTION_SETTINGS_ROUTE = { name: 'Settings', query: { tab: 'integrations' } }
+ 
+@@ -526,6 +747,9 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+   const now = options.now == null ? Date.now() : options.now
+   const list = Array.isArray(subscriptions) ? subscriptions : []
+   const usageMap = usageBySub || {}
++  const plans = Array.isArray(options.runtimePlans)
++    ? options.runtimePlans.filter((p) => p && typeof p === 'object' && p.id)
++    : []
+ 
+   const built = list.map((sub) => {
+     const usage = usageMap[sub.id]
+@@ -568,6 +792,7 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+       utilization,
+       events: rateLimitEventCount(usage),
+       reset,
++      mark: MARK_CLAUDE,
+       primary: sub.name,
+       // Rendered only when `windows` is null — the percentages are the reading.
+       meta,
+@@ -576,21 +801,20 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+     }
+   })
+ 
++  // Claude and runtime-plan rows share ONE order, ONE cap and ONE overflow
++  // count: two lists capped separately could each show rows the other's more
++  // pressured neighbours should have displaced.
++  for (const plan of plans) built.push(runtimePlanRow(plan, now))
++
+   // Total order: severity, then 429 volume, then how full the window is, then
+   // name. A partial comparator would let equal-severity rows reorder between
+   // polls, which reads as the board flickering.
+-  built.sort((a, b) => {
+-    const rank = (RANK[b.severity] ?? 0) - (RANK[a.severity] ?? 0)
+-    if (rank !== 0) return rank
+-    if (b.events !== a.events) return b.events - a.events
+-    const util = (b.utilization ?? -1) - (a.utilization ?? -1)
+-    if (util !== 0) return util
+-    return String(a.name).localeCompare(String(b.name))
+-  })
++  built.sort(compareRows)
+ 
++  const unit = plans.length ? 'plan' : 'subscription'
+   const totalRows = built.length
+   if (totalRows <= maxRows) {
+-    return { rows: built, visibleRows: totalRows, totalRows, hiddenRows: 0 }
++    return { rows: built, visibleRows: totalRows, totalRows, hiddenRows: 0, unit }
+   }
+   // Keep one track for the overflow link so the hidden rows are reachable
+   // rather than merely counted.
+@@ -612,10 +836,10 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+     overflow: true,
+     primary: `+${hiddenRows} more`,
+     meta: '',
+-    sub: 'Open Settings → Integrations to see every subscription',
+-    title: `${hiddenRows} more subscription${hiddenRows === 1 ? '' : 's'} not shown`,
++    sub: `Open Settings → Integrations to see every ${unit}`,
++    title: `${hiddenRows} more ${unit}${hiddenRows === 1 ? '' : 's'} not shown`,
+   })
+-  return { rows: shown, visibleRows, totalRows, hiddenRows }
++  return { rows: shown, visibleRows, totalRows, hiddenRows, unit }
+ }
+ 
+ /**
+@@ -633,14 +857,48 @@ export function subscriptionPressureTileState({ loaded, error, totalRows }) {
+   return 'ready'
+ }
+ 
++/**
++ * Fold the two reads (Claude roster, runtime plans) into the one `loaded` /
++ * `error` / `stale` triple the tile state machine takes.
++ *
++ * Rows already on screen need only one of the reads to have landed, so one
++ * failing never blanks the other. "Nothing configured" is a claim about BOTH
++ * sources, so the empty state needs both to have succeeded — a plans read that
++ * failed must not let an empty roster say there is nothing here.
++ */
++export function subscriptionPressureLoadState({
++  listLoaded, listError, plansLoaded, plansError, totalRows,
++}) {
++  const loaded = totalRows > 0 ? !!(listLoaded || plansLoaded) : !!(listLoaded && plansLoaded)
++  const error = !!(listError || plansError)
++  return { loaded, error, stale: loaded && error }
++}
++
+ /**
+  * Header stamp. Discloses the overflow — the only signal that rows exist beyond
+  * the ones rendered, since they are clipped without a trace.
+  */
+-export function subscriptionTileStamp({ visibleRows, totalRows, stale }) {
++export function subscriptionTileStamp({ visibleRows, totalRows, stale, unit = 'subscription' }) {
+   if (!totalRows) return ''
+   const base = totalRows > visibleRows
+     ? `${visibleRows} of ${totalRows}`
+-    : `${totalRows} subscription${totalRows === 1 ? '' : 's'}`
++    : `${totalRows} ${unit}${totalRows === 1 ? '' : 's'}`
+   return stale ? `${base} · stale` : base
+ }
++
++/** Stamp tooltip: what the count covers, plus the staleness disclosure. */
++export function subscriptionTileStampTitle({ visibleRows, totalRows, stale, unit = 'subscription' }) {
++  const parts = []
++  if (totalRows > visibleRows) {
++    parts.push(
++      `${visibleRows} of ${totalRows} ${unit}s shown — most pressured first. `
++      + 'Open Settings → Integrations for the full list.',
++    )
++  } else if (unit === 'plan') {
++    parts.push('Every registered Claude subscription, and each plan configured on the host for other runtimes.')
++  } else {
++    parts.push('Every registered Claude subscription.')
++  }
++  if (stale) parts.push('The last refresh failed — showing the previous reading.')
++  return parts.join(' ')
++}
+diff --git a/src/frontend/tests/unit/subscriptionPressureTile.spec.js b/src/frontend/tests/unit/subscriptionPressureTile.spec.js
+index d960dc358..5954f0b25 100644
+--- a/src/frontend/tests/unit/subscriptionPressureTile.spec.js
++++ b/src/frontend/tests/unit/subscriptionPressureTile.spec.js
+@@ -20,6 +20,10 @@ import {
+   rateLimitEventCount,
+   rowTooltip,
+   subscriptionPressureRows,
++  subscriptionPressureLoadState,
++  runtimePlanRow,
++  runtimePlanCard,
++  subscriptionTileStampTitle,
+   subscriptionPressureTileState,
+   subscriptionSeverity,
+   subscriptionTileStamp,
+@@ -804,3 +808,277 @@ describe('#2396 provider warning tier', () => {
+     expect(resetText(u)).toBeTruthy()
+   })
+ })
++
++// ── Runtime plans (Codex) ────────────────────────────────────────────────────
++
++const NOW = Date.parse('2026-12-08T15:52:00Z')
++const iso = (offsetMs) => new Date(NOW + offsetMs).toISOString()
++const H = 3_600_000
++
++function plan(o = {}) {
++  return {
++    id: 'codex-shared',
++    provider: 'openai',
++    runtime: 'codex',
++    name: 'ChatGPT Pro (Codex)',
++    plan_type: 'pro',
++    agents: ['agent-a'],
++    auth_status: 'ok',
++    windows: [
++      { label: '5h', window_minutes: 300, used_percent: 12, resets_at: iso(2 * H) },
++      { label: '7d', window_minutes: 10080, used_percent: 41, resets_at: iso(72 * H) },
++    ],
++    observed_at: iso(-12 * 60_000),
++    observed_by: 'agent-a',
++    unknown_reason: null,
++    ...o,
++  }
++}
++
++describe('runtimePlanRow — severity', () => {
++  it('ok: shows both windows in the Claude row shape, no chip reason', () => {
++    const row = runtimePlanRow(plan(), NOW)
++    expect(row.key).toBe('runtime:codex-shared')
++    expect(row.severity).toBe('ok')
++    expect(row.warnReason).toBeNull()
++    expect(row.mark).toBe('openai')
++    expect(row.windows).toEqual([
++      { label: '5h', pct: 12, fill: 12, level: 'ok', resetsAt: iso(2 * H) },
++      { label: '7d', pct: 41, fill: 41, level: 'ok', resetsAt: iso(72 * H) },
++    ])
++    expect(row.utilization).toBe(41)
++    expect(row.reset).toBeNull()
++    expect(row.to).toEqual(SUBSCRIPTION_SETTINGS_ROUTE)
++    expect(row.events).toBe(0)
++  })
++
++  it('near: a window at the high band is warn / utilization, and shows its reset', () => {
++    const row = runtimePlanRow(plan({
++      windows: [{ label: '7d', window_minutes: 10080, used_percent: UTILIZATION_HIGH_PCT, resets_at: iso(5 * H) }],
++    }), NOW)
++    expect(row.severity).toBe('warn')
++    expect(row.warnReason).toBe('utilization')
++    expect(row.reset).toMatch(/^resets /)
++    expect(row.sub.startsWith(row.reset)).toBe(true)
++  })
++
++  it('just under the band stays ok', () => {
++    const row = runtimePlanRow(plan({
++      windows: [{ label: '7d', window_minutes: 10080, used_percent: 84, resets_at: iso(H) }],
++    }), NOW)
++    expect(row.severity).toBe('ok')
++    expect(row.reset).toBeNull()
++  })
++
++  it('crit: any window at 100% or more is a limit, fill clamped, number not', () => {
++    const row = runtimePlanRow(plan({
++      windows: [
++        { label: '5h', window_minutes: 300, used_percent: 100, resets_at: iso(H) },
++        { label: '7d', window_minutes: 10080, used_percent: 137, resets_at: iso(H) },
++      ],
++    }), NOW)
++    expect(row.severity).toBe('crit')
++    expect(row.windows[1]).toMatchObject({ pct: 137, fill: 100 })
++    expect(row.reset).toMatch(/^resets /)
++  })
++
++  it('auth: an expired login outranks a full window and names the cause', () => {
++    const row = runtimePlanRow(plan({
++      auth_status: 'expired',
++      windows: [{ label: '5h', window_minutes: 300, used_percent: 100, resets_at: iso(H) }],
++    }), NOW)
++    expect(row.severity).toBe('auth')
++    expect(row.meta).toBe('login expired')
++    expect(row.sub).toContain('login expired')
++    expect(row.title).toContain('The shared ChatGPT login has expired — the host refresher must renew it')
++  })
++
++  it('auth: a missing login says nothing is mounted, and shows no bars when there is no reading', () => {
++    const row = runtimePlanRow(plan({ auth_status: 'missing', windows: [], observed_at: null, observed_by: null }), NOW)
++    expect(row.severity).toBe('auth')
++    expect(row.windows).toBeNull()
++    expect(row.meta).toBe('login missing')
++    expect(row.title).toContain('No shared ChatGPT login is mounted')
++  })
++
++  it.each([
++    ['no_reading', 'no reading yet'],
++    ['agents_unreachable', 'agents unreachable'],
++    ['reset_since_reading', 'reset since last reading'],
++    [null, 'no reading yet'],
++  ])('unknown (%s): no percentage, no bars, says why', (reason, text) => {
++    const row = runtimePlanRow(plan({ windows: [], unknown_reason: reason, observed_at: null, observed_by: null }), NOW)
++    expect(row.severity).toBe('unknown')
++    expect(row.windows).toBeNull()
++    expect(row.utilization).toBeNull()
++    expect(row.meta).toBe(text)
++    expect(JSON.stringify([row.meta, row.sub, row.title])).not.toMatch(/\d+%/)
++  })
++
++  it('a payload whose only windows are unusable is unknown, never a 0% bar', () => {
++    const row = runtimePlanRow(plan({ windows: [{ label: '5h', used_percent: null }, null] }), NOW)
++    expect(row.severity).toBe('unknown')
++    expect(row.windows).toBeNull()
++  })
++
++  it('names a window from its length when the label is absent', () => {
++    const row = runtimePlanRow(plan({ windows: [{ window_minutes: 300, used_percent: 5 }] }), NOW)
++    expect(row.windows[0].label).toBe('5h')
++  })
++})
++
++describe('runtimePlanRow — text', () => {
++  it('sub line: plan type, agent count, age of the reading', () => {
++    expect(runtimePlanRow(plan(), NOW).sub).toBe('Pro · 1 agent · read 12m ago')
++    expect(runtimePlanRow(plan({ agents: ['a', 'b'], plan_type: null }), NOW).sub).toBe('2 agents · read 12m ago')
++  })
++
++  it('a reading under a minute old is "just now", and a future one never goes negative', () => {
++    expect(runtimePlanRow(plan({ observed_at: iso(-5_000) }), NOW).sub).toContain('read just now')
++    expect(runtimePlanRow(plan({ observed_at: iso(60_000) }), NOW).sub).toContain('read just now')
++  })
++
++  it('tooltip carries the name, each window, the provenance caveat and the agents', () => {
++    const t = runtimePlanRow(plan({ agents: ['agent-a', 'agent-b'] }), NOW).title.split('\n')
++    expect(t[0]).toBe('ChatGPT Pro (Codex)')
++    expect(t[1]).toMatch(/^12% of the 5h limit used · resets /)
++    expect(t[2]).toMatch(/^41% of the 7d limit used · resets /)
++    expect(t).toContain(
++      "Reading from agent-a's last Codex turn, 12m ago — usage by anything else on this plan since then is not included",
++    )
++    expect(t).toContain('Agents: agent-a, agent-b')
++    expect(t.some((l) => /login/.test(l))).toBe(false)
++  })
++
++  it('a reset already in the past reads "reset due", not a future time', () => {
++    const row = runtimePlanRow(plan({
++      windows: [{ label: '5h', window_minutes: 300, used_percent: 100, resets_at: iso(-H) }],
++    }), NOW)
++    expect(row.reset).toBe('reset due')
++  })
++})
++
++describe('subscriptionPressureRows — Claude and runtime plans together', () => {
++  const subs = [{ id: 's1', name: 'Max A' }, { id: 's2', name: 'Max B' }]
++  const claudeOk = { s1: fresh(10), s2: fresh(20) }
++
++  it('sorts both kinds in ONE order: a crit plan outranks an ok Claude row', () => {
++    const crit = plan({ windows: [{ label: '7d', window_minutes: 10080, used_percent: 100, resets_at: iso(H) }] })
++    const { rows } = subscriptionPressureRows(subs, claudeOk, { runtimePlans: [crit], now: NOW })
++    expect(rows.map((r) => r.id)).toEqual(['runtime:codex-shared', 's2', 's1'])
++  })
++
++  it('an ok plan sorts among ok Claude rows by fullness', () => {
++    const { rows } = subscriptionPressureRows(subs, claudeOk, { runtimePlans: [plan()], now: NOW })
++    expect(rows.map((r) => r.id)).toEqual(['runtime:codex-shared', 's2', 's1'])
++  })
++
++  it('every Claude row carries the Anthropic mark, the plan the OpenAI one', () => {
++    const { rows } = subscriptionPressureRows(subs, claudeOk, { runtimePlans: [plan()], now: NOW })
++    expect(rows.filter((r) => r.id.startsWith('s')).every((r) => r.mark === 'anthropic')).toBe(true)
++    expect(rows.find((r) => r.id === 'runtime:codex-shared').mark).toBe('openai')
++  })
++
++  it('shares one row cap and one overflow count', () => {
++    const many = Array.from({ length: SUBSCRIPTION_TILE_MAX_ROWS + 1 }, (_, i) => ({ id: `c${i}`, name: `C${i}` }))
++    const m = subscriptionPressureRows(many, {}, { runtimePlans: [plan()], now: NOW })
++    const total = many.length + 1
++    expect(m.totalRows).toBe(total)
++    expect(m.visibleRows).toBe(SUBSCRIPTION_TILE_MAX_ROWS - 1)
++    expect(m.hiddenRows).toBe(total - m.visibleRows)
++    expect(m.rows).toHaveLength(SUBSCRIPTION_TILE_MAX_ROWS)
++    const overflow = m.rows[m.rows.length - 1]
++    expect(overflow.overflow).toBe(true)
++    expect(overflow.primary).toBe(`+${m.hiddenRows} more`)
++    expect(overflow.title).toBe(`${m.hiddenRows} more plans not shown`)
++    expect(overflow.mark).toBeUndefined()
++  })
++
++  it('a plan alone is a row; with none, output matches the Claude-only call', () => {
++    const only = subscriptionPressureRows([], {}, { runtimePlans: [plan()], now: NOW })
++    expect(only.totalRows).toBe(1)
++    const a = subscriptionPressureRows(subs, claudeOk, { now: NOW })
++    const b = subscriptionPressureRows(subs, claudeOk, { runtimePlans: [], now: NOW })
++    expect(b).toEqual(a)
++    expect(a.unit).toBe('subscription')
++  })
++
++  it('ignores malformed plan entries', () => {
++    const m = subscriptionPressureRows([], {}, { runtimePlans: [null, {}, 'x', plan()], now: NOW })
++    expect(m.totalRows).toBe(1)
++  })
++})
++
++describe('tile state and stamp with two sources', () => {
++  const base = { listLoaded: true, listError: false, plansLoaded: true, plansError: false, totalRows: 0 }
++  const state = (o) => {
++    const l = subscriptionPressureLoadState({ ...base, ...o })
++    return subscriptionPressureTileState({ loaded: l.loaded, error: l.error, totalRows: o.totalRows ?? 0 })
++  }
++
++  it('empty only when there are no subscriptions AND no plans, both reads succeeded', () => {
++    expect(state({})).toBe('empty')
++    expect(state({ totalRows: 1 })).toBe('ready')
++  })
++
++  it('a failed plans read never produces the empty state', () => {
++    expect(state({ plansLoaded: false, plansError: true })).toBe('error')
++  })
++
++  it('a failed roster never produces the empty state', () => {
++    expect(state({ listLoaded: false, listError: true })).toBe('error')
++  })
++
++  it('rows from one source stay on screen when the other fails, disclosed as stale', () => {
++    const l = subscriptionPressureLoadState({ ...base, listLoaded: false, listError: true, totalRows: 1 })
++    expect(l).toEqual({ loaded: true, error: true, stale: true })
++  })
++
++  it('is loading before anything has landed', () => {
++    expect(state({ listLoaded: false, plansLoaded: false })).toBe('loading')
++  })
++
++  it('stamp says plans once a plan is present, subscriptions otherwise', () => {
++    expect(subscriptionTileStamp({ visibleRows: 2, totalRows: 2, unit: 'plan' })).toBe('2 plans')
++    expect(subscriptionTileStamp({ visibleRows: 1, totalRows: 1, unit: 'plan' })).toBe('1 plan')
++    expect(subscriptionTileStamp({ visibleRows: 2, totalRows: 2 })).toBe('2 subscriptions')
++    expect(subscriptionTileStamp({ visibleRows: 3, totalRows: 6, unit: 'plan' })).toBe('3 of 6')
++  })
++
++  it('stamp title no longer claims every row is a Claude subscription once plans are present', () => {
++    const t = subscriptionTileStampTitle({ visibleRows: 2, totalRows: 2, unit: 'plan' })
++    expect(t).not.toBe('Every registered Claude subscription.')
++    expect(t).toContain('configured on the host')
++    expect(subscriptionTileStampTitle({ visibleRows: 1, totalRows: 1 })).toBe('Every registered Claude subscription.')
++    expect(subscriptionTileStampTitle({ visibleRows: 3, totalRows: 6, unit: 'plan', stale: true }))
++      .toContain('3 of 6 plans shown')
++  })
++})
++
++describe('runtimePlanCard (Settings)', () => {
++  it('lays out windows with reset times, reading provenance, agents and no auth line', () => {
++    const c = runtimePlanCard(plan({ agents: ['agent-a', 'agent-b'] }), NOW)
++    expect(c.chip).toBe('ok')
++    expect(c.planType).toBe('Pro')
++    expect(c.windows.map((w) => w.label)).toEqual(['5h', '7d'])
++    expect(c.windows.every((w) => w.resetText)).toBe(true)
++    expect(c.observed).toBe("Read 12m ago from agent-a's last Codex turn")
++    expect(c.agents).toEqual(['agent-a', 'agent-b'])
++    expect(c.authLine).toBeNull()
++    expect(c.noReadingText).toBeNull()
++  })
++
++  it('chips follow the same severity as the tile', () => {
++    expect(runtimePlanCard(plan({ auth_status: 'expired' }), NOW).chip).toBe('auth')
++    expect(runtimePlanCard(plan({ windows: [{ label: '5h', used_percent: 100 }] }), NOW).chip).toBe('limit')
++    expect(runtimePlanCard(plan({ windows: [{ label: '5h', used_percent: 90 }] }), NOW).chip).toBe('near')
++  })
++
++  it('no reading: no windows and a stated reason, never zeroes', () => {
++    const c = runtimePlanCard(plan({ windows: [], unknown_reason: 'agents_unreachable', observed_at: null }), NOW)
++    expect(c.chip).toBe('no reading')
++    expect(c.windows).toEqual([])
++    expect(c.noReadingText).toBe('agents unreachable')
++    expect(c.observed).toBeNull()
++  })
++})
+diff --git a/src/frontend/tests/unit/subscriptionsPressureStore.spec.js b/src/frontend/tests/unit/subscriptionsPressureStore.spec.js
+index 0910b3b80..61ab11188 100644
+--- a/src/frontend/tests/unit/subscriptionsPressureStore.spec.js
++++ b/src/frontend/tests/unit/subscriptionsPressureStore.spec.js
+@@ -33,8 +33,11 @@ const SUBS = [
+ ]
+ 
+ /** Route the mocked client per URL. */
+-function route({ list, usage }) {
++function route({ list, usage, plans = { plans: [] } }) {
+   api.get.mockImplementation((url) => {
++    if (url === '/api/subscriptions/runtime-plans') {
++      return plans instanceof Error ? Promise.reject(plans) : Promise.resolve({ data: plans })
++    }
+     if (url === '/api/subscriptions') {
+       return list instanceof Error ? Promise.reject(list) : Promise.resolve({ data: list })
+     }
+@@ -102,7 +105,8 @@ describe('fetchPressureData — a fault is never an empty fleet', () => {
+     const store = useSubscriptionsStore()
+     await store.fetchPressureData()
+ 
+-    expect(api.get).toHaveBeenCalledTimes(1)
++    // Only the roster read: no per-subscription usage request was made.
++    expect(api.get.mock.calls.filter(([url]) => url.endsWith('/usage'))).toHaveLength(0)
+   })
+ })
+ 
+@@ -166,6 +170,94 @@ describe('fetchPressureData — degradation keeps the last good reading', () =>
+     // tile show "No subscriptions configured".
+     expect(store.listLoaded).toBe(true)
+     expect(store.listError).toBe(false)
+-    expect(api.get).toHaveBeenCalledTimes(1)
++    expect(api.get.mock.calls.filter(([url]) => url.endsWith('/usage'))).toHaveLength(0)
++  })
++})
++
++const CODEX = { id: 'codex-shared', provider: 'openai', runtime: 'codex', name: 'ChatGPT Pro (Codex)', agents: ['agent-a'] }
++
++describe('fetchPressureData — runtime plans ride along with the roster', () => {
++  it('fetches the plans in the same cycle as the list', async () => {
++    route({ list: SUBS, usage: {}, plans: { plans: [CODEX] } })
++    const store = useSubscriptionsStore()
++    await store.fetchPressureData()
++
++    expect(store.runtimePlans).toEqual([CODEX])
++    expect(store.runtimePlansLoaded).toBe(true)
++    expect(store.runtimePlansError).toBe(false)
++    expect(store.subscriptions).toHaveLength(2)
++  })
++
++  it('starts the plans read without waiting for the roster', async () => {
++    let releaseList
++    api.get.mockImplementation((url) => {
++      if (url === '/api/subscriptions') return new Promise((r) => { releaseList = () => r({ data: [] }) })
++      return Promise.resolve({ data: { plans: [] } })
++    })
++    const store = useSubscriptionsStore()
++    const pending = store.fetchPressureData()
++    await Promise.resolve()
++
++    expect(api.get.mock.calls.map(([u]) => u)).toContain('/api/subscriptions/runtime-plans')
++    releaseList()
++    await pending
++  })
++
++  it('treats a 404 (older backend) as no plans and no error', async () => {
++    const err = Object.assign(new Error('not found'), { response: { status: 404 } })
++    route({ list: SUBS, usage: {}, plans: err })
++    const store = useSubscriptionsStore()
++    await store.fetchPressureData()
++
++    expect(store.runtimePlans).toEqual([])
++    expect(store.runtimePlansLoaded).toBe(true)
++    expect(store.runtimePlansError).toBe(false)
++  })
++
++  it('a body not shaped {plans: [...]} is an error and keeps the last good plans', async () => {
++    route({ list: SUBS, usage: {}, plans: { plans: [CODEX] } })
++    const store = useSubscriptionsStore()
++    await store.fetchPressureData()
++
++    for (const bad of [{ items: [] }, { plans: 'x' }, [], null]) {
++      route({ list: SUBS, usage: {}, plans: bad })
++      await store.fetchPressureData()
++      expect(store.runtimePlansError).toBe(true)
++      expect(store.runtimePlans).toEqual([CODEX])
++    }
++  })
++
++  it('a failing plans read does not blank the roster or its usage', async () => {
++    route({ list: SUBS, usage: { s1: { subscription_id: 's1', window_5h: {}, window_7d: {} } }, plans: new Error('500') })
++    const store = useSubscriptionsStore()
++    await store.fetchPressureData()
++
++    expect(store.runtimePlansError).toBe(true)
++    expect(store.runtimePlansLoaded).toBe(false)
++    expect(store.listLoaded).toBe(true)
++    expect(store.listError).toBe(false)
++    expect(store.subscriptions).toHaveLength(2)
++    expect(store.usageBySub.s1.subscription_id).toBe('s1')
++  })
++
++  it('a failing roster does not blank the plans', async () => {
++    route({ list: new Error('down'), plans: { plans: [CODEX] } })
++    const store = useSubscriptionsStore()
++    await store.fetchPressureData()
++
++    expect(store.listError).toBe(true)
++    expect(store.runtimePlans).toEqual([CODEX])
++    expect(store.runtimePlansLoaded).toBe(true)
++  })
++
++  it('clears the plans error once a poll succeeds again', async () => {
++    route({ list: SUBS, usage: {}, plans: new Error('x') })
++    const store = useSubscriptionsStore()
++    await store.fetchPressureData()
++    expect(store.runtimePlansError).toBe(true)
++
++    route({ list: SUBS, usage: {}, plans: { plans: [] } })
++    await store.fetchPressureData()
++    expect(store.runtimePlansError).toBe(false)
+   })
+ })
+diff --git a/tests/unit/test_codex_usage_reader.py b/tests/unit/test_codex_usage_reader.py
+new file mode 100644
+index 000000000..e86c9005e
+--- /dev/null
++++ b/tests/unit/test_codex_usage_reader.py
+@@ -0,0 +1,204 @@
++"""The agent-side reader behind `GET /api/codex/usage`.
++
++It turns the Codex CLI's session logs into the plan reading the
++"Subscription pressure" views show for a Codex agent on a ChatGPT plan, and
++reports the login's mode and expiry without ever returning a token.
++"""
++from __future__ import annotations
++
++import base64
++import json
++import os
++import time
++from pathlib import Path
++
++import pytest
++from agent_server.services import codex_usage
++
++
++def _event(ts, primary=None, secondary=None, plan_type="pro", kind="token_count"):
++    limits = {"plan_type": plan_type}
++    if primary is not None:
++        limits["primary"] = primary
++    if secondary is not None:
++        limits["secondary"] = secondary
++    return json.dumps({
++        "timestamp": ts,
++        "type": "event_msg",
++        "payload": {"type": kind, "info": None, "rate_limits": limits},
++    })
++
++
++def _session(home: Path, name: str, lines, mtime=None) -> Path:
++    day = home / "sessions" / "2026" / "12" / "08"
++    day.mkdir(parents=True, exist_ok=True)
++    path = day / f"rollout-{name}.jsonl"
++    path.write_text("\n".join(lines) + "\n")
++    if mtime is not None:
++        os.utime(path, (mtime, mtime))
++    return path
++
++
++def _jwt(claims: dict) -> str:
++    def enc(obj):
++        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
++    return f"{enc({'alg': 'none'})}.{enc(claims)}.c2lnbmF0dXJl"
++
++
++P5 = {"used_percent": 12.5, "window_minutes": 300, "resets_at": 1796760000}
++W7 = {"used_percent": 41, "window_minutes": 10080, "resets_at": 1797044400}
++
++
++def test_reads_both_windows_and_plan_type_from_the_last_token_count(tmp_path):
++    _session(tmp_path, "a", [
++        _event("2026-12-08T15:00:00.000Z", {**P5, "used_percent": 3}, W7),
++        json.dumps({"timestamp": "2026-12-08T15:01:00Z", "type": "response_item", "payload": {}}),
++        _event("2026-12-08T15:40:12.000Z", P5, W7),
++    ])
++    reading = codex_usage.latest_reading(str(tmp_path))
++    assert reading == {
++        "observed_at": "2026-12-08T15:40:12Z",
++        "plan_type": "pro",
++        "windows": [
++            {"used_percent": 12.5, "window_minutes": 300, "resets_at": "2026-12-08T20:00:00Z"},
++            {"used_percent": 41.0, "window_minutes": 10080, "resets_at": "2026-12-12T03:00:00Z"},
++        ],
++    }
++
++
++def test_older_cli_resets_in_seconds_resolves_against_the_event_time(tmp_path):
++    _session(tmp_path, "a", [
++        _event("2026-12-08T15:00:00Z", {"used_percent": 50, "window_minutes": 300, "resets_in_seconds": 3600}),
++    ])
++    reading = codex_usage.latest_reading(str(tmp_path))
++    assert reading["windows"][0]["resets_at"] == "2026-12-08T16:00:00Z"
++
++
++def test_no_sessions_is_no_reading_not_zero(tmp_path):
++    assert codex_usage.latest_reading(str(tmp_path)) is None
++    (tmp_path / "sessions").mkdir()
++    _session(tmp_path, "a", [_event("2026-12-08T15:00:00Z", kind="agent_message")])
++    assert codex_usage.latest_reading(str(tmp_path)) is None
++
++
++def test_a_null_rate_limits_block_is_skipped(tmp_path):
++    line = json.dumps({"timestamp": "2026-12-08T15:00:00Z", "type": "event_msg",
++                       "payload": {"type": "token_count", "rate_limits": None}})
++    _session(tmp_path, "a", [_event("2026-12-08T14:00:00Z", P5), line])
++    assert codex_usage.latest_reading(str(tmp_path))["observed_at"] == "2026-12-08T14:00:00Z"
++
++
++def test_newest_reading_wins_across_files_and_a_failed_newest_turn_falls_back(tmp_path):
++    now = time.time()
++    _session(tmp_path, "old", [_event("2026-12-08T10:00:00Z", {**P5, "used_percent": 1})], mtime=now - 600)
++    _session(tmp_path, "mid", [_event("2026-12-08T12:00:00Z", {**P5, "used_percent": 7})], mtime=now - 300)
++    # The newest file is a turn that failed before any model call: no block.
++    _session(tmp_path, "new", ['{"type":"session_meta"}'], mtime=now)
++    reading = codex_usage.latest_reading(str(tmp_path))
++    assert reading["windows"][0]["used_percent"] == 7.0
++
++
++@pytest.mark.parametrize("bad", [
++    {"used_percent": "12"}, {"used_percent": -1}, {"used_percent": True},
++    {"used_percent": float("nan")}, {}, "x", None,
++])
++def test_malformed_windows_are_dropped(tmp_path, bad):
++    _session(tmp_path, "a", [_event("2026-12-08T15:00:00Z", bad, W7)])
++    reading = codex_usage.latest_reading(str(tmp_path))
++    assert [w["window_minutes"] for w in reading["windows"]] == [10080]
++
++
++def test_garbage_lines_never_raise(tmp_path):
++    _session(tmp_path, "a", ["not json", "[1,2]", '{"type":"event_msg","payload":"x"}',
++                             '{"rate_limits": 1}', _event("2026-12-08T15:00:00Z", P5)])
++    assert codex_usage.latest_reading(str(tmp_path))["windows"][0]["used_percent"] == 12.5
++
++
++def test_symlinked_session_file_is_not_followed(tmp_path):
++    outside = tmp_path / "outside.jsonl"
++    outside.write_text(_event("2026-12-08T15:00:00Z", P5) + "\n")
++    day = tmp_path / "home" / "sessions" / "2026" / "12" / "08"
++    day.mkdir(parents=True)
++    (day / "rollout-link.jsonl").symlink_to(outside)
++    assert codex_usage.latest_reading(str(tmp_path / "home")) is None
++
++
++def test_symlinked_sessions_dir_is_not_followed(tmp_path):
++    real = tmp_path / "real"
++    _session(real, "a", [_event("2026-12-08T15:00:00Z", P5)])
++    home = tmp_path / "home"
++    home.mkdir()
++    (home / "sessions").symlink_to(real / "sessions")
++    assert codex_usage.latest_reading(str(home)) is None
++
++
++def test_only_the_tail_of_a_large_file_is_read(tmp_path, monkeypatch):
++    monkeypatch.setattr(codex_usage, "_TAIL_BYTES", 4096)
++    filler = ['{"type":"response_item","payload":{"text":"' + "x" * 200 + '"}}'] * 100
++    _session(tmp_path, "a", [_event("2026-12-08T09:00:00Z", P5)] + filler)
++    # The block sits before the tail: not found, and not a partial-line crash.
++    assert codex_usage.latest_reading(str(tmp_path)) is None
++    _session(tmp_path, "b", filler + [_event("2026-12-08T15:00:00Z", P5)])
++    assert codex_usage.latest_reading(str(tmp_path))["observed_at"] == "2026-12-08T15:00:00Z"
++
++
++def test_auth_reports_mode_expiry_and_plan_without_any_token(tmp_path):
++    access = _jwt({"exp": 1796766000, "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"}})
++    id_token = _jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}})
++    shared = tmp_path / "shared-auth.json"
++    shared.write_text(json.dumps({"tokens": {"access_token": access, "id_token": id_token,
++                                             "refresh_token": "", "account_id": "acct"}}))
++    out = codex_usage.auth_state(str(tmp_path / "home"), str(shared))
++    assert out == {"mode": "chatgpt", "access_expires_at": "2026-12-08T21:40:00Z",
++                   "plan_type": "pro", "shared": True}
++    flat = json.dumps(codex_usage.usage_report(str(tmp_path / "home"), str(shared)))
++    assert access not in flat and id_token not in flat and "acct" not in flat
++
++
++def test_auth_falls_back_to_the_agents_own_file_and_reports_api_key_and_missing(tmp_path):
++    home = tmp_path / "home"
++    home.mkdir()
++    missing_shared = str(tmp_path / "none.json")
++    assert codex_usage.auth_state(str(home), missing_shared)["mode"] == "missing"
++    (home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-not-a-real-key"}))
++    out = codex_usage.auth_state(str(home), missing_shared)
++    assert out["mode"] == "api_key" and out["shared"] is False
++    assert "sk-not" not in json.dumps(out)
++    (home / "auth.json").write_text("{broken")
++    assert codex_usage.auth_state(str(home), missing_shared)["mode"] == "unreadable"
++
++
++def test_unparseable_access_token_still_counts_as_a_plan_login(tmp_path):
++    shared = tmp_path / "a.json"
++    shared.write_text(json.dumps({"tokens": {"access_token": "opaque"}}))
++    out = codex_usage.auth_state(str(tmp_path), str(shared))
++    assert out["mode"] == "chatgpt" and out["access_expires_at"] is None
++
++
++def test_endpoint_answers_null_on_a_non_codex_agent(monkeypatch):
++    import asyncio
++    from agent_server.routers import codex_usage as route
++
++    monkeypatch.setenv("AGENT_RUNTIME", "claude-code")
++    assert asyncio.run(route.get_codex_usage()) == {"runtime": "claude-code", "reading": None, "auth": None}
++
++
++def test_endpoint_reads_codex_home_on_a_codex_agent(monkeypatch, tmp_path):
++    import asyncio
++    from agent_server.routers import codex_usage as route
++
++    _session(tmp_path, "a", [_event("2026-12-08T15:00:00Z", P5)])
++    monkeypatch.setenv("AGENT_RUNTIME", "Codex")
++    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
++    monkeypatch.setattr(route, "usage_report",
++                        lambda home: codex_usage.usage_report(home, str(tmp_path / "no-shared.json")))
++    body = asyncio.run(route.get_codex_usage())
++    assert body["runtime"] == "codex"
++    assert body["reading"]["windows"][0]["used_percent"] == 12.5
++    assert body["auth"]["mode"] == "missing"
++
++
++def test_route_is_mounted_on_the_agent_server():
++    from agent_server.main import app
++
++    assert "/api/codex/usage" in {getattr(r, "path", None) for r in app.routes}
+diff --git a/tests/unit/test_runtime_plans.py b/tests/unit/test_runtime_plans.py
+new file mode 100644
+index 000000000..61ca41dbe
+--- /dev/null
++++ b/tests/unit/test_runtime_plans.py
+@@ -0,0 +1,319 @@
++"""`GET /api/subscriptions/runtime-plans`: the shared Codex ChatGPT plan as a
++read-only plan row beside the Claude subscriptions.
++
++Pinned here: the freshest agent reading wins, no reading is never 0%, a
++rolled window is dropped, the login's state maps to the auth chip, Docker's
++mount decides who is on the plan, a caller sees only agents in reach, and one
++slow or failing agent never fails the plan.
++"""
++from __future__ import annotations
++
++import asyncio
++from datetime import datetime, timezone
++from types import SimpleNamespace
++
++import pytest
++
++import services.runtime_plan_service as rps
++
++NOW = datetime(2026, 12, 8, 16, 0, tzinfo=timezone.utc)
++
++
++def _report(observed_at, windows, plan_type="pro", auth=None):
++    return {
++        "runtime": "codex",
++        "reading": {"observed_at": observed_at, "plan_type": plan_type, "windows": windows},
++        "auth": auth if auth is not None else {
++            "mode": "chatgpt", "access_expires_at": "2026-12-08T22:00:00Z", "plan_type": plan_type,
++        },
++    }
++
++
++W5 = {"used_percent": 12.5, "window_minutes": 300, "resets_at": "2026-12-08T20:00:00Z"}
++W7 = {"used_percent": 41.0, "window_minutes": 10080, "resets_at": "2026-12-12T03:00:00Z"}
++
++
++def test_freshest_reading_wins_and_windows_are_labelled():
++    plan = rps.build_codex_plan(
++        {"agent-a": True, "agent-b": True},
++        {
++            "agent-a": _report("2026-12-08T15:00:00Z", [{**W7, "used_percent": 30}, {**W5, "used_percent": 5}]),
++            "agent-b": _report("2026-12-08T15:40:00Z", [W7, W5]),
++        },
++        now=NOW,
++    )
++    assert plan.name == "ChatGPT Pro (Codex)"
++    assert plan.provider == "openai" and plan.runtime == "codex" and plan.id == "codex-shared"
++    assert plan.agents == ["agent-a", "agent-b"]
++    assert plan.observed_by == "agent-b" and plan.observed_at == "2026-12-08T15:40:00Z"
++    assert [(w.label, w.used_percent) for w in plan.windows] == [("5h", 12.5), ("7d", 41.0)]
++    assert plan.auth_status == "ok" and plan.unknown_reason is None
++
++
++def test_no_reading_is_empty_windows_with_a_reason_never_zero():
++    plan = rps.build_codex_plan(
++        {"agent-a": True},
++        {"agent-a": {"runtime": "codex", "reading": None,
++                     "auth": {"mode": "chatgpt", "access_expires_at": None, "plan_type": "plus"}}},
++        now=NOW,
++    )
++    assert plan.windows == [] and plan.unknown_reason == "no_reading"
++    # The plan type still comes through from the login's own claim.
++    assert plan.name == "ChatGPT Plus (Codex)"
++    assert plan.auth_status == "ok"
++
++
++def test_agents_unreachable_when_none_answered():
++    plan = rps.build_codex_plan({"agent-a": False}, {}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "agents_unreachable"
++    assert plan.auth_status == "unknown"
++    assert plan.name == "ChatGPT plan (Codex)"
++
++
++def test_configured_with_no_agents_is_no_reading():
++    plan = rps.build_codex_plan({}, {}, now=NOW)
++    assert plan.agents == [] and plan.unknown_reason == "no_reading"
++
++
++def test_a_rolled_window_is_dropped_and_all_rolled_says_reset_since_reading():
++    rolled5 = {**W5, "resets_at": "2026-12-08T15:30:00Z"}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T11:00:00Z", [rolled5, W7])}, now=NOW)
++    assert [w.label for w in plan.windows] == ["7d"]
++    rolled7 = {**W7, "resets_at": "2026-12-08T12:00:00Z"}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T11:00:00Z", [rolled5, rolled7])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "reset_since_reading"
++
++
++@pytest.mark.parametrize("auths,expected", [
++    ([{"mode": "chatgpt", "access_expires_at": "2026-12-08T15:00:00Z"}], "expired"),
++    ([{"mode": "chatgpt", "access_expires_at": "2026-12-08T15:00:00Z"},
++      {"mode": "chatgpt", "access_expires_at": "2026-12-08T18:00:00Z"}], "ok"),
++    ([{"mode": "missing"}], "missing"),
++    ([{"mode": "unreadable"}], "missing"),
++    ([{"mode": "chatgpt", "access_expires_at": None}], "ok"),
++    ([], "unknown"),
++])
++def test_auth_status(auths, expected):
++    reports = [{"auth": a} for a in auths]
++    assert rps.auth_status(reports, NOW) == expected
++
++
++@pytest.mark.parametrize("minutes,label", [(300, "5h"), (10080, "7d"), (60, "1h"), (90, "90m"), (None, "primary")])
++def test_window_label(minutes, label):
++    assert rps.window_label(minutes, "primary") == label
++
++
++def test_bad_window_values_are_dropped():
++    windows = [{"used_percent": "5"}, {"used_percent": None}, {"used_percent": -2}, "x", W7]
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:00:00Z", windows)}, now=NOW)
++    assert [w.label for w in plan.windows] == ["7d"]
++
++
++def test_visible_plan_cuts_agents_to_reach_and_hides_a_plan_with_none():
++    plan = rps.build_codex_plan(
++        {"agent-a": True, "agent-b": True},
++        {"agent-b": _report("2026-12-08T15:40:00Z", [W5])},
++        now=NOW,
++    )
++    assert rps.visible_plan(plan, None) is plan
++    mine = rps.visible_plan(plan, {"agent-a"})
++    assert mine.agents == ["agent-a"]
++    assert mine.observed_by is None  # another owner's agent is not named
++    assert mine.windows == plan.windows
++    assert rps.visible_plan(plan, {"someone-else"}) is None
++    assert rps.visible_plan(None, None) is None
++
++
++def test_payload_carries_no_credential_or_path_fields():
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:00:00Z", [W5])}, now=NOW)
++    assert set(plan.model_dump()) == {
++        "id", "provider", "runtime", "name", "plan_type", "agents", "auth_status",
++        "windows", "observed_at", "observed_by", "unknown_reason",
++    }
++
++
++# --- collection: Docker + agent reads -----------------------------------------
++
++
++@pytest.fixture
++def fresh_cache():
++    rps._reset_cache_for_tests()
++    yield
++    rps._reset_cache_for_tests()
++
++
++def _patch_docker(monkeypatch, agents):
++    import services.docker_service as ds
++    monkeypatch.setattr(ds, "codex_shared_auth_agents", lambda: agents)
++
++
++def test_no_plan_when_shared_auth_is_unused(monkeypatch, fresh_cache):
++    _patch_docker(monkeypatch, {})
++    monkeypatch.delenv("CODEX_SHARED_AUTH_DIR", raising=False)
++    assert asyncio.run(rps.codex_plan()) is None
++
++
++def test_configured_dir_shows_the_plan_even_with_no_agents(monkeypatch, fresh_cache):
++    _patch_docker(monkeypatch, {})
++    monkeypatch.setenv("CODEX_SHARED_AUTH_DIR", "/srv/codex-auth/agent")
++    plan = asyncio.run(rps.codex_plan())
++    assert plan is not None and plan.agents == [] and plan.unknown_reason == "no_reading"
++
++
++def test_only_running_agents_are_asked_and_one_failure_does_not_fail_the_plan(monkeypatch, fresh_cache):
++    _patch_docker(monkeypatch, {"up-ok": True, "up-broken": True, "stopped": False})
++    asked = []
++
++    async def fake_read(name):
++        asked.append(name)
++        if name == "up-broken":
++            return None
++        return _report("2026-12-08T15:40:00Z", [W7])
++
++    monkeypatch.setattr(rps, "_read_agent", fake_read)
++    plan = asyncio.run(rps.codex_plan())
++    assert sorted(asked) == ["up-broken", "up-ok"]
++    assert plan.agents == ["stopped", "up-broken", "up-ok"]
++    assert plan.observed_by == "up-ok"
++
++
++def test_unreadable_docker_is_treated_as_no_agents(monkeypatch, fresh_cache):
++    _patch_docker(monkeypatch, None)
++    monkeypatch.setenv("CODEX_SHARED_AUTH_DIR", "/srv/codex-auth/agent")
++    plan = asyncio.run(rps.codex_plan())
++    assert plan.agents == []
++
++
++def test_answer_is_cached_across_callers(monkeypatch, fresh_cache):
++    calls = []
++
++    def agents():
++        calls.append(1)
++        return {"a": False}
++
++    import services.docker_service as ds
++    monkeypatch.setattr(ds, "codex_shared_auth_agents", agents)
++
++    async def twice():
++        return await asyncio.gather(rps.codex_plan(), rps.codex_plan(), rps.codex_plan())
++
++    asyncio.run(twice())
++    assert len(calls) == 1
++
++
++def test_read_agent_rejects_non_codex_and_error_answers(monkeypatch):
++    import services.agent_client as ac
++
++    class Resp:
++        def __init__(self, code, body):
++            self.status_code, self._body = code, body
++
++        def json(self):
++            return self._body
++
++    answers = {
++        "codex": Resp(200, {"runtime": "codex", "reading": None, "auth": None}),
++        "claude": Resp(200, {"runtime": "claude-code", "reading": None, "auth": None}),
++        "err": Resp(500, {}),
++        "notdict": Resp(200, [1]),
++    }
++
++    class Client:
++        def __init__(self, name):
++            self.name = name
++
++        async def get(self, path, timeout=None):
++            assert path == "/api/codex/usage"
++            if self.name == "raise":
++                raise RuntimeError("unreachable")
++            return answers[self.name]
++
++    monkeypatch.setattr(ac, "get_agent_client", lambda name: Client(name))
++    assert asyncio.run(rps._read_agent("codex"))["runtime"] == "codex"
++    for name in ("claude", "err", "notdict", "raise"):
++        assert asyncio.run(rps._read_agent(name)) is None
++
++
++# --- Docker helper -----------------------------------------------------------
++
++
++def test_docker_helper_selects_codex_agents_with_the_shared_mount(monkeypatch):
++    import services.docker_service as ds
++
++    def c(name, runtime, mounts, state="running"):
++        return SimpleNamespace(attrs={
++            "Names": [f"/agent-{name}"],
++            "Labels": {"trinity.agent-runtime": runtime} if runtime else {},
++            "Mounts": [{"Destination": m} for m in mounts],
++            "State": state,
++        })
++
++    containers = [
++        c("on-plan", "codex", ["/home/developer", ds.CODEX_SHARED_AUTH_MOUNT]),
++        c("stopped", "Codex", [ds.CODEX_SHARED_AUTH_MOUNT], state="exited"),
++        c("api-key", "codex", ["/home/developer"]),
++        c("claude", "claude-code", [ds.CODEX_SHARED_AUTH_MOUNT]),
++        c("nolabel", None, [ds.CODEX_SHARED_AUTH_MOUNT]),
++    ]
++    seen = {}
++
++    class Containers:
++        def list(self, **kwargs):
++            seen.update(kwargs)
++            return containers
++
++    monkeypatch.setattr(ds, "docker_client", SimpleNamespace(containers=Containers()))
++    assert ds.codex_shared_auth_agents() == {"on-plan": True, "stopped": False}
++    assert seen["sparse"] is True and seen["all"] is True
++
++
++def test_docker_helper_tristate(monkeypatch):
++    import services.docker_service as ds
++
++    monkeypatch.setattr(ds, "docker_client", None)
++    assert ds.codex_shared_auth_agents() is None
++
++    class Boom:
++        def list(self, **kwargs):
++            raise RuntimeError("daemon down")
++
++    monkeypatch.setattr(ds, "docker_client", SimpleNamespace(containers=Boom()))
++    assert ds.codex_shared_auth_agents() is None
++
++
++def test_mount_point_matches_the_runtime_switch():
++    import services.docker_service as ds
++    from routers import agent_config
++
++    assert ds.CODEX_SHARED_AUTH_MOUNT == agent_config.CODEX_AUTH_MOUNT
++
++
++# --- route ------------------------------------------------------------------
++
++
++def test_route_is_registered_before_the_subscription_id_catch_all():
++    from routers.subscriptions import router
++
++    paths = [r.path for r in router.routes if "GET" in getattr(r, "methods", set())]
++    assert "/api/subscriptions/runtime-plans" in paths
++    assert paths.index("/api/subscriptions/runtime-plans") < paths.index("/api/subscriptions/{subscription_id}")
++
++
++def test_route_wraps_the_plan_with_the_callers_reach(monkeypatch):
++    import services.agent_service.helpers as helpers
++    from routers import subscriptions
++
++    plan = rps.build_codex_plan({"agent-a": True, "agent-b": True},
++                                {"agent-a": _report("2026-12-08T15:40:00Z", [W5])}, now=NOW)
++
++    async def fake_plan():
++        return plan
++
++    monkeypatch.setattr(rps, "codex_plan", fake_plan)
++    monkeypatch.setattr(helpers, "visible_agent_names", lambda user: {"agent-b"})
++    body = asyncio.run(subscriptions.list_runtime_plans(current_user=SimpleNamespace()))
++    assert [p.agents for p in body.plans] == [["agent-b"]]
++
++    monkeypatch.setattr(helpers, "visible_agent_names", lambda user: set())
++    body = asyncio.run(subscriptions.list_runtime_plans(current_user=SimpleNamespace()))
++    assert body.plans == []
+-- 
+2.39.5
+
