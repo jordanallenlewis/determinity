@@ -27,6 +27,11 @@
    "title": "One host-side refresher owns the shared Codex login"
   },
   {
+   "file": "0030-runtime-plans-subscription-pressure.patch",
+   "upstream_status": "draft",
+   "title": "Subscription pressure shows the shared Codex ChatGPT plan"
+  },
+  {
    "file": "0200-g1a-drag-release-cancel.patch",
    "upstream_status": "draft",
    "title": "A grid drag ends cleanly when the browser takes the release away"
