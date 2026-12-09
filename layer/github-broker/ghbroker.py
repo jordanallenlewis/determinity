@@ -57,6 +57,8 @@ GATE_SEGMENTS = ("statuses", "check-runs", "check-suites")
 POLICY_KEYS = {"protected_branches", "merge_gate_repos", "merge_label", "hold_label", "hourly_budget", "agents",
                "extra_message_patterns", "_comment"}
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# A request Host the broker may copy into a Link header it sends back: name[:port], nothing else.
+HOST_RE = re.compile(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?")
 # Issue, pull request, comment, review and reaction numbers on write routes. GitHub reads only the leading
 # digits of a number segment (pulls/7abc/merge is the merge of PR 7), so every rule that names a number
 # would miss such a spelling; writes whose number segment is not exactly this are refused (400).
@@ -595,9 +597,7 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         for k, v in resp.getheaders():
             if k.lower() in FORWARD_RESPONSE_HEADERS:
-                if k.lower() == "link" and host:  # keep pagination inside the broker
-                    v = v.replace(srv.cfg["api_base"], "http://%s/gh" % host)
-                self.send_header(k, v)
+                self.send_header(k, response_header_value(k, v, srv.cfg["api_base"], host))
         chunked = resp.getheader("Content-Length") is None
         if chunked:
             self.send_header("Connection", "close")
@@ -612,6 +612,16 @@ class Handler(BaseHTTPRequestHandler):
         conn.close()
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = handle_any
+
+
+def response_header_value(name, value, api_base, host):
+    """The value the broker sends for a forwarded upstream header. A Link header's URLs are pointed back
+    at the broker (pagination stays inside it), but only when the request's Host is a plain name[:port]
+    (HOST_RE); any other Host leaves the link as GitHub sent it. CR and LF are dropped from every value,
+    so neither the caller's Host nor an upstream value can start a new response header line."""
+    if name.lower() == "link" and host and HOST_RE.fullmatch(host):
+        value = value.replace(api_base, "http://%s/gh" % host)
+    return value.replace("\r", "").replace("\n", "")
 
 
 class Broker(ThreadingHTTPServer):
