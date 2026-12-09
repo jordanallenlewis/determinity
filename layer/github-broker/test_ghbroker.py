@@ -116,6 +116,35 @@ class Rest(unittest.TestCase):
         self.assertEqual(g.decide_rest(POLICY, "agent-a", "POST", "/repos/OWNER/REPO/issues", b"{oops")[0], 400)
 
 
+class ResponseHeaders(unittest.TestCase):
+    API = "https://api.github.com"
+    LINK = '<https://api.github.com/repos/OWNER/REPO/pulls?page=2>; rel="next"'
+
+    def v(self, name, value, host):
+        return g.response_header_value(name, value, self.API, host)
+
+    def test_link_points_back_at_the_broker(self):
+        for host in ("172.28.0.1:8785", "localhost", "broker.lan:80"):
+            self.assertEqual(self.v("Link", self.LINK, host),
+                             '<http://%s/gh/repos/OWNER/REPO/pulls?page=2>; rel="next"' % host)
+
+    def test_unsafe_host_leaves_the_link_alone(self):
+        for host in ("", "a\r\nSet-Cookie: x=1", "a\r\n Set-Cookie: x=1", "evil.example/x", "u@h", "h:99999x", "a b"):
+            out = self.v("Link", self.LINK, host)
+            self.assertEqual(out, self.LINK, repr(host))
+
+    def test_no_value_can_start_a_header_line(self):
+        for value in ("a\r\nSet-Cookie: x=1", "a\nX: 1", "a\rX: 1"):
+            for name in ("Link", "ETag", "Content-Type"):
+                out = self.v(name, value, "localhost")
+                self.assertNotIn("\r", out)
+                self.assertNotIn("\n", out)
+
+    def test_other_headers_unchanged(self):
+        self.assertEqual(self.v("ETag", 'W/"abc"', "localhost"), 'W/"abc"')
+        self.assertEqual(self.v("X-RateLimit-Remaining", "4999", "localhost"), "4999")
+
+
 class Decide(unittest.TestCase):
     policy = POLICY
 
