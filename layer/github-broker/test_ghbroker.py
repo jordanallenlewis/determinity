@@ -145,6 +145,88 @@ class ResponseHeaders(unittest.TestCase):
         self.assertEqual(self.v("X-RateLimit-Remaining", "4999", "localhost"), "4999")
 
 
+class ForwardHeaders(unittest.TestCase):
+    """End to end: a real broker (not dry-run) forwards to a fake upstream that sends a Link header, so
+    forward() itself is what applies response_header_value to the request's Host."""
+
+    def setUp(self):
+        class Upstream(g.BaseHTTPRequestHandler):
+            def do_GET(self):
+                base = "http://localhost:%d" % self.server.server_address[1]
+                body = b"[]"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Link", '<%s/repos/OWNER/free/pulls?page=2>; rel="next"' % base)
+                self.send_header("X-Not-Forwarded", "1")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.up = g.ThreadingHTTPServer(("localhost", 0), Upstream)
+        threading.Thread(target=self.up.serve_forever, daemon=True).start()
+        self.api = "http://localhost:%d" % self.up.server_address[1]
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = self.tmp.name
+        tokens, pol, tok = (os.path.join(tmp, n) for n in ("tokens", "policy.json", "gh-token"))
+        with open(tokens, "w") as fh:
+            fh.write("%s  agent-a\n" % hashlib.sha256(b"tok").hexdigest())
+        with open(pol, "w") as fh:
+            json.dump({"merge_gate_repos": [], "agents": {"agent-a": {"OWNER/free": "read"}}}, fh)
+        with open(tok, "w") as fh:
+            fh.write("upstream-token\n")
+        cfg = {"tokens": tokens, "policy": pol, "token_file": tok, "disable": os.path.join(tmp, "off"),
+               "api_base": self.api, "git_base": self.api, "dry_run": False}
+        self.srv = g.Broker(("localhost", 0), cfg)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.link = '<%s/repos/OWNER/free/pulls?page=2>; rel="next"' % self.api
+
+    def tearDown(self):
+        for s in (self.srv, self.up):
+            s.shutdown()
+            s.server_close()
+        self.tmp.cleanup()
+
+    def raw(self, host_line):
+        """Send one GET with the Host line exactly as given; return (status line, [(name, value)])."""
+        import socket
+        req = ("GET /gh/repos/OWNER/free/pulls HTTP/1.1\r\n%s\r\nAuthorization: Bearer tok\r\n"
+               "Connection: close\r\n\r\n" % host_line).encode("latin-1")
+        with contextlib.redirect_stdout(io.StringIO()), \
+                socket.create_connection(("localhost", self.srv.server_address[1]), timeout=10) as s:
+            s.sendall(req)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        head = data.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+        return head[0], [tuple(x.strip() for x in line.split(":", 1)) for line in head[1:]]
+
+    def test_link_points_back_at_the_broker(self):
+        host = "localhost:%d" % self.srv.server_address[1]
+        status, hdrs = self.raw("Host: " + host)
+        self.assertIn(" 200 ", status)
+        self.assertIn(("Link", '<http://%s/gh/repos/OWNER/free/pulls?page=2>; rel="next"' % host), hdrs)
+        self.assertNotIn("X-Not-Forwarded", [k for k, _ in hdrs])
+
+    def test_unsafe_host_leaves_the_link_alone(self):
+        for host in ("evil.example/x", "u@h", "h:99999x"):
+            status, hdrs = self.raw("Host: " + host)
+            self.assertIn(" 200 ", status, host)
+            self.assertIn(("Link", self.link), hdrs, host)
+
+    def test_folded_host_cannot_add_a_header(self):
+        # obs-fold: the continuation line stays inside the Host value the handler reads
+        status, hdrs = self.raw("Host: a\r\n Set-Cookie: x=1")
+        self.assertIn(" 200 ", status)
+        self.assertNotIn("set-cookie", [k.lower() for k, _ in hdrs])
+        self.assertIn(("Link", self.link), hdrs)
+
+
 class Decide(unittest.TestCase):
     policy = POLICY
 
