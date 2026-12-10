@@ -198,7 +198,9 @@ class ForwardHeaders(unittest.TestCase):
                 socket.create_connection(("localhost", self.srv.server_address[1]), timeout=10) as s:
             s.sendall(req)
             data = b""
-            while b"\r\n\r\n" not in data:
+            # Read to EOF (the request sends Connection: close), so the broker's per-request log line is
+            # printed while stdout is still redirected instead of leaking into the test output.
+            while True:
                 chunk = s.recv(65536)
                 if not chunk:
                     break
@@ -219,8 +221,10 @@ class ForwardHeaders(unittest.TestCase):
             self.assertIn(" 200 ", status, host)
             self.assertIn(("Link", self.link), hdrs, host)
 
-    def test_folded_host_cannot_add_a_header(self):
-        # obs-fold: the continuation line stays inside the Host value the handler reads
+    def test_folded_host_is_rejected_and_adds_no_header(self):
+        # obs-fold: the continuation line stays inside the Host value the handler reads. HOST_RE rejects
+        # that value, so this covers the end-to-end path only; the CR/LF strip in response_header_value
+        # is never reached here and is covered by the ResponseHeaders unit tests.
         status, hdrs = self.raw("Host: a\r\n Set-Cookie: x=1")
         self.assertIn(" 200 ", status)
         self.assertNotIn("set-cookie", [k.lower() for k, _ in hdrs])
