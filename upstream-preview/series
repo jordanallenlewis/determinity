@@ -4,6 +4,7 @@
 0010-s1-stuck-threshold.patch
 0020-codex-runtime-switch.patch
 0021-codex-shared-auth-one-refresher.patch
+0030-runtime-plans-subscription-pressure.patch
 0200-g1a-drag-release-cancel.patch
 0210-g1b-drag-pan-zoom.patch
 0400-g2o-arrow-direction-opt-in.patch
