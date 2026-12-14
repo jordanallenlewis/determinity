@@ -53,8 +53,8 @@ shared Codex auth stays off.
  tests/unit/test_codex_model.py                | 123 +++
  tests/unit/test_codex_subscription_gate.py    | 172 ++++
  .../test_ent819_no_platform_links_in_home.py  |  52 +-
- tests/unit/test_runtime_switch.py             | 852 ++++++++++++++++++
- 25 files changed, 2786 insertions(+), 16 deletions(-)
+ tests/unit/test_runtime_switch.py             | 860 ++++++++++++++++++
+ 25 files changed, 2794 insertions(+), 16 deletions(-)
  create mode 100644 docker/base-image/agent_server/services/codex_guardrails.py
  create mode 100644 docker/base-image/hooks/codex-shim.py
  create mode 100644 tests/unit/test_codex_guardrails.py
@@ -2479,10 +2479,10 @@ index d087119e8..659769ba9 100644
  @pytest.mark.parametrize("planted,name", [
 diff --git a/tests/unit/test_runtime_switch.py b/tests/unit/test_runtime_switch.py
 new file mode 100644
-index 000000000..f203016f8
+index 000000000..b52967806
 --- /dev/null
 +++ b/tests/unit/test_runtime_switch.py
-@@ -0,0 +1,852 @@
+@@ -0,0 +1,860 @@
 +"""`PUT /api/agents/{name}/runtime`, the post-creation runtime switch.
 +
 +An agent's runtime is fixed at creation (`trinity.agent-runtime` label and
@@ -3310,8 +3310,16 @@ index 000000000..f203016f8
 +    monkeypatch.setattr(ac, "get_agent_container", lambda name: container)
 +    monkeypatch.setattr(ac, "assert_agent_owner", lambda *a, **k: None)
 +    stored = []
-+    monkeypatch.setattr(tool_access, "apply_guardrails_put",
-+                        lambda name, cleaned: stored.append(cleaned) or cleaned)
++
++    def _apply(name, cleaned, before_write=None):
++        # upstream #5217 added before_write: it is shown the row the save
++        # replaces (none stored here) and may refuse the save
++        if before_write is not None:
++            before_write({})
++        stored.append(cleaned)
++        return cleaned
++
++    monkeypatch.setattr(tool_access, "apply_guardrails_put", _apply)
 +    user = User(id=1, username="alice", email="alice@example.com", role="user")
 +    return asyncio.run(ac.set_agent_guardrails(AGENT, body, current_user=user)), stored
 +
