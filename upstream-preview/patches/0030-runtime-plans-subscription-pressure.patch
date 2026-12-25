@@ -28,9 +28,16 @@ the provider.
   their reach is on it, with the list cut to that reach. Registered before
   /{subscription_id}.
 - No reading is an empty windows list with a reason (no reading yet, agents
-  unreachable, reset since the last reading), never 0%. A window whose reset
-  time has passed is dropped. An expired or missing shared login is the auth
-  chip.
+  unreachable, reset since the last reading, reading time unknown), never 0%.
+  A window whose reset time has passed is dropped. An expired or missing
+  shared login is the auth chip.
+- Clock rules, so one bad timestamp cannot pin the row: a reading dated more
+  than 5 minutes ahead of the host clock is skipped on both sides (the agent
+  scans back to the line before it); an undated reading is never the plan's
+  state (reason undated_reading when nothing else is left); a reset more than
+  one window length after the reading or after now is dropped (31 days when
+  the window gives no length), and a window with no reset ends one window
+  length after its reading.
 - Frontend: the plan is a row in the tile, sorted, capped and counted with the
   Claude rows (same chips: auth, limit, near, ?), and a read-only "Other
   plans" card in Settings -> Subscriptions. Every row leads with its
@@ -39,34 +46,34 @@ the provider.
   other clients on the same plan after it are not counted. A failure of
   either read keeps the other's rows on screen.
 
-Tests: tests/unit/test_runtime_plans.py and test_codex_usage_reader.py (52),
+Tests: tests/unit/test_runtime_plans.py and test_codex_usage_reader.py (70),
 and the tile and store specs (about 51 more).
 ---
  docker/base-image/agent_server/main.py        |   2 +
  .../agent_server/routers/__init__.py          |   2 +
  .../agent_server/routers/codex_usage.py       |  39 ++
- .../agent_server/services/codex_usage.py      | 335 ++++++++++++++++++
+ .../agent_server/services/codex_usage.py      | 373 +++++++++++++++
  docs/memory/architecture/agent-runtime.md     |   2 +
  docs/memory/architecture/api-endpoints.md     |   1 +
  docs/memory/architecture/frontend.md          |   2 +-
- docs/memory/requirements/runtimes.md          |  31 ++
+ docs/memory/requirements/runtimes.md          |  36 ++
  .../credentials/subscription-credentials.md   |   6 +
  docs/user-docs/operations/dashboard.md        |   6 +-
  src/backend/models.py                         |  39 ++
  src/backend/routers/subscriptions.py          |  32 +-
- src/backend/services/docker_service.py        |  50 +++
- src/backend/services/runtime_plan_service.py  | 276 +++++++++++++++
- src/frontend/src/components/ProviderMark.vue  |  67 ++++
- .../settings/RuntimePlansSection.vue          | 107 ++++++
+ src/backend/services/docker_service.py        |  50 ++
+ src/backend/services/runtime_plan_service.py  | 329 +++++++++++++
+ src/frontend/src/components/ProviderMark.vue  |  67 +++
+ .../settings/RuntimePlansSection.vue          | 107 +++++
  .../settings/SubscriptionsPanel.vue           |   5 +
- .../tiles/SubscriptionPressureTile.vue        |  62 ++--
- src/frontend/src/stores/subscriptions.js      |  42 ++-
- .../src/utils/subscriptionPressureTile.js     | 286 ++++++++++++++-
- .../unit/subscriptionPressureTile.spec.js     | 278 +++++++++++++++
- .../unit/subscriptionsPressureStore.spec.js   |  98 ++++-
- tests/unit/test_codex_usage_reader.py         | 204 +++++++++++
- tests/unit/test_runtime_plans.py              | 319 +++++++++++++++++
- 24 files changed, 2247 insertions(+), 44 deletions(-)
+ .../tiles/SubscriptionPressureTile.vue        |  62 ++-
+ src/frontend/src/stores/subscriptions.js      |  42 +-
+ .../src/utils/subscriptionPressureTile.js     | 287 +++++++++++-
+ .../unit/subscriptionPressureTile.spec.js     | 279 +++++++++++
+ .../unit/subscriptionsPressureStore.spec.js   |  98 +++-
+ tests/unit/test_codex_usage_reader.py         | 260 +++++++++++
+ tests/unit/test_runtime_plans.py              | 434 ++++++++++++++++++
+ 24 files changed, 2516 insertions(+), 44 deletions(-)
  create mode 100644 docker/base-image/agent_server/routers/codex_usage.py
  create mode 100644 docker/base-image/agent_server/services/codex_usage.py
  create mode 100644 src/backend/services/runtime_plan_service.py
@@ -160,10 +167,10 @@ index 000000000..ec490dd71
 +    return {"runtime": "codex", **report}
 diff --git a/docker/base-image/agent_server/services/codex_usage.py b/docker/base-image/agent_server/services/codex_usage.py
 new file mode 100644
-index 000000000..58db76802
+index 000000000..3b7f1d047
 --- /dev/null
 +++ b/docker/base-image/agent_server/services/codex_usage.py
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,373 @@
 +"""
 +Codex plan usage, read from the agent's own Codex session logs.
 +
@@ -180,7 +187,11 @@ index 000000000..58db76802
 +                                 "plan_type": "pro"}}}
 +
 +This module finds the newest such block and reports it with the time it was
-+written. It also reports the state of the login the agent runs on (mode,
++written. A block dated later than now (beyond ``CLOCK_SKEW``) is skipped: a
++skewed clock or a corrupt line would otherwise win over every real reading
++until the clock caught up with it. A block with no usable timestamp is reported
++only when no dated one exists, with ``observed_at: None``, so the backend can
++show it as unknown rather than current. It also reports the state of the login the agent runs on (mode,
 +access-token expiry, plan type), decoded from the token CLAIMS only.
 +
 +What it never does:
@@ -199,7 +210,7 @@ index 000000000..58db76802
 +import logging
 +import os
 +import stat
-+from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
 +from typing import Any, Dict, List, Optional, Tuple
 +
 +logger = logging.getLogger(__name__)
@@ -217,6 +228,11 @@ index 000000000..58db76802
 +_MAX_ENTRIES = 20000
 +
 +_SHARED_AUTH_FILE = "/opt/trinity/codex-auth/auth.json"
++
++# How far ahead of this host's clock a reading's timestamp may be and still
++# count. The CLI writes it from the same container clock, so anything further
++# ahead is a corrupt or hand-edited line, not skew.
++CLOCK_SKEW = timedelta(minutes=5)
 +
 +
 +def _iso(dt: datetime) -> str:
@@ -348,17 +364,40 @@ index 000000000..58db76802
 +        os.close(fd)
 +
 +
-+def latest_reading_in_file(path: str) -> Optional[Dict[str, Any]]:
++def _dated(reading: Dict[str, Any], now: datetime) -> Optional[datetime]:
++    """The reading's time when it is usable: present and not ahead of ``now``."""
++    at = _parse_ts(reading.get("observed_at"))
++    if at is None or at > now + CLOCK_SKEW:
++        return None
++    return at
++
++
++def _is_future(reading: Dict[str, Any], now: datetime) -> bool:
++    at = _parse_ts(reading.get("observed_at"))
++    return at is not None and at > now + CLOCK_SKEW
++
++
++def latest_reading_in_file(path: str, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
++    """The file's last reading with a usable time; an undated one only if none.
++
++    A future-dated line is skipped and the scan goes on to the line before it.
++    """
++    now = now or datetime.now(timezone.utc)
 +    data = _read_tail(path)
 +    if not data:
 +        return None
++    undated: Optional[Dict[str, Any]] = None
 +    for raw in reversed(data.splitlines()):
 +        if b"rate_limits" not in raw:
 +            continue
 +        reading = parse_event_line(raw.decode("utf-8", errors="replace"))
-+        if reading is not None:
++        if reading is None or _is_future(reading, now):
++            continue
++        if _dated(reading, now) is not None:
 +            return reading
-+    return None
++        if undated is None:
++            undated = reading
++    return undated
 +
 +
 +def _session_files(sessions_dir: str) -> List[Tuple[float, str]]:
@@ -388,8 +427,14 @@ index 000000000..58db76802
 +    return found
 +
 +
-+def latest_reading(codex_home: str) -> Optional[Dict[str, Any]]:
-+    """The newest rate-limit reading in ``$CODEX_HOME/sessions``, or None."""
++def latest_reading(codex_home: str, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
++    """The newest rate-limit reading in ``$CODEX_HOME/sessions``, or None.
++
++    Newest by the reading's own time, which must not lie ahead of ``now``
++    (plus ``CLOCK_SKEW``). A reading with no time is returned only when no
++    dated one exists.
++    """
++    now = now or datetime.now(timezone.utc)
 +    sessions = os.path.join(codex_home, "sessions")
 +    try:
 +        st = os.lstat(sessions)
@@ -401,10 +446,10 @@ index 000000000..58db76802
 +    best: Optional[Dict[str, Any]] = None
 +    best_at: Optional[datetime] = None
 +    for _mtime, path in files:
-+        reading = latest_reading_in_file(path)
++        reading = latest_reading_in_file(path, now)
 +        if reading is None:
 +            continue
-+        at = _parse_ts(reading.get("observed_at"))
++        at = _dated(reading, now)
 +        if best is None or (at is not None and (best_at is None or at > best_at)):
 +            best, best_at = reading, at
 +    return best
@@ -513,14 +558,14 @@ index 5703dbf4f..2803760e7 100644
  
  **OpenCode** (`opencode_runtime.py`, Abilityai/lilu#257 — same per-runtime primitives as Codex, so `_drain_bounded` preserves siblings): `opencode run --format json --auto` → JSON lines (`step_start`/`step_finish`/`tool_use`/`text`/`reasoning`/`error`; `sessionID` on EVERY line, so capture never depends on one event type arriving). **There is no separate result line** — the response is the LAST step's concatenated `text` parts. Cost is **native** (`step_finish.cost`), so there is deliberately no pricing table (#2207); `tokens.input` excludes `tokens.cache.read`/`write` and `tokens.output` excludes `tokens.reasoning`, so the parser adds them back into `input_tokens` / `output_tokens`. **An empty final text is a FAILED turn (#520), and exit 0 is not proof**: `qwen3.6:27b` via Ollama answers in a non-standard `reasoning` field with `content: ""` while reporting success — empty+reasoning fails `reasoning_only` (500) and the reasoning is NOT promoted into the response, empty+tools is `"(Task completed)"` (Codex parity), empty+nothing fails `empty_response` (500). `opencode run` has **no system-prompt flag** (verified against the real `--help`), so the platform prompt travels via the `instructions:` config key in a **per-turn** `XDG_CONFIG_HOME` — per-turn because one shared config file would race across the parallel `/api/task` path — with the image's pre-seeded provider `node_modules` symlinked in (OpenCode otherwise installs providers from the live npm registry on every cold container). `-m` takes `provider/model`, shape-validated at both boundaries as a parity pair (`helpers.validate_runtime_model` / `validate_provider_model`) because the backend cannot import the base image. Error→HTTP matches Codex: auth→503, rate→429, generic→**500**, pipe-drop→**502**, timeout→504. **Trinity MCP reaches the session by TRANSLATION, not a second store** (step 2, `opencode_mcp.py`): `.mcp.json` stays the one store (Claude's, the Trinity injector's, credential injection's) and is mapped per turn onto OpenCode's `mcp:` key against the published v1.18.32 schema — `url` ⇒ `McpRemoteConfig` (`type: remote` + headers), `command` ⇒ `McpLocalConfig` (Claude's `command` + `args` collapse into OpenCode's single `command` **array**, `env` ⇒ `environment`). `url`, not `type`, is the discriminator: Claude makes `type` optional and Trinity's own template omits it on stdio entries. A second persistent copy was rejected precisely because a re-injected Trinity key would then reach one file and not the other. An unmappable entry is skipped with a named warning rather than emitted half-formed — OpenCode rejects a malformed `mcp` entry at config-parse time, killing a turn that had nothing to do with MCP — and a missing/corrupt `.mcp.json` degrades to "no MCP tools this turn". The per-turn config now holds the Trinity bearer token, so it is written **0600**. **OpenCode is a THIRD tool-naming scheme:** tools are `<server-id>_<tool>` (measured — a real `ollama/gemma4:12b` turn emitted `tool: "trinity_list_agents"`), so the backend's `_adapt_instructions_for_runtime` **rewrites** `mcp__trinity__` → `trinity_` for `opencode`; the Claude spelling and the Codex bare spelling are both unknown tools to it. **The custom-provider block is computed per turn, not baked at boot** (step 6, `opencode_provider.py`): OpenCode resolves models.dev providers itself but a local Ollama it does not, so `provider.ollama` (`@ai-sdk/openai-compatible` + `<OPENCODE_OLLAMA_BASE_URL>/v1` + the union of the turn's `-m`, `AGENT_RUNTIME_MODEL` and `OPENCODE_OLLAMA_MODELS`) is merged into the per-turn `opencode.json` — per turn because `.env` is re-read at every spawn (#1999) and a boot-baked block is stale from the operator's first change onward; an operator's own declaration wins on `npm`/`options` and has its models unioned, and an unset base URL emits no `provider` key at all so the Anthropic path is untouched. **A silent turn is a failed turn:** `step_start` is the FIRST stdout line and everything before it (config load, session create, the cold ripgrep fetch from github.com, the git/project walk, the provider's prefill) emits nothing, so a wedged turn produces zero bytes and would burn the whole execution timeout holding the chat lock — `OPENCODE_STALL_TIMEOUT_SEC` (default 300s, clamped to the turn timeout) kills the group and relaunches on a **fresh** session up to `OPENCODE_STALL_RETRIES` times (default **2** → 3 attempts, clamped 0–5), and zero bytes is 504, never a success, however many attempts it took. **The stall is host-dependent and unexplained** — 16/16 completions on one agent container against ~13% per attempt on the control plane, same binary/flags/provider/Ollama — so the retry count is a knob rather than a constant, the ceiling is the turn's OWN deadline (each attempt gets the time actually left; no retry starts under 90s, below the measured 59.3s worst-case silent window it could only delay the 504), and every relaunch plus the give-up detail carries the greppable `[OpenCode][STALL-RETRY]` marker while a recovered turn reports `metadata.stall_retries`. Without that field a flaky host is recorded as a plain success and reads as slow-but-fine; the empty-stdout-is-failure rule is deliberately not loosened to compensate. The settling instrument is the DGX agent container, which nobody has yet (Abilityai/lilu#257 F6, open). 300s is ~5x the worst measured silent window (7.2s–59.3s for byte-identical configs on a real DGX Ollama — the variance is the provider's model load, not OpenCode), because a watchdog that kills healthy turns is the worse failure.
 diff --git a/docs/memory/architecture/api-endpoints.md b/docs/memory/architecture/api-endpoints.md
-index 4bf83302b..0de88c39a 100644
+index 4bf83302b..bc709cdbe 100644
 --- a/docs/memory/architecture/api-endpoints.md
 +++ b/docs/memory/architecture/api-endpoints.md
 @@ -18,6 +18,7 @@
  | GET | `/api/agents/autonomy-status` | Autonomy status for all accessible agents |
  | GET | `/api/agents/sync-health` | Per-agent git sync health for dashboard dots (#389); carries the backend's `state` / `reason` / `recommendation` / `binding` / `freeze` (ent#706) |
  | GET | `/api/agents/subscription-pressure` | Batch subscription-pressure rows for dashboard badges (#471): per accessible agent (pure-DB `visible_agent_names`, ent#384 helper) — `auth_mode` (`AgentAuthStatus` vocabulary), `subscription_name`, `failure_events_24h` + its auth-kind slice `auth_failures_24h` (#2352), one-gate `rate_limited_now`, the probe's own `token_status` (`ok`|`invalid_token`|`rate_limited`|`error`), fresh `utilization_5h_pct`. Explicit `response_model`; registered before `/{agent_name}` (Invariant #4) |
-+| GET | `/api/subscriptions/runtime-plans` | Plans an agent runtime signs in with that are not registered Claude subscriptions: today the ChatGPT plan behind shared Codex auth (`CODEX_SHARED_AUTH_DIR`). Agents on it = Codex containers carrying the `/opt/trinity/codex-auth` mount (`docker_service.codex_shared_auth_agents`); usage = the freshest `rate_limits` reading their CLI wrote, read through each agent's `GET /api/codex/usage` (`services/runtime_plan_service.py`, 30 s cache). No reading → `windows: []` + `unknown_reason`, never 0%; a rolled window is dropped. Admin sees every agent; anyone else only agents in reach, and no plan when none. Read-only, `require_person`; registered before `/{subscription_id}` |
++| GET | `/api/subscriptions/runtime-plans` | Plans an agent runtime signs in with that are not registered Claude subscriptions: today the ChatGPT plan behind shared Codex auth (`CODEX_SHARED_AUTH_DIR`). Agents on it = Codex containers carrying the `/opt/trinity/codex-auth` mount (`docker_service.codex_shared_auth_agents`); usage = the freshest `rate_limits` reading their CLI wrote, read through each agent's `GET /api/codex/usage` (`services/runtime_plan_service.py`, 30 s cache). No reading → `windows: []` + `unknown_reason`, never 0%; a rolled window is dropped; a reading dated ahead of now (+5 min) or undated is never current (`undated_reading` when nothing else is left), and a reset more than one window length past the reading or now, or a window longer than 31 days, is dropped. Admin sees every agent; anyone else only agents in reach, and no plan when none. Read-only, `require_person`; registered before `/{subscription_id}` |
  | POST | `/api/agents` | Create agent. Accepts an optional `display_label` (ent#1640) — the human-facing name set at creation (normalized + named-error validated like `PUT /label`); omit/blank → renders under the slug. Accepts `import_intent: fork\|copy\|clone` for `github:` templates (ent#15 — copy = backend-materialized snapshot, no sync/row/PAT; see [github-import-intents.md](../feature-flows/github-import-intents.md)) and an `Idempotency-Key` header (Invariant #18, scope `agent_create:{user_id}`) |
  | POST | `/api/agents/deploy-local` | Deploy a packaged local agent (base64 tar.gz; `require_role("creator")`). #2060 integrity contract: embedded `.trinity-manifest.json` verified post-extract + post-copy (fail-closed `MANIFEST_DRIFT`/`MANIFEST_REQUIRED`), in-root symlinks preserved, caps carry observed+limit, evidence-bearing response (`verified`/counts/`compatibility_hard_count`), `Idempotency-Key` (scope `agent_deploy:{user_id}`) + per-base-name `agent:deploy_op:` lock, failed deploys compensate (residue removed, workspace volume reclaimed, stopped previous version restarted). See [local-agent-deploy.md](../feature-flows/local-agent-deploy.md) |
  | GET | `/api/agents/{name}` | Get agent details (incl. `kind` from the `trinity.kind` label, null = unknown — ent#1007) |
@@ -538,10 +583,10 @@ index ab2c2ea9a..364e7a0b6 100644
  **Dashboard List view (trinity-enterprise#260):** the third dashboard mode — the retired standalone Agents page (`views/Agents.vue`, deleted) consolidated into the chassis. `components/AgentListPanel.vue` is the page's row list extracted as a **props-driven panel**: `:agents` comes from the store-level `visibleAgents` computed in `stores/network.js` (server-side tag filter ∘ client-side owner filter ∘ the ent#261 type-to-filter query — the named **ent#261 seam**, now feeding all three panes including ReplayTimeline's `:agents` prop), `:available-tags` from the chassis `/api/tags` fetch. Rows read `tags`/`read_only_enabled`/`display_label` off the fleet payload — **both Agents-page N+1 mount loops were deleted, not migrated** (zero per-row HTTP; also more correct: the old per-agent read-only GET 404'd on stopped containers and was coerced to `false`). Run/Autonomy toggles rewired to networkStore actions (`isTogglingRunning` map; result-object `{success,error}` toasts); system rows hide the Run toggle (grid-tile guard adopted — stopping `trinity-system` stays on its detail page). agentsStore is composed in for exactly `sortBy` + `syncHealth`/`fetchSyncHealth` (60s visibility-aware refresh while mounted); the sort comparator is the pure `utils/agentSort.js::sortAgents` (system rows re-pinned first, #1642 display-name sort, zero-task tiebreak); `networkStore.fetchAgents` write-throughs the fleet to `agentsStore.agents` (#1643 tab titles; gated — a quick-tag-filtered fetch narrows the response server-side and never clobbers the full-fleet store; shallow copy, so rows are shared but the arrays aren't). Name/status filters persist under NEW `trinity-dashboard-list-filter-*` keys; tag/owner filtering migrated to the chassis quick-tag/owner controls (Clear-all clears both layers via a `clear-chassis-filters` emit). Chassis-level **Create Agent** button + modal (all modes); `/agents` is a query-preserving redirect to `/?view=list` — a one-shot, **non-persisting** intent the Dashboard applies via a route watch then strips (`setViewMode(mode, {persist:false})` skips only the localStorage write); NavBar's Agents entry removed (the Dashboard link inherits the agent-detail highlight). **One sizing context, and an honest name (#2358):** at `lg` the column header and every row are items of ONE CSS grid declared once on the list container (`grid-cols-subgrid`, ten tracks — the `CapacityMeter` joins as track 10 so header and rows share a right edge), edge insets are ordinary item margins rather than padding on a subgrid item, and the two off-row-1 items carry definite placement in BOTH axes (secondary line `row-start-2`, meter `col-start-10 row-start-1 row-span-2`) because sparse auto-placement would otherwise open an implicit third row; header and rows can no longer resolve `auto` tracks independently, which is what made the Controls/Success/Exec-Sched columns ragged row-to-row. The name cell renders the LABEL and the slug follows as selectable `<code>` on the row's existing always-rendered secondary line at all three breakpoints, resolved once through `utils/agentName.js::agentNameParts` (no `display_label ||` chains at call sites), so a labelled row is never taller than an unlabelled one; the name cell keeps only exception markers (SYSTEM/GHOST/Shared) while the #471 pressure badge and a **non-default-runtime** badge (`utils/agentRuntime.js::showsRuntimeBadgeInList` — a homogeneous fleet shows none) ride that secondary line in a fixed no-wrap order. **No new backend endpoints, zero backend changes.** See [dashboard-list-view.md](../feature-flows/dashboard-list-view.md).
  
 diff --git a/docs/memory/requirements/runtimes.md b/docs/memory/requirements/runtimes.md
-index 41556fdf3..adeebe2f9 100644
+index 41556fdf3..259c6dc20 100644
 --- a/docs/memory/requirements/runtimes.md
 +++ b/docs/memory/requirements/runtimes.md
-@@ -439,6 +439,37 @@ existing agent between `claude-code` and `codex` (`gemini-cli` refused for now).
+@@ -439,6 +439,42 @@ existing agent between `claude-code` and `codex` (`gemini-cli` refused for now).
  - **Undo:** the same call with `{"type": "claude-code"}`. Every switch is audited
    (`configuration` / `update_agent_runtime`).
  
@@ -564,8 +609,13 @@ index 41556fdf3..adeebe2f9 100644
 +  the agents carrying the shared-auth mount and shows the freshest
 +  (`GET /api/subscriptions/runtime-plans`). Nothing calls the provider.
 +- **Honesty:** no reading is "unknown" with a reason (no reading yet, agents
-+  unreachable, reset since the last reading), never 0%. A window whose reset
-+  time has passed is dropped. The reading's time and source agent are shown,
++  unreachable, reset since the last reading, reading time unknown), never 0%.
++  A window whose reset time has passed is dropped. A reading dated more than
++  5 minutes ahead of the host clock, or not dated at all, is never shown as
++  current (`undated_reading` when nothing else is left), and a reset more than
++  one window length after the reading or after now is dropped, as is a window
++  that says it is longer than 31 days (the longest assumed window, which also
++  bounds a window that gives no length). The reading's time and source agent are shown,
 +  since usage by other clients on the same plan after it is not included.
 +- **Auth chip:** from the shared login's access-token expiry (decoded claim,
 +  never the token): expired → `auth` (the host refresher stopped renewing it);
@@ -580,7 +630,7 @@ index 41556fdf3..adeebe2f9 100644
  
  ## 41. Model-Conditional Prompt Tiers (ent#243)
 diff --git a/docs/user-docs/credentials/subscription-credentials.md b/docs/user-docs/credentials/subscription-credentials.md
-index 07c396304..e4da4ceac 100644
+index 07c396304..8513c3119 100644
 --- a/docs/user-docs/credentials/subscription-credentials.md
 +++ b/docs/user-docs/credentials/subscription-credentials.md
 @@ -115,6 +115,12 @@ All four controls live under the subscriptions table in **Settings → Integrati
@@ -591,13 +641,13 @@ index 07c396304..e4da4ceac 100644
 +
 +Agents on the Codex runtime share one ChatGPT-plan login that is configured on the host (`CODEX_SHARED_AUTH_DIR`), not registered as a subscription. When one is present, **Settings → Integrations → Claude Subscriptions** shows a read-only **Other plans** section below the table, and the Dashboard's Subscription pressure tile lists it as a row marked with the OpenAI logo.
 +
-+Each card shows the plan type, the share of each limit window spent with its reset time, the agents on the plan, and how old the reading is and which agent's last Codex turn it came from. Usage by anything else on the plan since that turn is not included. When there is no reading the card says so (`no reading yet`, `agents unreachable`, or `reset since last reading`) instead of showing 0%. If the shared login has expired or is not mounted, the card shows `auth` and says which. There is nothing to assign or delete here: the plan is managed on the host.
++Each card shows the plan type, the share of each limit window spent with its reset time, the agents on the plan, and how old the reading is and which agent's last Codex turn it came from. Usage by anything else on the plan since that turn is not included. When there is no reading the card says so (`no reading yet`, `agents unreachable`, `reset since last reading`, or `reading time unknown` when the only readings carry no timestamp or one later than the host's clock) instead of showing 0%. A reading dated in the future, or a reset time further out than the window's own length, is ignored rather than shown as current. If the shared login has expired or is not mounted, the card shows `auth` and says which. There is nothing to assign or delete here: the plan is managed on the host.
 +
  ## For Agents
  
  ### API Endpoints
 diff --git a/docs/user-docs/operations/dashboard.md b/docs/user-docs/operations/dashboard.md
-index d21a7b4ef..57778d8a9 100644
+index d21a7b4ef..b0fa0258d 100644
 --- a/docs/user-docs/operations/dashboard.md
 +++ b/docs/user-docs/operations/dashboard.md
 @@ -81,9 +81,9 @@ Four ship today, all on by default:
@@ -608,7 +658,7 @@ index d21a7b4ef..57778d8a9 100644
 +| **Subscription pressure** *(admins only)* | One row per Claude subscription, plus one row for the shared ChatGPT plan when agents on the Codex runtime use one (a small provider logo leads each name): the share of its 5-hour and 7-day limits already spent, each as a small bar plus the number, colour-banded — green below 60%, amber from 60%, red from 85% — with a chip on the left when something needs attention. Header stamp `N subscriptions` (`N plans` when a Codex plan is listed), or `3 of 9` when the tile can't fit them all (the last row becomes **+N more**), with `· stale` after a failed refresh | **Open subscriptions →** — Settings → Integrations → Claude Subscriptions |
  
 -**Subscription pressure chips.** `auth` — the provider rejected the token; re-register it. `limit` — rate-limited right now; the row says when the limit resets (`resets 19:10`, `reset due` once that time has passed, or `reset unknown`). `429s` — rate-limit errors in the last 24h, but not limited right now. `near` — inside the red band, or the provider's own "approaching limit" warning even below it. `?` — no usable reading. Rows sort by severity, so a token that needs a person outranks a limit that needs a wait. Percentages appear only from a provider reading under 30 minutes old; otherwise the row shows a short status (`rate-limited`, `3× 429`, `token invalid`, `no provider data`, `unavailable`, `ok`) rather than a stale number. What each state means, and how to read the same figures in Settings, is on [Subscription Credentials](../credentials/subscription-credentials.md).
-+**Subscription pressure chips.** `auth` — the provider rejected the token; re-register it. `limit` — rate-limited right now; the row says when the limit resets (`resets 19:10`, `reset due` once that time has passed, or `reset unknown`). `429s` — rate-limit errors in the last 24h, but not limited right now. `near` — inside the red band, or the provider's own "approaching limit" warning even below it. `?` — no usable reading. Rows sort by severity, so a token that needs a person outranks a limit that needs a wait. Percentages appear only from a provider reading under 30 minutes old; otherwise the row shows a short status (`rate-limited`, `3× 429`, `token invalid`, `no provider data`, `unavailable`, `ok`) rather than a stale number. **The Codex row** reads `auth` when the shared ChatGPT login has expired or is not mounted, and `?` with `no reading yet`, `agents unreachable` or `reset since last reading` instead of a number when there is no current reading — it never shows 0%. Its figures come from the last Codex turn of an agent on the plan, so the row says how old the reading is, and usage by anything else on the plan since then is not included. What each state means, and how to read the same figures in Settings, is on [Subscription Credentials](../credentials/subscription-credentials.md).
++**Subscription pressure chips.** `auth` — the provider rejected the token; re-register it. `limit` — rate-limited right now; the row says when the limit resets (`resets 19:10`, `reset due` once that time has passed, or `reset unknown`). `429s` — rate-limit errors in the last 24h, but not limited right now. `near` — inside the red band, or the provider's own "approaching limit" warning even below it. `?` — no usable reading. Rows sort by severity, so a token that needs a person outranks a limit that needs a wait. Percentages appear only from a provider reading under 30 minutes old; otherwise the row shows a short status (`rate-limited`, `3× 429`, `token invalid`, `no provider data`, `unavailable`, `ok`) rather than a stale number. **The Codex row** reads `auth` when the shared ChatGPT login has expired or is not mounted, and `?` with `no reading yet`, `agents unreachable`, `reset since last reading` or `reading time unknown` (the only readings are undated or dated in the future) instead of a number when there is no current reading — it never shows 0%. Its figures come from the last Codex turn of an agent on the plan, so the row says how old the reading is, and usage by anything else on the plan since then is not included. What each state means, and how to read the same figures in Settings, is on [Subscription Credentials](../credentials/subscription-credentials.md).
  
  **Readiness badge.** An agent whose owner has stamped its readiness shows a **ready** (green) or **calibrating** (amber) badge — after the runtime badge on a Grid tile, and after the pressure badge on a List row. Hover it for the date the stamp changed. A calibrating tooltip says the agent's scheduled brief is paused only when one is actually held (an enabled Workspace-delivery schedule and autonomy on); otherwise it says the agent is not yet marked ready. Agents with no stamp show no badge. The badge updates on the next background poll, without a reload.
  
@@ -622,7 +672,7 @@ index d21a7b4ef..57778d8a9 100644
  | `/api/users/me/preferences` | GET | Your board preferences (`grid_layout`, `grid_widgets`, `grid_org`). Interactive sessions only — rejected for MCP and agent keys, since a board has no machine consumer |
  | `/api/users/me/preferences/{key}` | PUT / DELETE | Save one preference conditionally (`base_updated_at`: `null` inserts, a timestamp compares-and-sets; 409 returns the live record) or remove it |
 diff --git a/src/backend/models.py b/src/backend/models.py
-index 35c4c948d..b65e605f5 100644
+index 35c4c948d..6d73e9eda 100644
 --- a/src/backend/models.py
 +++ b/src/backend/models.py
 @@ -387,6 +387,45 @@ class SubscriptionPressureResponse(BaseModel):
@@ -660,7 +710,7 @@ index 35c4c948d..b65e605f5 100644
 +    windows: List[RuntimePlanWindow] = []
 +    observed_at: Optional[str] = None       # when the CLI wrote the reading
 +    observed_by: Optional[str] = None       # the agent whose session log it came from
-+    unknown_reason: Optional[str] = None    # "no_reading" | "agents_unreachable" | "reset_since_reading"
++    unknown_reason: Optional[str] = None    # "no_reading" | "agents_unreachable" | "reset_since_reading" | "undated_reading"
 +
 +
 +class RuntimePlansResponse(BaseModel):
@@ -788,10 +838,10 @@ index 897463548..29d513e21 100644
      ``None`` when Docker could not be asked.
 diff --git a/src/backend/services/runtime_plan_service.py b/src/backend/services/runtime_plan_service.py
 new file mode 100644
-index 000000000..7cf65057d
+index 000000000..60a3a939b
 --- /dev/null
 +++ b/src/backend/services/runtime_plan_service.py
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,329 @@
 +"""
 +Runtime plans: subscriptions an agent runtime signs in with that are not
 +registered Claude subscriptions.
@@ -816,7 +866,17 @@ index 000000000..7cf65057d
 +- no reading is ``windows: []`` with an ``unknown_reason``, never 0%;
 +- a window whose ``resets_at`` has passed is dropped (the window rolled and the
 +  old figure is no longer true) — when that empties the list the reason is
-+  ``reset_since_reading``;
++  ``reset_since_reading``. A window with no ``resets_at`` is dropped once one
++  window length (``_MAX_WINDOW`` when unknown) has passed since the reading,
++  for the same reason;
++- a reading needs a usable time: one dated later than now (beyond
++  ``CLOCK_SKEW``) or not dated at all is never the plan's state, since it
++  would stay "current" with no end. When no agent has a usable reading but
++  some sent one of these, the reason is ``undated_reading``;
++- a window whose ``resets_at`` lies more than one window length after the
++  reading's time, or after now, cannot be a real reset of that window and is
++  dropped (``_MAX_WINDOW`` stands in when the window's length is unknown), and
++  so is a window that says it is longer than ``_MAX_WINDOW``;
 +- the reading's time and source agent ride along, because usage by anything
 +  else on the plan since then (another client signed in to the same plan) is
 +  not in it.
@@ -827,7 +887,7 @@ index 000000000..7cf65057d
 +import logging
 +import os
 +import time
-+from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
 +from typing import Any, Dict, Iterable, List, Optional
 +
 +from models import RuntimePlan, RuntimePlanWindow
@@ -842,6 +902,13 @@ index 000000000..7cf65057d
 +# Per-agent read budget. The endpoint is a bounded file read; an agent that
 +# cannot answer in this time is reported as unreachable, never waited on.
 +_AGENT_TIMEOUT_S = 4.0
++# How far ahead of this host's clock a reading or reset may be and still count.
++# Agents and backend share the host clock, so more than this is a bad line.
++CLOCK_SKEW = timedelta(minutes=5)
++# Longest window assumed when a window does not say its length. The CLI's
++# windows are 5 h and 7 d; a reset further out than this is not a real one.
++_MAX_WINDOW = timedelta(days=31)
++_MAX_WINDOW_MINUTES = int(_MAX_WINDOW.total_seconds() // 60)
 +
 +_PLAN_LABELS = {
 +    "free": "ChatGPT Free",
@@ -896,9 +963,27 @@ index 000000000..7cf65057d
 +    return None if v != v or v in (float("inf"), float("-inf")) else v
 +
 +
++def reading_time(reading: Any, now: datetime) -> Optional[datetime]:
++    """The reading's ``observed_at`` when usable: present and not ahead of now."""
++    if not isinstance(reading, dict):
++        return None
++    at = _parse_iso(reading.get("observed_at"))
++    if at is None or at > now + CLOCK_SKEW:
++        return None
++    return at
++
++
 +def live_windows(reading: Dict[str, Any], now: datetime) -> List[RuntimePlanWindow]:
-+    """The reading's windows that are still current, shortest first."""
++    """The reading's windows that are still current, shortest first.
++
++    Dropped: a window whose reset has passed; one with no reset whose length
++    (``_MAX_WINDOW`` when unknown) has run out since the reading, or that has
++    neither a reset nor a usable reading time; one whose reset lies more than a
++    window length past the reading's time or past now, which no real window of
++    that length can have; one longer than ``_MAX_WINDOW``.
++    """
 +    out: List[RuntimePlanWindow] = []
++    observed = reading_time(reading, now)
 +    raw = reading.get("windows") if isinstance(reading, dict) else None
 +    for i, win in enumerate(raw if isinstance(raw, list) else []):
 +        if not isinstance(win, dict):
@@ -908,8 +993,19 @@ index 000000000..7cf65057d
 +            continue
 +        minutes = _number(win.get("window_minutes"))
 +        minutes_i = int(minutes) if minutes and minutes > 0 else None
++        if minutes_i is not None and minutes_i > _MAX_WINDOW_MINUTES:
++            # No real window is that long; its date maths could also overflow.
++            continue
++        span = timedelta(minutes=minutes_i) if minutes_i else _MAX_WINDOW
 +        resets = _parse_iso(win.get("resets_at"))
-+        if resets is not None and resets <= now:
++        if resets is not None:
++            if resets <= now:
++                continue
++            if resets > now + span + CLOCK_SKEW:
++                continue
++            if observed is not None and resets > observed + span + CLOCK_SKEW:
++                continue
++        elif observed is None or observed + span <= now:
 +            continue
 +        out.append(RuntimePlanWindow(
 +            label=window_label(minutes_i, "primary" if i == 0 else "secondary"),
@@ -962,12 +1058,17 @@ index 000000000..7cf65057d
 +    best_agent: Optional[str] = None
 +    best: Optional[Dict[str, Any]] = None
 +    best_at: Optional[datetime] = None
++    unusable = False
 +    for name in sorted(reports):
 +        reading = reports[name].get("reading") if isinstance(reports[name], dict) else None
 +        if not isinstance(reading, dict):
 +            continue
-+        at = _parse_iso(reading.get("observed_at"))
-+        if best is None or (at is not None and (best_at is None or at > best_at)):
++        at = reading_time(reading, now)
++        if at is None:
++            # Undated, or dated in the future: never the plan's state.
++            unusable = True
++            continue
++        if best_at is None or at > best_at:
 +            best_agent, best, best_at = name, reading, at
 +
 +    plan_type = best.get("plan_type") if best else None
@@ -984,6 +1085,8 @@ index 000000000..7cf65057d
 +        reason = None
 +    elif best:
 +        reason = "reset_since_reading"
++    elif unusable:
++        reason = "undated_reading"
 +    elif agents and not reports:
 +        reason = "agents_unreachable"
 +    else:
@@ -1478,7 +1581,7 @@ index 029fa677e..4d82b50b5 100644
  
      async fetchBreakdown(subscriptionId) {
 diff --git a/src/frontend/src/utils/subscriptionPressureTile.js b/src/frontend/src/utils/subscriptionPressureTile.js
-index 379f1d8fb..ba49765d1 100644
+index 379f1d8fb..c12752988 100644
 --- a/src/frontend/src/utils/subscriptionPressureTile.js
 +++ b/src/frontend/src/utils/subscriptionPressureTile.js
 @@ -19,6 +19,7 @@ import {
@@ -1489,7 +1592,7 @@ index 379f1d8fb..ba49765d1 100644
  
  /**
   * Row tracks the tile renders. `InfoTile`'s body is `overflow: hidden` and
-@@ -504,6 +505,226 @@ export function rowTooltip(sub, usage, now = Date.now()) {
+@@ -504,6 +505,227 @@ export function rowTooltip(sub, usage, now = Date.now()) {
    return lines.join('\n')
  }
  
@@ -1509,6 +1612,7 @@ index 379f1d8fb..ba49765d1 100644
 +  no_reading: 'no reading yet',
 +  agents_unreachable: 'agents unreachable',
 +  reset_since_reading: 'reset since last reading',
++  undated_reading: 'reading time unknown',
 +}
 +
 +/** `auth_status` values that mean the shared login cannot be used. */
@@ -1716,7 +1820,7 @@ index 379f1d8fb..ba49765d1 100644
  /** Settings → Integrations. The ONLY surface where a subscription is acted on. */
  export const SUBSCRIPTION_SETTINGS_ROUTE = { name: 'Settings', query: { tab: 'integrations' } }
  
-@@ -526,6 +747,9 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+@@ -526,6 +748,9 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
    const now = options.now == null ? Date.now() : options.now
    const list = Array.isArray(subscriptions) ? subscriptions : []
    const usageMap = usageBySub || {}
@@ -1726,7 +1830,7 @@ index 379f1d8fb..ba49765d1 100644
  
    const built = list.map((sub) => {
      const usage = usageMap[sub.id]
-@@ -568,6 +792,7 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+@@ -568,6 +793,7 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
        utilization,
        events: rateLimitEventCount(usage),
        reset,
@@ -1734,7 +1838,7 @@ index 379f1d8fb..ba49765d1 100644
        primary: sub.name,
        // Rendered only when `windows` is null — the percentages are the reading.
        meta,
-@@ -576,21 +801,20 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+@@ -576,21 +802,20 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
      }
    })
  
@@ -1764,7 +1868,7 @@ index 379f1d8fb..ba49765d1 100644
    }
    // Keep one track for the overflow link so the hidden rows are reachable
    // rather than merely counted.
-@@ -612,10 +836,10 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
+@@ -612,10 +837,10 @@ export function subscriptionPressureRows(subscriptions, usageBySub, options = {}
      overflow: true,
      primary: `+${hiddenRows} more`,
      meta: '',
@@ -1778,7 +1882,7 @@ index 379f1d8fb..ba49765d1 100644
  }
  
  /**
-@@ -633,14 +857,48 @@ export function subscriptionPressureTileState({ loaded, error, totalRows }) {
+@@ -633,14 +858,48 @@ export function subscriptionPressureTileState({ loaded, error, totalRows }) {
    return 'ready'
  }
  
@@ -1830,7 +1934,7 @@ index 379f1d8fb..ba49765d1 100644
 +  return parts.join(' ')
 +}
 diff --git a/src/frontend/tests/unit/subscriptionPressureTile.spec.js b/src/frontend/tests/unit/subscriptionPressureTile.spec.js
-index d960dc358..5954f0b25 100644
+index d960dc358..de8446bb3 100644
 --- a/src/frontend/tests/unit/subscriptionPressureTile.spec.js
 +++ b/src/frontend/tests/unit/subscriptionPressureTile.spec.js
 @@ -20,6 +20,10 @@ import {
@@ -1844,7 +1948,7 @@ index d960dc358..5954f0b25 100644
    subscriptionPressureTileState,
    subscriptionSeverity,
    subscriptionTileStamp,
-@@ -804,3 +808,277 @@ describe('#2396 provider warning tier', () => {
+@@ -804,3 +808,278 @@ describe('#2396 provider warning tier', () => {
      expect(resetText(u)).toBeTruthy()
    })
  })
@@ -1945,6 +2049,7 @@ index d960dc358..5954f0b25 100644
 +    ['no_reading', 'no reading yet'],
 +    ['agents_unreachable', 'agents unreachable'],
 +    ['reset_since_reading', 'reset since last reading'],
++    ['undated_reading', 'reading time unknown'],
 +    [null, 'no reading yet'],
 +  ])('unknown (%s): no percentage, no bars, says why', (reason, text) => {
 +    const row = runtimePlanRow(plan({ windows: [], unknown_reason: reason, observed_at: null, observed_by: null }), NOW)
@@ -2247,10 +2352,10 @@ index 0910b3b80..61ab11188 100644
  })
 diff --git a/tests/unit/test_codex_usage_reader.py b/tests/unit/test_codex_usage_reader.py
 new file mode 100644
-index 000000000..e86c9005e
+index 000000000..7f3d0442b
 --- /dev/null
 +++ b/tests/unit/test_codex_usage_reader.py
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,260 @@
 +"""The agent-side reader behind `GET /api/codex/usage`.
 +
 +It turns the Codex CLI's session logs into the plan reading the
@@ -2263,6 +2368,7 @@ index 000000000..e86c9005e
 +import json
 +import os
 +import time
++from datetime import datetime, timezone
 +from pathlib import Path
 +
 +import pytest
@@ -2349,6 +2455,61 @@ index 000000000..e86c9005e
 +    _session(tmp_path, "new", ['{"type":"session_meta"}'], mtime=now)
 +    reading = codex_usage.latest_reading(str(tmp_path))
 +    assert reading["windows"][0]["used_percent"] == 7.0
++
++
++# --- clock: future-dated and undated readings -------------------------------
++
++NOW = datetime(2026, 12, 8, 16, 0, tzinfo=timezone.utc)
++
++
++def test_a_future_dated_line_is_skipped_for_the_line_before_it(tmp_path):
++    _session(tmp_path, "a", [
++        _event("2026-12-08T15:40:00Z", {**P5, "used_percent": 7}),
++        _event("2026-12-09T16:00:00Z", {**P5, "used_percent": 99}),
++    ])
++    reading = codex_usage.latest_reading(str(tmp_path), now=NOW)
++    assert reading["observed_at"] == "2026-12-08T15:40:00Z"
++    assert reading["windows"][0]["used_percent"] == 7.0
++
++
++def test_a_future_dated_file_loses_to_an_older_real_reading(tmp_path):
++    t = time.time()
++    _session(tmp_path, "real", [_event("2026-12-08T15:00:00Z", {**P5, "used_percent": 7})], mtime=t - 600)
++    _session(tmp_path, "bad", [_event("2027-01-01T00:00:00Z", {**P5, "used_percent": 99})], mtime=t)
++    reading = codex_usage.latest_reading(str(tmp_path), now=NOW)
++    assert reading["observed_at"] == "2026-12-08T15:00:00Z"
++
++
++def test_only_future_dated_readings_is_no_reading(tmp_path):
++    _session(tmp_path, "bad", [_event("2027-01-01T00:00:00Z", P5)])
++    assert codex_usage.latest_reading(str(tmp_path), now=NOW) is None
++
++
++def test_the_skew_allowance_is_five_minutes(tmp_path):
++    _session(tmp_path, "a", [_event("2026-12-08T16:04:59Z", P5)])
++    assert codex_usage.latest_reading(str(tmp_path), now=NOW)["observed_at"] == "2026-12-08T16:04:59Z"
++    assert codex_usage.latest_reading(str(tmp_path), now=datetime(2026, 12, 8, 15, 59, tzinfo=timezone.utc)) is None
++
++
++def test_an_undated_reading_comes_back_only_when_no_dated_one_exists(tmp_path):
++    t = time.time()
++    # Newest file, last line undated: the dated line before it in the same file wins.
++    _session(tmp_path, "new", [_event("2026-12-08T15:00:00Z", {**P5, "used_percent": 7}),
++                               _event(None, {**P5, "used_percent": 99})], mtime=t)
++    assert codex_usage.latest_reading(str(tmp_path), now=NOW)["windows"][0]["used_percent"] == 7.0
++
++
++def test_a_dated_reading_in_an_older_file_beats_an_undated_newest_file(tmp_path):
++    t = time.time()
++    _session(tmp_path, "old", [_event("2026-12-08T12:00:00Z", {**P5, "used_percent": 7})], mtime=t - 600)
++    _session(tmp_path, "new", [_event("garbage", {**P5, "used_percent": 99})], mtime=t)
++    assert codex_usage.latest_reading(str(tmp_path), now=NOW)["observed_at"] == "2026-12-08T12:00:00Z"
++
++
++def test_an_undated_reading_alone_is_returned_with_no_time(tmp_path):
++    _session(tmp_path, "a", [_event(None, P5)])
++    reading = codex_usage.latest_reading(str(tmp_path), now=NOW)
++    assert reading["observed_at"] is None and reading["windows"][0]["used_percent"] == 12.5
 +
 +
 +@pytest.mark.parametrize("bad", [
@@ -2457,10 +2618,10 @@ index 000000000..e86c9005e
 +    assert "/api/codex/usage" in {getattr(r, "path", None) for r in app.routes}
 diff --git a/tests/unit/test_runtime_plans.py b/tests/unit/test_runtime_plans.py
 new file mode 100644
-index 000000000..61ca41dbe
+index 000000000..5354c0ea5
 --- /dev/null
 +++ b/tests/unit/test_runtime_plans.py
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,434 @@
 +"""`GET /api/subscriptions/runtime-plans`: the shared Codex ChatGPT plan as a
 +read-only plan row beside the Claude subscriptions.
 +
@@ -2545,6 +2706,121 @@ index 000000000..61ca41dbe
 +    rolled7 = {**W7, "resets_at": "2026-12-08T12:00:00Z"}
 +    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T11:00:00Z", [rolled5, rolled7])}, now=NOW)
 +    assert plan.windows == [] and plan.unknown_reason == "reset_since_reading"
++
++
++# --- clock: future-dated and undated readings, far-future resets ------------
++
++
++def test_a_future_dated_reading_loses_to_an_older_real_one():
++    plan = rps.build_codex_plan(
++        {"a": True, "b": True},
++        {
++            "a": _report("2026-12-08T15:40:00Z", [W5]),
++            # A skewed clock or a corrupt line: a day ahead of now.
++            "b": _report("2026-12-09T16:00:00Z", [{**W5, "used_percent": 99}]),
++        },
++        now=NOW,
++    )
++    assert plan.observed_by == "a" and plan.observed_at == "2026-12-08T15:40:00Z"
++    assert [w.used_percent for w in plan.windows] == [12.5]
++    assert plan.unknown_reason is None
++
++
++def test_only_future_dated_readings_are_unknown_never_current():
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-09T16:00:00Z", [W5, W7])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "undated_reading"
++    assert plan.observed_at is None and plan.observed_by is None
++
++
++def test_a_reading_within_the_skew_allowance_still_counts():
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T16:04:00Z", [W5])}, now=NOW)
++    assert plan.observed_at == "2026-12-08T16:04:00Z" and [w.label for w in plan.windows] == ["5h"]
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T16:06:00Z", [W5])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "undated_reading"
++
++
++@pytest.mark.parametrize("observed_at", [None, "", "not a time"])
++def test_an_undated_reading_is_unknown_with_its_own_reason(observed_at):
++    plan = rps.build_codex_plan({"a": True}, {"a": _report(observed_at, [W5, W7])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "undated_reading"
++    assert plan.observed_at is None and plan.observed_by is None
++    # The plan type still comes from the login claim.
++    assert plan.name == "ChatGPT Pro (Codex)"
++
++
++def test_a_dated_reading_beats_an_undated_one_whatever_the_agent_order():
++    for undated, dated in (("a", "b"), ("b", "a")):
++        plan = rps.build_codex_plan(
++            {"a": True, "b": True},
++            {undated: _report(None, [{**W5, "used_percent": 80}]),
++             dated: _report("2026-12-08T15:00:00Z", [W5])},
++            now=NOW,
++        )
++        assert plan.observed_by == dated and [w.used_percent for w in plan.windows] == [12.5]
++
++
++def test_a_far_future_reset_is_dropped():
++    # 5 h window read at 15:40: a reset later than 20:45 (5 h + 5 min skew) is no reset of it.
++    far5 = {**W5, "resets_at": "2026-12-09T03:00:00Z"}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:40:00Z", [far5, W7])}, now=NOW)
++    assert [w.label for w in plan.windows] == ["7d"]
++    # The edge: exactly one window length after the reading is kept.
++    edge5 = {**W5, "resets_at": "2026-12-08T20:40:00Z"}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:40:00Z", [edge5])}, now=NOW)
++    assert [w.resets_at for w in plan.windows] == ["2026-12-08T20:40:00Z"]
++    # Every window far out: nothing current, said as a reset since the reading.
++    far7 = {**W7, "resets_at": "2027-06-01T00:00:00Z"}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:40:00Z", [far5, far7])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "reset_since_reading"
++
++
++def test_a_window_with_no_length_is_capped_at_the_longest_assumed_window():
++    no_len_far = {"used_percent": 10, "resets_at": "2027-03-01T00:00:00Z"}
++    no_len_ok = {"used_percent": 20, "resets_at": "2026-12-30T00:00:00Z"}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:40:00Z", [no_len_far, no_len_ok])},
++                                now=NOW)
++    assert [w.used_percent for w in plan.windows] == [20.0]
++
++
++def test_a_window_with_no_reset_ends_one_window_length_after_the_reading():
++    no_reset5 = {"used_percent": 30, "window_minutes": 300}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:40:00Z", [no_reset5])}, now=NOW)
++    assert [(w.label, w.resets_at) for w in plan.windows] == [("5h", None)]
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T10:00:00Z", [no_reset5])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "reset_since_reading"
++
++
++@pytest.mark.parametrize("minutes", [1e10, 1e13, 44641])
++@pytest.mark.parametrize("resets_at", ["2026-12-08T17:00:00Z", None])
++def test_a_window_longer_than_the_longest_assumed_window_is_dropped_not_a_crash(minutes, resets_at):
++    huge = {"used_percent": 5, "window_minutes": minutes}
++    if resets_at:
++        huge["resets_at"] = resets_at
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:59:00Z", [huge, W7])}, now=NOW)
++    assert [w.label for w in plan.windows] == ["7d"]
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:59:00Z", [huge])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "reset_since_reading"
++
++
++def test_a_window_of_exactly_the_longest_assumed_length_is_kept():
++    month = {"used_percent": 7, "window_minutes": 44640, "resets_at": "2026-12-30T00:00:00Z"}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-08T15:40:00Z", [month])}, now=NOW)
++    assert [w.window_minutes for w in plan.windows] == [44640]
++
++
++def test_a_window_with_no_reset_and_no_length_ends_after_the_longest_assumed_window():
++    bare = {"used_percent": 42}
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-12-01T16:00:00Z", [bare])}, now=NOW)
++    assert [w.used_percent for w in plan.windows] == [42.0]
++    plan = rps.build_codex_plan({"a": True}, {"a": _report("2026-10-09T16:00:00Z", [bare])}, now=NOW)
++    assert plan.windows == [] and plan.unknown_reason == "reset_since_reading"
++
++
++def test_live_windows_leaves_out_a_window_with_no_reset_and_no_usable_time():
++    reading = {"observed_at": None, "windows": [{"used_percent": 30, "window_minutes": 300}, W7]}
++    assert [w.label for w in rps.live_windows(reading, NOW)] == ["7d"]
++    reading = {"observed_at": "2026-12-09T16:00:00Z", "windows": [{"used_percent": 30, "window_minutes": 300}]}
++    assert rps.live_windows(reading, NOW) == []
 +
 +
 +@pytest.mark.parametrize("auths,expected", [
